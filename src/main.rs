@@ -1,6 +1,9 @@
 use num_bigint::BigInt as N;
 use std::collections::BTreeMap as Map;
 type R<T> = Result<T, String>;
+mod budget;
+mod contract;
+mod derive;
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Ty {
     Bool,
@@ -66,6 +69,7 @@ struct Parser {
     t: Vec<String>,
     i: usize,
     types: Map<String, Ty>,
+    nesting: usize,
 }
 impl Parser {
     fn peek(&self) -> &str {
@@ -102,6 +106,7 @@ impl Parser {
     fn bound(&mut self) -> R<N> {
         let neg = self.take("-");
         let n: N = self.pop()?.parse().map_err(|_| "integer expected")?;
+        budget::integer(&n)?;
         Ok(if neg { -n } else { n })
     }
     fn ty(&mut self) -> R<Ty> {
@@ -135,6 +140,17 @@ impl Parser {
         }
     }
     fn expr(&mut self, min: u8) -> R<E> {
+        self.nesting += 1;
+        budget::depth(self.nesting)?;
+        budget::tick()?;
+        let result = self.expr_inner(min);
+        self.nesting -= 1;
+        if let Ok(x) = &result {
+            budget::charge(x)?
+        }
+        result
+    }
+    fn expr_inner(&mut self, min: u8) -> R<E> {
         let s = self.pop()?;
         let mut x = match s.as_str() {
             "(" => {
@@ -163,7 +179,11 @@ impl Parser {
                 }
                 e(&format!("@{s}"), a)
             }
-            _ if ident(&s) || s.parse::<N>().is_ok() => leaf(&s),
+            _ if ident(&s) => leaf(&s),
+            _ if s.parse::<N>().is_ok() => {
+                budget::integer(&s.parse::<N>().unwrap())?;
+                leaf(&s)
+            }
             _ => return Err(format!("bad expression {s}")),
         };
         loop {
@@ -178,11 +198,13 @@ impl Parser {
             if prec < min {
                 break;
             }
+            budget::charge(&x)?;
             let op = self.pop()?;
             if op == "in" {
                 self.need("{")?;
                 let mut v = bin("==", x.clone(), self.expr(0)?);
                 while self.take(",") {
+                    budget::charge(&v)?;
                     v = bin("or", v, bin("==", x.clone(), self.expr(0)?))
                 }
                 self.need("}")?;
@@ -196,6 +218,7 @@ impl Parser {
     fn module(&mut self) -> R<Vec<Fun>> {
         let mut fs: Vec<Fun> = vec![];
         while !self.peek().is_empty() {
+            budget::tick()?;
             let alias = self.take("type");
             if !alias {
                 self.need("fn")?
@@ -240,6 +263,8 @@ impl Parser {
             while self.take("ensure") {
                 q = both(q, self.expr(0)?)
             }
+            budget::charge(&p)?;
+            budget::charge(&q)?;
             let body = if self.take("body") {
                 Some(self.expr(0)?)
             } else {
@@ -264,10 +289,12 @@ fn ident(s: &str) -> bool {
     s.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
 }
 fn parse(src: &str) -> R<Vec<Fun>> {
+    budget::source(src.len())?;
     let mut t = vec![];
     for line in src.lines() {
         let mut s = line.split("//").next().unwrap().trim();
         while !s.is_empty() {
+            budget::tick()?;
             let n = if ident(s) {
                 s.bytes()
                     .take_while(|c| c.is_ascii_alphanumeric() || *c == b'_')
@@ -292,6 +319,7 @@ fn parse(src: &str) -> R<Vec<Fun>> {
         t,
         i: 0,
         types: Map::new(),
+        nesting: 0,
     };
     p.module().map_err(|m| format!("token {}: {m}", p.i + 1))
 }
@@ -330,34 +358,9 @@ fn domain(t: &Ty, x: E) -> E {
     }
     d
 }
-fn inline(x: &E, done: &Map<String, (Fun, E)>, env: &Map<String, bool>) -> R<E> {
-    let args =
-        x.1.iter()
-            .map(|y| inline(y, done, env))
-            .collect::<R<Vec<_>>>()?;
-    let Some(name) = x.0.strip_prefix('@') else {
-        return Ok(e(&x.0, args));
-    };
-    let (f, b) = done
-        .get(name)
-        .ok_or(format!("unknown function or cycle: {name}"))?;
-    if args.len() != f.args.len() {
-        return Err(format!("wrong arity: {name}"));
-    }
-    let mut m = Map::new();
-    let mut guard = leaf("true");
-    for ((k, t), v) in f.args.iter().zip(args) {
-        if check(&v, env)? != t.boolean() {
-            return Err(format!("type error: {name}"));
-        }
-        guard = both(guard, bin("==", v.clone(), v.clone()));
-        guard = both(guard, domain(t, v.clone()));
-        m.insert(k.clone(), v);
-    }
-    Ok(bin("guard", both(guard, subst(&f.p, &m)), subst(b, &m)))
-}
 type Env = Map<String, N>;
 fn eval(x: &E, m: &Env) -> R<N> {
+    budget::tick()?;
     let op = x.0.as_str();
     let z = N::from(0);
     let one = N::from(1);
@@ -383,7 +386,13 @@ fn eval(x: &E, m: &Env) -> R<N> {
         _ => (),
     }
     let b = eval(&x.1[1], m)?;
-    Ok(match op {
+    budget::integer(&a)?;
+    budget::integer(&b)?;
+    if op == "*" {
+        budget::bits(a.bits().saturating_add(b.bits()))?;
+    }
+
+    let value = match op {
         "guard" | "and" | "or" => b,
         "+" => a + b,
         "-" => a - b,
@@ -400,7 +409,9 @@ fn eval(x: &E, m: &Env) -> R<N> {
             "<=" => a <= b,
             _ => unreachable!(),
         } as u8),
-    })
+    };
+    budget::integer(&value)?;
+    Ok(value)
 }
 fn yes(x: &E, m: &Env) -> R<bool> {
     Ok(eval(x, m)? == N::from(1))
@@ -431,6 +442,7 @@ fn values(t: &Ty) -> (Vec<N>, bool) {
     (v, false)
 }
 fn interval(x: &E, f: &Fun) -> Option<(Option<N>, Option<N>)> {
+    budget::tick().ok()?;
     if x.1.is_empty() {
         if let Ok(n) = x.0.parse::<N>() {
             return Some((Some(n.clone()), Some(n)));
@@ -463,6 +475,11 @@ fn interval(x: &E, f: &Fun) -> Option<(Option<N>, Option<N>)> {
             Some((l.map(|n| n / &d), h.map(|n| n / &d)))
         }
         _ => {
+            for left in [&l, &h].into_iter().flatten() {
+                for right in [&a, &b].into_iter().flatten() {
+                    budget::bits(left.bits().saturating_add(right.bits())).ok()?;
+                }
+            }
             // Constant factors preserve one-sided and unbounded intervals.
             for (factor, upper, x, y) in [(&l, &h, &a, &b), (&a, &b, &l, &h)] {
                 if let Some(k) = factor
@@ -523,6 +540,7 @@ trait Solver {
 struct Builtin;
 impl Solver for Builtin {
     fn prove(&self, f: &Fun, b: &E) -> R<bool> {
+        budget::tick()?;
         let (mut ys, mut finite_y) = values(&f.out);
         if f.args
             .iter()
@@ -568,6 +586,7 @@ impl Solver for Builtin {
         let enumerate = finite_y && total.saturating_mul(ys.len()) <= 200_000;
         let mut witness = false;
         for idx in 0..total.min(20000) {
+            budget::tick()?;
             let mut m = Env::new();
             let mut j = idx;
             for ((k, _), v) in f.args.iter().zip(&axes) {
@@ -575,10 +594,20 @@ impl Solver for Builtin {
                 j /= v.len()
             }
             let mut test = || -> R<bool> {
+                budget::phase(format!(
+                    "{}: precondition definedness and nonempty domain",
+                    f.name
+                ))?;
                 if !yes(&f.p, &m)? {
                     return Ok(false);
                 }
+                budget::phase(format!("{}: body safety", f.name))?;
                 let actual = eval(b, &m);
+                if let Err(m) = &actual
+                    && budget::terminal(m)
+                {
+                    return Err(m.clone());
+                }
                 let mut found = None;
                 let mut outputs = ys.clone();
                 if !enumerate {
@@ -587,6 +616,10 @@ impl Solver for Builtin {
                         outputs.extend([n.clone(), n + 1, n - 1])
                     }
                 }
+                budget::phase(format!(
+                    "{}: postcondition definedness, existence and uniqueness",
+                    f.name
+                ))?;
                 for y in outputs {
                     m.insert("result".into(), y.clone());
                     if yes(&domain(&f.out, leaf("result")), &m)? && yes(&f.q, &m)? {
@@ -601,6 +634,7 @@ impl Solver for Builtin {
                 if enumerate && found.is_none() {
                     return Err("no result satisfies contract".into());
                 }
+                budget::phase(format!("{}: result domain and postcondition", f.name))?;
                 let n = actual?;
                 m.insert("result".into(), n.clone());
                 if !yes(&domain(&f.out, leaf("result")), &m)? {
@@ -627,19 +661,41 @@ impl Solver for Builtin {
         Ok(symbolic(f, b))
     }
 }
-fn ready(x: &E, done: &Map<String, (Fun, E)>) -> bool {
+#[derive(Default)]
+struct Choices(Vec<E>);
+impl Choices {
+    fn push(&mut self, x: E) -> R<()> {
+        budget::charge(&x)?;
+        self.0.push(x);
+        Ok(())
+    }
+    fn extend(&mut self, x: impl IntoIterator<Item = E>) -> R<()> {
+        for v in x {
+            self.push(v)?
+        }
+        Ok(())
+    }
+}
+fn ready(x: &E, done: &Map<String, Fun>) -> bool {
     x.0.strip_prefix('@').is_none_or(|n| done.contains_key(n)) && x.1.iter().all(|z| ready(z, done))
 }
+#[cfg(test)]
 fn run(src: &str, explicit: bool, z3: Option<&str>) -> R<Vec<String>> {
+    let _scope = budget::Scope::new(budget::Limits::default());
+    run_module(src, explicit, z3)
+}
+fn run_module(src: &str, explicit: bool, z3: Option<&str>) -> R<Vec<String>> {
     let mut todo = parse(src)?;
     let mut done = Map::new();
     let mut lines = vec![];
     while !todo.is_empty() {
+        budget::tick()?;
         let pos = todo
             .iter()
             .position(|f| f.body.as_ref().is_none_or(|b| ready(b, &done)))
             .ok_or("unknown function or cycle")?;
         let f = todo.remove(pos);
+        budget::phase(format!("{}: type checking and synthesis", f.name))?;
         let mut env: Map<_, _> = f
             .args
             .iter()
@@ -654,23 +710,23 @@ fn run(src: &str, explicit: bool, z3: Option<&str>) -> R<Vec<String>> {
         }
         env.remove("result");
         let result = || -> R<(E, E)> {
-            let mut choices = vec![];
+            let mut choices = Choices::default();
             if let Some(x) = &f.body {
-                choices.push(x.clone())
+                choices.push(x.clone())?
             } else if explicit {
                 return Err("body required".into());
-            } else if let Some(x) = equality(&f) {
-                choices.push(x)
+            } else if let Some(x) = derive::candidate(&f) {
+                choices.push(x)?
             } else {
                 for (k, t) in &f.args {
                     if t.boolean() == f.out.boolean() {
-                        choices.push(leaf(k))
+                        choices.push(leaf(k))?
                     }
                 }
                 if f.out.boolean() {
-                    choices.extend([leaf("true"), leaf("false")])
+                    choices.extend([leaf("true"), leaf("false")])?
                 } else {
-                    choices.extend([leaf("0"), leaf("1")]);
+                    choices.extend([leaf("0"), leaf("1")])?;
                     let inputs: Vec<_> = f
                         .args
                         .iter()
@@ -687,7 +743,7 @@ fn run(src: &str, explicit: bool, z3: Option<&str>) -> R<Vec<String>> {
                                     vec![bin(op, best.clone(), y.clone()), best, y.clone()],
                                 );
                             }
-                            choices.push(best);
+                            choices.push(best)?;
                         }
                     }
                     for (i, (a, t)) in f.args.iter().enumerate() {
@@ -702,28 +758,38 @@ fn run(src: &str, explicit: bool, z3: Option<&str>) -> R<Vec<String>> {
                                 choices.push(e(
                                     "if",
                                     vec![bin(op, leaf(a), leaf(b)), leaf(a), leaf(b)],
-                                ));
+                                ))?;
                             }
                         }
                     }
                 }
             }
             let mut last = "unproved".to_string();
-            for x in choices {
-                let b = inline(&x, &done, &env)?;
-                if check(&b, &env)? != f.out.boolean() {
+            for x in choices.0 {
+                budget::phase(format!("{}: candidate and call contracts", f.name))?;
+                budget::candidate()?;
+                let (proof_function, b) = contract::abstract_calls(&f, &x, &done)?;
+                let proof_env = proof_function
+                    .args
+                    .iter()
+                    .map(|(n, t)| (n.clone(), t.boolean()))
+                    .collect();
+
+                if check(&b, &proof_env)? != f.out.boolean() {
                     return Err("body type mismatch".into());
                 }
                 let proof = if let Some(path) = z3 {
-                    Z3(path).prove(&f, &b)
+                    Z3(path).prove(&proof_function, &b)
                 } else {
-                    Builtin.prove(&f, &b)
+                    Builtin.prove(&proof_function, &b)
                 };
+                budget::tick()?;
                 match proof {
                     Ok(true) => return Ok((x, b)),
                     Ok(false) => last = "unproved".into(),
                     Err(m)
                         if f.body.is_some()
+                            || budget::terminal(&m)
                             || m.starts_with("solver ")
                             || m.contains("ambiguous")
                             || m.contains("no result")
@@ -740,32 +806,106 @@ fn run(src: &str, explicit: bool, z3: Option<&str>) -> R<Vec<String>> {
                 format!("synthesis incomplete: {last}")
             })
         };
-        let (x, b) = result().map_err(|m| format!("{}: {m}", f.name))?;
+        let (x, _) = result().map_err(|m| format!("{}: {m}", f.name))?;
         lines.push(format!("{}: verified {x}", f.name));
-        done.insert(f.name.clone(), (f, b));
+        let mut verified = f;
+        verified.body = None;
+        done.insert(verified.name.clone(), verified);
     }
     Ok(lines)
 }
 mod smt;
 use smt::Z3;
-fn cli() -> R<()> {
-    let mut a = std::env::args().skip(1);
-    let cmd = a.next().unwrap_or_default();
-    let usage = "axiom check|synthesize FILE [--no-synth] [--z3 PATH]";
-    if !matches!(cmd.as_str(), "check" | "synthesize") {
-        return Err(usage.into());
-    }
-    let src = std::fs::read_to_string(a.next().ok_or(usage)?).map_err(|e| e.to_string())?;
-    let mut explicit = false;
-    let mut z = None;
-    while let Some(k) = a.next() {
-        match k.as_str() {
-            "--no-synth" => explicit = true,
-            "--z3" => z = Some(a.next().ok_or(usage)?),
-            _ => return Err(usage.into()),
+mod worker;
+#[derive(Clone)]
+struct Options {
+    path: String,
+    explicit: bool,
+    z3: Option<String>,
+    limits: budget::Limits,
+    stats: bool,
+}
+impl Options {
+    fn parse(args: &[String]) -> R<Self> {
+        let usage = "axiom check|synthesize FILE [--no-synth] [--z3 PATH] [--time-ms N] [--memory-mb N] [--candidates N] [--steps N] [--nodes N] [--stats]";
+        let mut a = args.iter();
+        if !matches!(a.next().map(String::as_str), Some("check" | "synthesize")) {
+            return Err(usage.into());
         }
+        let mut o = Self {
+            path: a.next().ok_or(usage)?.clone(),
+            explicit: false,
+            z3: None,
+            limits: budget::Limits::default(),
+            stats: false,
+        };
+        while let Some(k) = a.next() {
+            match k.as_str() {
+                "--no-synth" => o.explicit = true,
+                "--stats" => o.stats = true,
+                "--z3" => o.z3 = Some(a.next().ok_or(usage)?.clone()),
+                "--time-ms" | "--memory-mb" | "--candidates" | "--steps" | "--nodes" => {
+                    let n = a.next().ok_or(usage)?.parse::<usize>().map_err(|_| usage)?;
+                    match k.as_str() {
+                        "--time-ms" => o.limits.millis = n as u64,
+                        "--memory-mb" => {
+                            if n == 0 || n > 65536 {
+                                return Err("memory limit must be 1..65536 MiB".into());
+                            }
+                            o.limits.memory_mb = n
+                        }
+                        "--candidates" => o.limits.candidates = n,
+                        "--steps" => o.limits.steps = n,
+                        _ => o.limits.nodes = n,
+                    }
+                }
+                _ => return Err(usage.into()),
+            }
+        }
+        Ok(o)
     }
-    for line in run(&src, explicit, z.as_deref())? {
+}
+fn cli() -> R<()> {
+    use std::io::{BufRead, Read};
+    let mut args = std::env::args().skip(1).collect::<Vec<_>>();
+    let is_worker = args.first().is_some_and(|s| s == "--worker");
+    if is_worker {
+        args.remove(0);
+    }
+    let mut options = Options::parse(&args)?;
+    if !is_worker {
+        return worker::supervise(&args, &options.limits);
+    }
+    let mut gate = String::new();
+    std::io::stdin()
+        .lock()
+        .read_line(&mut gate)
+        .map_err(|e| e.to_string())?;
+    options.limits.millis = options.limits.millis.min(
+        gate.trim()
+            .parse::<u64>()
+            .map_err(|_| "missing resource supervisor")?,
+    );
+    let source_limit = options.limits.source_bytes;
+    let _scope = budget::Scope::new(options.limits);
+    let result = || -> R<Vec<String>> {
+        let mut source = String::new();
+        std::fs::File::open(&options.path)
+            .map_err(|e| e.to_string())?
+            .take(source_limit as u64 + 1)
+            .read_to_string(&mut source)
+            .map_err(|e| e.to_string())?;
+        budget::source(source.len())?;
+        run_module(&source, options.explicit, options.z3.as_deref())
+    }();
+    if options.stats {
+        let s = budget::stats();
+        eprintln!(
+            "stats: candidates={} steps={} nodes={} calls={} elapsed_ms={}",
+            s.candidates, s.steps, s.nodes, s.calls, s.elapsed_ms
+        );
+    }
+    for line in result? {
         println!("{line}")
     }
     Ok(())
@@ -779,3 +919,6 @@ fn main() {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod resource_tests;

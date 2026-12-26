@@ -1,7 +1,7 @@
 use super::*;
 const MAX: &str = include_str!("../examples/max.ax");
 const DOMAIN: &str = include_str!("../examples/domain.ax");
-fn reject(s: &str, part: &str) {
+pub(super) fn reject(s: &str, part: &str) {
     let m = run(s, false, None).unwrap_err();
     assert!(m.contains(part), "{m}");
 }

@@ -5,7 +5,13 @@ use std::{
 };
 pub(super) struct Z3<'a>(pub &'a str);
 // A term carries both its value and the condition under which it is defined.
-fn term(x: &E) -> (String, String) {
+fn term(x: &E) -> R<(String, String)> {
+    budget::tick()?;
+    let pair = term_inner(x)?;
+    budget::text(pair.0.len().saturating_add(pair.1.len()))?;
+    Ok(pair)
+}
+fn term_inner(x: &E) -> R<(String, String)> {
     let op = x.0.as_str();
     if x.1.is_empty() {
         let v = if let Ok(n) = op.parse::<N>() {
@@ -17,23 +23,23 @@ fn term(x: &E) -> (String, String) {
         } else if matches!(op, "true" | "false") {
             op.into()
         } else {
-            format!("v_{op}")
+            format!("|v_{op}|")
         };
-        return (v, "true".into());
+        return Ok((v, "true".into()));
     }
-    let (a, d) = term(&x.1[0]);
+    let (a, d) = term(&x.1[0])?;
     if op == "neg" {
-        return (format!("(- {a})"), d);
+        return Ok((format!("(- {a})"), d));
     }
     if op == "not" {
-        return (format!("(not {a})"), d);
+        return Ok((format!("(not {a})"), d));
     }
-    let (b, g) = term(&x.1[1]);
+    let (b, g) = term(&x.1[1])?;
     let both = format!("(and {d} {g})");
-    match op {
+    Ok(match op {
         "guard" => (b, format!("(and {both} {a})")),
         "if" => {
-            let (c, h) = term(&x.1[2]);
+            let (c, h) = term(&x.1[2])?;
             (
                 format!("(ite {a} {b} {c})"),
                 format!("(and {d} (ite {a} {g} {h}))"),
@@ -65,11 +71,16 @@ fn term(x: &E) -> (String, String) {
             };
             (format!("({s} {a} {b})"), both)
         }
-    }
+    })
 }
 impl Solver for Z3<'_> {
     fn prove(&self, f: &Fun, b: &E) -> R<bool> {
-        let mut script = String::from("(set-option :timeout 1000)\n");
+        budget::phase(format!("{}: SMT contract obligations", f.name))?;
+        let ms = budget::remaining_ms()?.min(1000);
+        let mut script = format!(
+            "(set-option :timeout {ms})\n(set-option :memory_max_size {})\n",
+            budget::memory_mb()
+        );
         for (n, t) in f
             .args
             .iter()
@@ -78,24 +89,26 @@ impl Solver for Z3<'_> {
         {
             let sort = if t.boolean() { "Bool" } else { "Int" };
             script += &format!(
-                "(declare-const v_{n} {sort})\n(assert {})\n",
-                term(&domain(t, leaf(n))).0
+                "(declare-const |v_{n}| {sort})\n(assert {})\n",
+                term(&domain(t, leaf(n)))?.0
             );
         }
-        let (p, pd) = term(&f.p);
-        let (q, qd) = term(&f.q);
-        let (v, vd) = term(b);
-        let inside = term(&domain(&f.out, b.clone())).0;
+        let (p, pd) = term(&f.p)?;
+        let (q, qd) = term(&f.q)?;
+        let (v, vd) = term(b)?;
+        let inside = term(&domain(&f.out, b.clone()))?.0;
         // The candidate witnesses existence. Every satisfying output must equal it.
         for formula in [
             format!("(not {pd})"),
             p.clone(),
             format!(
-                "(and {p} (not (and {qd} {vd} {inside} (=> (= v_result {v}) {q}) (=> {q} (= v_result {v})))))"
+                "(and {p} (not (and {qd} {vd} {inside} (=> (= |v_result| {v}) {q}) (=> {q} (= |v_result| {v})))))"
             ),
         ] {
             script += &format!("(push)\n(assert {formula})\n(check-sat)\n(pop)\n");
         }
+        budget::text(script.len())?;
+        budget::tick()?;
         let mut child = Command::new(self.0)
             .args(["-in", "-smt2", "-T:5"])
             .stdin(Stdio::piped())
@@ -108,7 +121,19 @@ impl Solver for Z3<'_> {
             .unwrap()
             .write_all(script.as_bytes())
             .map_err(|e| e.to_string())?;
+        loop {
+            if child.try_wait().map_err(|e| e.to_string())?.is_some() {
+                break;
+            }
+            if let Err(e) = budget::tick() {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(e);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
         let out = child.wait_with_output().map_err(|e| e.to_string())?;
+        budget::tick()?;
         let s = String::from_utf8_lossy(&out.stdout);
         if verdict(&s, out.status.success())? {
             return Ok(true);
