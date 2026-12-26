@@ -1,0 +1,38 @@
+// Small shop settlement: shipping, discount and total price.
+
+type Weight = Integer[1..30]
+type Price = Integer[1..30]
+type Percent = Integer[0..20]
+type Money = Integer[0..]
+
+fn shipping(weight: Weight, express: Bool, member: Bool) -> Integer[0..1000]
+    ensure result == if express
+        then (if member then 200 + 15 * weight else 220 + 15 * weight)
+        else (if member then 100 + 8 * weight else 120 + 8 * weight)
+    body if express
+        then (if member then 200 + 15 * weight else 220 + 15 * weight)
+        else (if member then 100 + 8 * weight else 120 + 8 * weight)
+
+fn discount(price: Price, member: Bool) -> Percent
+    ensure result == if member
+        then (if price >= 20 then 20 else 10)
+        else (if price >= 20 then 10 else 0)
+    body if member
+        then (if price >= 20 then 20 else 10)
+        else (if price >= 20 then 10 else 0)
+
+fn order_total(weight: Weight, price: Price, express: Bool, member: Bool) -> Integer
+    ensure result == (if express
+        then (if member then 200 + 15 * weight else 220 + 15 * weight)
+        else (if member then 100 + 8 * weight else 120 + 8 * weight))
+        + price
+        - price * (if member
+            then (if price >= 20 then 20 else 10)
+            else (if price >= 20 then 10 else 0)) / 100
+    body shipping(weight, express, member)
+        + price
+        - price * discount(price, member) / 100
+
+fn processing_fee(amount: Money) -> Money
+    ensure result == amount * 3 / 100
+    body amount * 3 / 100

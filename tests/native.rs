@@ -235,6 +235,49 @@ fn native_precondition_and_entry_selection() {
 }
 
 #[test]
+fn native_shop_pricing_and_fee() {
+    let temp = Temp::new();
+    let total = temp.file("order_total.exe");
+    let fee = temp.file("processing_fee.exe");
+    compile_ok(&example("shop.ax"), Some("order_total"), &total);
+    compile_ok(&example("shop.ax"), Some("processing_fee"), &fee);
+    for (args, expected) in [
+        (["10", "25", "false", "true"], "200"),
+        (["30", "19", "true", "false"], "689"),
+        (["20", "30", "true", "true"], "524"),
+        (["1", "1", "false", "false"], "129"),
+    ] {
+        let out = run(&total, &args);
+        assert!(out.status.success(), "{args:?}: {}", stderr_text(&out));
+        assert_eq!(stdout_text(&out), expected, "{args:?}");
+    }
+    let invalid: [&[&str]; 4] = [
+        &["0", "25", "false", "true"],
+        &["10", "31", "false", "true"],
+        &["10", "25", "maybe", "true"],
+        &["10", "25", "false"],
+    ];
+    for args in invalid {
+        let out = run(&total, args);
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert!(out.stdout.is_empty(), "{args:?}");
+    }
+    for (input, expected) in [
+        ("101", "3"),
+        (
+            "1000000000000000000000000000000",
+            "30000000000000000000000000000",
+        ),
+    ] {
+        let out = run(&fee, &[input]);
+        assert!(out.status.success(), "{input}: {}", stderr_text(&out));
+        assert_eq!(stdout_text(&out), expected, "{input}");
+    }
+    let out = run(&fee, &["-1"]);
+    assert_eq!(out.status.code(), Some(2));
+}
+
+#[test]
 fn native_compilation_rejects_wrong_body_before_emitting() {
     let temp = Temp::new();
     let max = fs::read_to_string(example("max.ax")).unwrap();
