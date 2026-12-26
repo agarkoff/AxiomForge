@@ -28,23 +28,44 @@ impl Drop for Temp {
     }
 }
 
-fn compile(src: &Path, entry: Option<&str>, out: &Path) -> Output {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_axiom"));
-    cmd.arg("compile").arg(src);
-    if let Some(entry) = entry {
-        cmd.arg("--entry").arg(entry);
-    }
-    cmd.arg("--out").arg(out);
-    cmd.output().unwrap()
+fn compile(src: &Path, out: &Path) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_axiom"))
+        .arg("compile")
+        .arg(src)
+        .arg("--out")
+        .arg(out)
+        .output()
+        .unwrap()
 }
-fn compile_ok(src: &Path, entry: Option<&str>, out: &Path) {
-    let result = compile(src, entry, out);
+fn compile_ok(src: &Path, out: &Path) {
+    let result = compile(src, out);
     assert!(
         result.status.success(),
         "compile failed: stdout={} stderr={}",
         String::from_utf8_lossy(&result.stdout),
         String::from_utf8_lossy(&result.stderr)
     );
+}
+fn with_entry(source: &str, function: &str) -> String {
+    let needle = format!("fn {function}(");
+    let pos = source
+        .find(&needle)
+        .unwrap_or_else(|| panic!("missing function {function}"));
+    format!("{}entry {}", &source[..pos], &source[pos..])
+}
+fn write_module(temp: &Temp, name: &str, source: &str) -> PathBuf {
+    let path = temp.file(name);
+    fs::write(&path, source).unwrap();
+    path
+}
+fn compile_function(temp: &Temp, example_name: &str, function: &str, out: &Path) {
+    let base = fs::read_to_string(example(example_name)).unwrap();
+    let src = write_module(
+        temp,
+        &format!("{function}.ax"),
+        &with_entry(&base, function),
+    );
+    compile_ok(&src, out);
 }
 fn run(path: &Path, args: &[&str]) -> Output {
     Command::new(path).args(args).output().unwrap()
@@ -68,7 +89,7 @@ fn example(name: &str) -> PathBuf {
 fn native_max_matches_exact_reference() {
     let temp = Temp::new();
     let exe = temp.file("max.exe");
-    compile_ok(&example("max.ax"), None, &exe);
+    compile_ok(&example("max.ax"), &exe);
     for a in 1..=12 {
         for b in 1..=12 {
             let sa = a.to_string();
@@ -104,8 +125,8 @@ fn native_increment_average_and_invalid_input() {
     let temp = Temp::new();
     let inc = temp.file("increment.exe");
     let avg = temp.file("average.exe");
-    compile_ok(&example("domain.ax"), Some("increment"), &inc);
-    compile_ok(&example("domain.ax"), Some("average"), &avg);
+    compile_function(&temp, "domain.ax", "increment", &inc);
+    compile_function(&temp, "domain.ax", "average", &avg);
     for (input, expected) in [
         ("0", "1"),
         ("-1", "0"),
@@ -157,7 +178,7 @@ fn native_increment_average_and_invalid_input() {
 fn native_boolean_arguments_and_delivery() {
     let temp = Temp::new();
     let exe = temp.file("delivery.exe");
-    compile_ok(&example("delivery.ax"), None, &exe);
+    compile_ok(&example("delivery.ax"), &exe);
     for (args, expected) in [
         (["5", "false", "false"], "15"),
         (["5", "true", "false"], "30"),
@@ -179,10 +200,7 @@ fn native_boolean_arguments_and_delivery() {
 #[test]
 fn native_big_division_and_remainder() {
     let temp = Temp::new();
-    let src = temp.file("big.ax");
-    fs::write(
-        &src,
-        "type Around = Integer[1000000000000000000000000000000..1000000000000000000000000000005]\n\
+    let base = "type Around = Integer[1000000000000000000000000000000..1000000000000000000000000000005]\n\
          type NegativeAround = Integer[-1000000000000000000000000000005..-1000000000000000000000000000000]\n\
          type ThreeAround = Integer[3000000000000000000000000000000..3000000000000000000000000000005]\n\
          fn div_half(a: Around) -> Integer[500000000000000000000000000000..500000000000000000000000000002]\n\
@@ -193,15 +211,16 @@ fn native_big_division_and_remainder() {
              body a / 1000000000000000000000000000000\n\
          fn rem_neg(a: NegativeAround) -> Integer[-5..0]\n\
              ensure result == a % 1000000000000000000000000000000\n\
-             body a % 1000000000000000000000000000000\n",
-    )
-    .unwrap();
+             body a % 1000000000000000000000000000000\n";
     let half = temp.file("half.exe");
     let three = temp.file("three.exe");
     let rem = temp.file("rem.exe");
-    compile_ok(&src, Some("div_half"), &half);
-    compile_ok(&src, Some("div_three"), &three);
-    compile_ok(&src, Some("rem_neg"), &rem);
+    let src_div_half = write_module(&temp, "div_half.ax", &with_entry(base, "div_half"));
+    compile_ok(&src_div_half, &half);
+    let src_div_three = write_module(&temp, "div_three.ax", &with_entry(base, "div_three"));
+    compile_ok(&src_div_three, &three);
+    let src_rem_neg = write_module(&temp, "rem_neg.ax", &with_entry(base, "rem_neg"));
+    compile_ok(&src_rem_neg, &rem);
     for (exe, input, expected) in [
         (
             &half,
@@ -221,11 +240,15 @@ fn native_big_division_and_remainder() {
 fn native_precondition_and_entry_selection() {
     let temp = Temp::new();
     let exe = temp.file("earlier.exe");
-    let missing = compile(&example("order.ax"), None, &exe);
+    let missing = compile(&example("order.ax"), &exe);
     assert!(!missing.status.success());
-    assert!(stderr_text(&missing).contains("choose --entry"));
+    assert!(
+        stderr_text(&missing).contains("no entry function"),
+        "{}",
+        stderr_text(&missing)
+    );
     assert!(!exe.exists());
-    compile_ok(&example("order.ax"), Some("earlier"), &exe);
+    compile_function(&temp, "order.ax", "earlier", &exe);
     let out = run(&exe, &["3", "5"]);
     assert!(out.status.success(), "{}", stderr_text(&out));
     assert_eq!(stdout_text(&out), "3");
@@ -239,21 +262,25 @@ fn native_shop_pricing_and_fee() {
     let temp = Temp::new();
     let total = temp.file("order_total.exe");
     let fee = temp.file("processing_fee.exe");
-    compile_ok(&example("shop.ax"), Some("order_total"), &total);
-    compile_ok(&example("shop.ax"), Some("processing_fee"), &fee);
+    compile_ok(&example("shop.ax"), &total);
+    compile_ok(&example("fee.ax"), &fee);
     for (args, expected) in [
-        (["10", "25", "false", "true"], "200"),
+        (["10", "25", "false", "true"], "203"),
         (["30", "19", "true", "false"], "689"),
-        (["20", "30", "true", "true"], "524"),
+        (["20", "30", "true", "true"], "527"),
         (["1", "1", "false", "false"], "129"),
+        (["750", "999999", "true", "false"], "911470"),
+        (["750", "999999", "false", "true"], "806100"),
+        (["10", "1000001", "false", "false"], "900201"),
     ] {
         let out = run(&total, &args);
         assert!(out.status.success(), "{args:?}: {}", stderr_text(&out));
         assert_eq!(stdout_text(&out), expected, "{args:?}");
     }
-    let invalid: [&[&str]; 4] = [
+    let invalid: [&[&str]; 5] = [
         &["0", "25", "false", "true"],
-        &["10", "31", "false", "true"],
+        &["10", "0", "false", "true"],
+        &["10", "-1", "false", "true"],
         &["10", "25", "maybe", "true"],
         &["10", "25", "false"],
     ];
@@ -284,7 +311,7 @@ fn native_compilation_rejects_wrong_body_before_emitting() {
     let src = temp.file("min.ax");
     fs::write(&src, format!("{max}\n    body if a < b then a else b\n")).unwrap();
     let exe = temp.file("rejected.exe");
-    let out = compile(&src, None, &exe);
+    let out = compile(&src, &exe);
     assert!(!out.status.success());
     assert!(!exe.exists());
     assert!(out.stdout.is_empty());

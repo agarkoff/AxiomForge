@@ -136,9 +136,8 @@ fn argument_growth_respects_total_steps() {
             .collect::<Vec<_>>()
             .join(",");
 
-        let source = format!(
-            "fn f({args})->Integer ensure result == (if x0*x0 >= 0 then x0 else x1) body if x0*x0 >= 0 then x0 else x1"
-        );
+        let source =
+            format!("fn f({args})->Integer ensure result == x0 body if x0*x0 >= 0 then x0 else x1");
         let limits = budget::Limits {
             steps: 4000,
             ..Default::default()

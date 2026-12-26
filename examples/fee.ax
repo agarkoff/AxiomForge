@@ -1,0 +1,7 @@
+// Processing fee for a non-negative amount of money.
+
+type Money = Integer[0..]
+
+entry fn processing_fee(amount: Money) -> Money
+    ensure result == amount * 3 / 100
+    body amount * 3 / 100

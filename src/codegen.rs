@@ -508,21 +508,14 @@ fn emit_object(funs: &[Fun], entry: &Fun) -> R<(Vec<u8>, EntryMeta)> {
 
 static BUILD_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-pub(super) fn compile(funs: &[Fun], entry_name: Option<&str>, out: &str) -> R<()> {
-    let entry = match entry_name {
-        Some(name) => funs
-            .iter()
-            .find(|f| f.name == name)
-            .ok_or_else(|| format!("unknown entry function {name}"))?,
-        None if funs.len() == 1 => &funs[0],
-        None => {
-            let names = funs
-                .iter()
-                .map(|f| f.name.as_str())
-                .collect::<Vec<_>>()
-                .join(", ");
-            return Err(format!("multiple functions; choose --entry NAME ({names})").into());
+pub(super) fn compile(funs: &[Fun], out: &str) -> R<String> {
+    let entries: Vec<&Fun> = funs.iter().filter(|f| f.entry).collect();
+    let entry = match entries.as_slice() {
+        [entry] => *entry,
+        [] => {
+            return Err("module has no entry function; mark one with entry fn".into());
         }
+        _ => return Err("multiple entry functions".into()),
     };
     let (object, meta) = emit_object(funs, entry)?;
     let unique = format!(
@@ -573,5 +566,6 @@ pub(super) fn compile(funs: &[Fun], entry_name: Option<&str>, out: &str) -> R<()
         Ok(())
     })();
     let _ = std::fs::remove_dir_all(&dir);
-    result
+    result?;
+    Ok(entry.name.clone())
 }

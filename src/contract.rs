@@ -45,6 +45,20 @@ fn simplify(x: E) -> E {
     }
 }
 
+fn subtype(actual: &Ty, expected: &Ty) -> bool {
+    match (actual, expected) {
+        (Ty::Bool, Ty::Bool) => true,
+        (Ty::Int(al, ah), Ty::Int(el, eh)) => {
+            el.as_ref()
+                .is_none_or(|e| al.as_ref().is_some_and(|a| a >= e))
+                && eh
+                    .as_ref()
+                    .is_none_or(|e| ah.as_ref().is_some_and(|a| a <= e))
+        }
+        _ => false,
+    }
+}
+
 pub(super) fn abstract_calls(f: &Fun, x: &E, done: &Map<String, Fun>) -> R<(Fun, E)> {
     struct Builder<'a> {
         done: &'a Map<String, Fun>,
@@ -76,8 +90,19 @@ pub(super) fn abstract_calls(f: &Fun, x: &E, done: &Map<String, Fun>) -> R<(Fun,
                 if check(&v, &self.env)? != t.boolean() {
                     return Err(format!("type error: {name}").into());
                 }
-                valid = both(valid, bin("==", v.clone(), v.clone()));
-                valid = both(valid, domain(t, v.clone()));
+                // A direct caller parameter already obeys its declared type.
+                // Skip redundant self-equality and range checks in that case.
+                let from_param = v.1.is_empty()
+                    && self
+                        .f
+                        .args
+                        .iter()
+                        .find(|(param, _)| param == &v.0)
+                        .is_some_and(|(_, actual)| subtype(actual, t));
+                if !from_param {
+                    valid = both(valid, bin("==", v.clone(), v.clone()));
+                    valid = both(valid, domain(t, v.clone()));
+                }
                 substitutions.insert(k.clone(), v);
             }
             valid = simplify(both(valid, subst(&callee.p, &substitutions)));

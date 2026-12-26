@@ -2,7 +2,7 @@
 type Weight = Integer[1..30]
 type Cost = Integer[0..100]
 
-fn delivery(weight: Weight, remote: Bool, member: Bool) -> Cost
+entry fn delivery(weight: Weight, remote: Bool, member: Bool) -> Cost
     ensure result >= 0
     ensure result <= 100
     ensure if member then result == 0

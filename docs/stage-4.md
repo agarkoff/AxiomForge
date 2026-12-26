@@ -70,7 +70,7 @@ record Transfer
 Тело перехода в первом срезе — конструктор записи, возможно с условными выражениями внутри полей:
 
 ```text
-fn transfer(state: Accounts, event: Transfer) -> Accounts
+entry fn transfer(state: Accounts, event: Transfer) -> Accounts
     require event.from != event.to
     require event.amount <= (
         if event.from == 0 then state.alice
@@ -190,7 +190,7 @@ transfer.exe <alice> <bob> <carol> <from> <to> <amount>
 Сборка использует ту же двухшаговую схему, что и третий этап: сначала проверка под общим бюджетом и надзором процесса, затем генерация кода Cranelift и компоновка с библиотекой исполнения. Команда:
 
 ```powershell
-cargo run -- compile examples/accounts.ax --entry transfer --out transfer.exe
+cargo run -- compile examples/accounts.ax --out transfer.exe
 .\transfer.exe 500 300 200 0 1 100
 ```
 

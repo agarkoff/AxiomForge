@@ -66,6 +66,7 @@ struct Fun {
     p: E,
     q: E,
     body: Option<E>,
+    entry: bool,
 }
 struct Parser {
     t: Vec<String>,
@@ -102,7 +103,7 @@ impl Parser {
     }
     fn name(&mut self) -> R<String> {
         let s = self.pop()?;
-        if !ident(&s)||"fn type Integer Bool true false if then else not and or in result require ensure body".split_whitespace().any(|w|w==s){return Err(format!("invalid name {s}").into())}
+        if !ident(&s)||"fn type entry Integer Bool true false if then else not and or in result require ensure body".split_whitespace().any(|w|w==s){return Err(format!("invalid name {s}").into())}
         Ok(s)
     }
     fn bound(&mut self) -> R<N> {
@@ -219,9 +220,14 @@ impl Parser {
     }
     fn module(&mut self) -> R<Vec<Fun>> {
         let mut fs: Vec<Fun> = vec![];
+        let mut entry_seen = false;
         while !self.peek().is_empty() {
             budget::tick()?;
+            let is_entry = self.take("entry");
             let alias = self.take("type");
+            if is_entry && alias {
+                return Err("entry must be followed by fn".into());
+            }
             if !alias {
                 self.need("fn")?
             }
@@ -238,6 +244,10 @@ impl Parser {
                 self.types.insert(name, t);
                 continue;
             }
+            if is_entry && entry_seen {
+                return Err("multiple entry functions".into());
+            }
+            entry_seen |= is_entry;
             self.need("(")?;
             let mut args: Vec<(String, Ty)> = vec![];
             if !self.take(")") {
@@ -279,6 +289,7 @@ impl Parser {
                 p,
                 q,
                 body,
+                entry: is_entry,
             })
         }
         if fs.is_empty() {
@@ -447,6 +458,38 @@ fn values(t: &Ty) -> (Vec<N>, bool) {
     v.dedup();
     (v, false)
 }
+fn divisor_nonzero(x: &E, f: &Fun) -> bool {
+    interval(x, f).is_some_and(|(l, h)| match (l, h) {
+        (Some(a), Some(b)) => a > N::from(0) || b < N::from(0),
+        _ => false,
+    })
+}
+fn total_expr(x: &E, f: &Fun) -> bool {
+    if x.1.is_empty() {
+        return matches!(x.0.as_str(), "true" | "false")
+            || x.0.parse::<N>().is_ok()
+            || f.args.iter().any(|(k, _)| k == &x.0);
+    }
+    match x.0.as_str() {
+        "neg" | "not" => total_expr(&x.1[0], f),
+        "+" | "-" | "*" | "and" | "or" | "==" | "!=" | "<" | "<=" | ">" | ">=" => {
+            x.1.iter().all(|a| total_expr(a, f))
+        }
+        "if" => {
+            x.1.len() == 3
+                && total_expr(&x.1[0], f)
+                && total_expr(&x.1[1], f)
+                && total_expr(&x.1[2], f)
+        }
+        "/" | "%" => {
+            x.1.len() == 2
+                && total_expr(&x.1[0], f)
+                && total_expr(&x.1[1], f)
+                && divisor_nonzero(&x.1[1], f)
+        }
+        _ => false,
+    }
+}
 fn interval(x: &E, f: &Fun) -> Option<(Option<N>, Option<N>)> {
     budget::tick().ok()?;
     if x.1.is_empty() {
@@ -458,6 +501,22 @@ fn interval(x: &E, f: &Fun) -> Option<(Option<N>, Option<N>)> {
             .iter()
             .find(|(k, _)| k == &x.0)
             .map(|(_, t)| t.range());
+    }
+    if x.0 == "if" {
+        if x.1.len() != 3 || !total_expr(&x.1[0], f) {
+            return None;
+        }
+        let (l1, h1) = interval(&x.1[1], f)?;
+        let (l2, h2) = interval(&x.1[2], f)?;
+        let low = match (l1, l2) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            _ => None,
+        };
+        let high = match (h1, h2) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            _ => None,
+        };
+        return Some((low, high));
     }
     if !matches!(x.0.as_str(), "neg" | "+" | "-" | "*" | "/") {
         return None;
@@ -501,6 +560,14 @@ fn interval(x: &E, f: &Fun) -> Option<(Option<N>, Option<N>)> {
                         pair
                     });
                 }
+            }
+            if let (Some(l), Some(a)) = (&l, &a)
+                && l >= &N::from(0)
+                && a >= &N::from(0)
+            {
+                let low = l * a;
+                let high = h.zip(b).map(|(x, y)| x * y);
+                return Some((Some(low), high));
             }
             let (l, h, a, b) = (l?, h?, a?, b?);
             let v = [&l * &a, &l * &b, &h * &a, &h * &b];
@@ -879,7 +946,6 @@ struct Options {
     path: String,
     explicit: bool,
     z3: Option<String>,
-    entry: Option<String>,
     out: Option<String>,
     emit_verified: Option<String>,
     limits: budget::Limits,
@@ -887,7 +953,7 @@ struct Options {
 }
 impl Options {
     fn parse(args: &[String]) -> R<Self> {
-        let usage = "axiom check|synthesize|compile FILE [--no-synth] [--z3 PATH] [--entry NAME] [--out PATH] [--time-ms N] [--memory-mb N] [--candidates N] [--steps N] [--nodes N] [--stats]";
+        let usage = "axiom check|synthesize|compile FILE [--no-synth] [--z3 PATH] [--out PATH] [--time-ms N] [--memory-mb N] [--candidates N] [--steps N] [--nodes N] [--stats]";
         let mut a = args.iter();
         let command = a.next().ok_or(usage)?.clone();
         if !matches!(command.as_str(), "check" | "synthesize" | "compile") {
@@ -898,7 +964,6 @@ impl Options {
             path: a.next().ok_or(usage)?.clone(),
             explicit: false,
             z3: None,
-            entry: None,
             out: None,
             emit_verified: None,
             limits: budget::Limits::default(),
@@ -909,7 +974,6 @@ impl Options {
                 "--no-synth" => o.explicit = true,
                 "--stats" => o.stats = true,
                 "--z3" => o.z3 = Some(a.next().ok_or(usage)?.clone()),
-                "--entry" => o.entry = Some(a.next().ok_or(usage)?.clone()),
                 "--out" => o.out = Some(a.next().ok_or(usage)?.clone()),
                 "--emit-verified" => o.emit_verified = Some(a.next().ok_or(usage)?.clone()),
                 "--time-ms" | "--memory-mb" | "--candidates" | "--steps" | "--nodes" => {
@@ -981,8 +1045,7 @@ fn compile_from_artifact(options: &Options, artifact: &str) -> R<()> {
         .out
         .as_deref()
         .ok_or("compile requires --out PATH")?;
-    codegen::compile(&funs, options.entry.as_deref(), out)?;
-    let entry = options.entry.as_deref().unwrap_or(&funs[0].name);
+    let entry = codegen::compile(&funs, out)?;
     println!("compiled {entry} -> {out}");
     Ok(())
 }

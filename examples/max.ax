@@ -1,4 +1,4 @@
-fn max(a: Integer, b: Integer) -> Integer
+entry fn max(a: Integer, b: Integer) -> Integer
     ensure result >= a
     ensure result >= b
     ensure result in {a, b}

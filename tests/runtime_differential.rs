@@ -118,11 +118,17 @@ fn module_source() -> String {
 }
 
 fn compile_entry(src: &Path, entry: &str, out: &Path) {
+    let text = fs::read_to_string(src).unwrap();
+    let needle = format!("fn {entry}(");
+    let pos = text
+        .find(&needle)
+        .unwrap_or_else(|| panic!("missing function {entry}"));
+    let marked = format!("{}entry {}", &text[..pos], &text[pos..]);
+    let marked_path = src.with_file_name(format!("entry_{entry}.ax"));
+    fs::write(&marked_path, marked).unwrap();
     let result = Command::new(env!("CARGO_BIN_EXE_axiom"))
         .arg("compile")
-        .arg(src)
-        .arg("--entry")
-        .arg(entry)
+        .arg(&marked_path)
         .arg("--out")
         .arg(out)
         .output()

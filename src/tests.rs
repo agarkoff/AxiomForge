@@ -219,6 +219,23 @@ fn linear_equations() {
     );
 }
 #[test]
+fn entry_is_declared_in_source() {
+    run("entry fn f()->Integer ensure result==1 body 1", true, None).unwrap();
+    reject(
+        "entry fn f()->Integer ensure result==1 body 1 entry fn g()->Integer ensure result==2 body 2",
+        "multiple entry functions",
+    );
+    reject(
+        "entry type A = Integer[0..1]",
+        "entry must be followed by fn",
+    );
+    reject(
+        "entry fn entry()->Integer ensure result==1 body 1",
+        "invalid name entry",
+    );
+}
+
+#[test]
 fn round_trip_synthesized_body() {
     for s in [
         include_str!("../examples/linear.ax"),
