@@ -1,0 +1,362 @@
+#![cfg(windows)]
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+struct Temp(PathBuf);
+impl Temp {
+    fn new() -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "axiom-stage4-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+    fn file(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+}
+impl Drop for Temp {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn z3() -> Option<String> {
+    if let Ok(path) = std::env::var("AXIOM_Z3")
+        && Path::new(&path).exists()
+    {
+        return Some(path);
+    }
+    let local = Path::new(env!("CARGO_MANIFEST_DIR")).join(".tools/bin/z3.exe");
+    if local.exists() {
+        return Some(local.to_string_lossy().into_owned());
+    }
+    None
+}
+
+fn axiom(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_axiom"))
+        .args(args)
+        .output()
+        .unwrap()
+}
+fn stderr_text(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stderr).trim().to_string()
+}
+fn stdout_text(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+fn run(path: &Path, args: &[&str]) -> Output {
+    Command::new(path).args(args).output().unwrap()
+}
+
+#[test]
+fn native_binary_search() {
+    let Some(z3) = z3() else {
+        return;
+    };
+    let temp = Temp::new();
+    let exe = temp.file("binary_search.exe");
+    let out = axiom(&[
+        "compile",
+        "examples/binary_search.ax",
+        "--z3",
+        &z3,
+        "--out",
+        exe.to_str().unwrap(),
+    ]);
+    assert!(out.status.success(), "{}", stderr_text(&out));
+    for (array, key, expected) in [
+        ("[1,3,5,8,13]", "1", "0"),
+        ("[1,3,5,8,13]", "8", "3"),
+        ("[1,3,5,8,13]", "13", "4"),
+        ("[1,3,5,8,13]", "4", "-1"),
+        ("[]", "1", "-1"),
+        ("[-5,-1,0,2]", "0", "2"),
+        (
+            "[999999999999999999999999999999,1000000000000000000000000000000,1000000000000000000000000000001]",
+            "1000000000000000000000000000000",
+            "1",
+        ),
+    ] {
+        let out = run(&exe, &[array, key]);
+        assert!(out.status.success(), "{array} {key}: {}", stderr_text(&out));
+        assert_eq!(stdout_text(&out), expected, "{array} {key}");
+    }
+    let out = run(&exe, &["[1,2,2,2,3]", "2"]);
+    assert!(out.status.success(), "{}", stderr_text(&out));
+    let index: usize = stdout_text(&out).parse().unwrap();
+    assert!((1..=3).contains(&index));
+    let out = run(&exe, &["[3,1,2]", "1"]);
+    assert_eq!(out.status.code(), Some(3));
+    assert!(stderr_text(&out).contains("precondition violated"));
+    for args in [
+        vec!["[1,2", "1"],
+        vec!["1,2,3", "1"],
+        vec!["[1,2,3]"],
+        vec!["[1,2,3]", "1", "2"],
+    ] {
+        let out = run(&exe, &args);
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert!(out.stdout.is_empty(), "{args:?}");
+    }
+}
+
+#[test]
+fn native_array_write_modifies() {
+    let Some(z3) = z3() else {
+        return;
+    };
+    let temp = Temp::new();
+    let src = temp.file("write.ax");
+    fs::write(
+        &src,
+        "entry proc set_and_read(a: Array<Integer>, i: Integer, key: Integer) -> Integer\n\
+             require 0 <= i and i < length(a)\n\
+             ensure result == key\n\
+             modifies a\n\
+         {\n\
+             a[i] := key;\n\
+             return a[i];\n\
+         }\n",
+    )
+    .unwrap();
+    let exe = temp.file("write.exe");
+    let out = axiom(&[
+        "compile",
+        src.to_str().unwrap(),
+        "--z3",
+        &z3,
+        "--out",
+        exe.to_str().unwrap(),
+    ]);
+    assert!(out.status.success(), "{}", stderr_text(&out));
+    let out = run(&exe, &["[1,2,3]", "1", "99"]);
+    assert!(out.status.success(), "{}", stderr_text(&out));
+    assert_eq!(stdout_text(&out), "99");
+    let out = run(&exe, &["[1,2,3]", "3", "4"]);
+    assert_eq!(out.status.code(), Some(3));
+    let out = run(&exe, &["[1,2,3]", "-1", "4"]);
+    assert_eq!(out.status.code(), Some(3));
+}
+
+#[test]
+fn rejects_bad_array_programs_with_counterexamples() {
+    let Some(z3) = z3() else {
+        return;
+    };
+    let temp = Temp::new();
+    let cases = [
+        (
+            "bounds.ax",
+            "entry proc bad(a: Array<Integer>) -> Integer\n\
+                 ensure result == a[0]\n\
+                 reads a\n\
+             {\n\
+                 return a[1];\n\
+             }\n",
+            "counterexample",
+        ),
+        (
+            "post.ax",
+            "entry proc wrong() -> Integer\n\
+                 ensure result == 0\n\
+             {\n\
+                 return 1;\n\
+             }\n",
+            "counterexample",
+        ),
+        (
+            "invariant.ax",
+            "entry proc bad_loop() -> Integer\n\
+                 ensure result == 0\n\
+             {\n\
+                 var i: Integer := 1;\n\
+                 while i > 0\n\
+                     invariant i >= 0\n\
+                     decreases i\n\
+                 {\n\
+                     i := i - 2;\n\
+                 }\n\
+                 return 0;\n\
+             }\n",
+            "counterexample",
+        ),
+        (
+            "decreases.ax",
+            "entry proc spin() -> Integer\n\
+                 ensure result == 0\n\
+             {\n\
+                 var i: Integer := 1;\n\
+                 while i > 0\n\
+                     invariant i >= 0\n\
+                     decreases i\n\
+                 {\n\
+                     i := i;\n\
+                 }\n\
+                 return 0;\n\
+             }\n",
+            "counterexample",
+        ),
+        (
+            "modifies.ax",
+            "entry proc edit(a: Array<Integer>) -> Integer\n\
+                 ensure result == 0\n\
+                 reads a\n\
+             {\n\
+                 a[0] := 1;\n\
+                 return 0;\n\
+             }\n",
+            "modifying array a requires modifies a",
+        ),
+        (
+            "uniqueness.ax",
+            "fn amb(x: Integer) -> Integer\n\
+                 ensure result >= x\n\
+                 body x + 1\n\
+             entry proc dummy() -> Integer\n\
+                 ensure result == 0\n\
+             {\n\
+                 return 0;\n\
+             }\n",
+            "counterexample",
+        ),
+    ];
+    for (name, source, needle) in cases {
+        let src = temp.file(name);
+        fs::write(&src, source).unwrap();
+        let out = axiom(&[
+            "check",
+            src.to_str().unwrap(),
+            "--z3",
+            &z3,
+            "--time-ms",
+            "20000",
+        ]);
+        assert!(!out.status.success(), "{name}");
+        let err = stderr_text(&out);
+        assert!(err.contains(needle), "{name}: {err}");
+    }
+}
+
+#[test]
+fn mutated_binary_search_is_rejected() {
+    let Some(z3) = z3() else {
+        return;
+    };
+    let temp = Temp::new();
+    let original =
+        fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/binary_search.ax"))
+            .unwrap();
+    let mutations = [
+        (
+            "no_sorted_precondition",
+            original.replace("    require sorted(a)\n", ""),
+        ),
+        (
+            "wrong_not_found",
+            original.replace("return -1;", "return 0;"),
+        ),
+        (
+            "non_terminating_update",
+            original.replace("lo := mid + 1;", "lo := mid;"),
+        ),
+        (
+            "skips_equal_key",
+            original.replace("if a[mid] < key {", "if a[mid] <= key {"),
+        ),
+    ];
+    for (name, source) in mutations {
+        let src = temp.file(&format!("{name}.ax"));
+        fs::write(&src, source).unwrap();
+        let out = axiom(&[
+            "check",
+            src.to_str().unwrap(),
+            "--z3",
+            &z3,
+            "--time-ms",
+            "20000",
+        ]);
+        assert!(!out.status.success(), "{name}: unexpectedly accepted");
+        let err = stderr_text(&out);
+        assert!(err.contains("counterexample"), "{name}: {err}");
+    }
+}
+
+#[test]
+fn native_swap_old_and_countdown_loop() {
+    let Some(z3) = z3() else {
+        return;
+    };
+    let temp = Temp::new();
+    let swap = temp.file("swap.ax");
+    fs::write(
+        &swap,
+        "entry proc swap(a: Array<Integer>, i: Integer, j: Integer) -> Integer\n\
+             require 0 <= i and i < length(a) and 0 <= j and j < length(a) and i != j\n\
+             ensure result == old(a[i])\n\
+             ensure a[i] == old(a[j])\n\
+             ensure a[j] == old(a[i])\n\
+             modifies a\n\
+         {\n\
+             var t: Integer := a[i];\n\
+             a[i] := a[j];\n\
+             a[j] := t;\n\
+             return t;\n\
+         }\n",
+    )
+    .unwrap();
+    let swap_exe = temp.file("swap.exe");
+    let out = axiom(&[
+        "compile",
+        swap.to_str().unwrap(),
+        "--z3",
+        &z3,
+        "--out",
+        swap_exe.to_str().unwrap(),
+    ]);
+    assert!(out.status.success(), "{}", stderr_text(&out));
+    let out = run(&swap_exe, &["[10,20,30]", "0", "2"]);
+    assert!(out.status.success(), "{}", stderr_text(&out));
+    assert_eq!(stdout_text(&out), "10");
+    let out = run(&swap_exe, &["[10,20,30]", "0", "0"]);
+    assert_eq!(out.status.code(), Some(3));
+
+    let countdown = temp.file("countdown.ax");
+    fs::write(
+        &countdown,
+        "entry proc countdown(n: Integer) -> Integer\n\
+             require n >= 0\n\
+             ensure result == 0\n\
+         {\n\
+             var i: Integer := n;\n\
+             while i > 0\n\
+                 invariant 0 <= i\n\
+                 decreases i\n\
+             {\n\
+                 i := i - 1;\n\
+             }\n\
+             return 0;\n\
+         }\n",
+    )
+    .unwrap();
+    let countdown_exe = temp.file("countdown.exe");
+    let out = axiom(&[
+        "compile",
+        countdown.to_str().unwrap(),
+        "--z3",
+        &z3,
+        "--out",
+        countdown_exe.to_str().unwrap(),
+    ]);
+    assert!(out.status.success(), "{}", stderr_text(&out));
+    let out = run(&countdown_exe, &["100"]);
+    assert!(out.status.success(), "{}", stderr_text(&out));
+    assert_eq!(stdout_text(&out), "0");
+}

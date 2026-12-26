@@ -10,6 +10,7 @@ mod derive;
 enum Ty {
     Bool,
     Int(Option<N>, Option<N>),
+    Array(Box<Ty>),
 }
 impl Ty {
     fn range(&self) -> (Option<N>, Option<N>) {
@@ -20,6 +21,9 @@ impl Ty {
     }
     fn boolean(&self) -> bool {
         matches!(self, Self::Bool)
+    }
+    fn array(&self) -> bool {
+        matches!(self, Self::Array(_))
     }
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -42,6 +46,9 @@ impl std::fmt::Display for E {
         match self.0.as_str() {
             s if a.is_empty() && !s.starts_with('@') => write!(f, "{s}"),
             "if" => write!(f, "(if {} then {} else {})", a[0], a[1], a[2]),
+            "index" => write!(f, "({}[{}])", a[0], a[1]),
+            "forall_b" => write!(f, "(forall {} in {}..{} :: {})", a[0], a[1], a[2], a[3]),
+            "exists_b" => write!(f, "(exists {} in {}..{} :: {})", a[0], a[1], a[2], a[3]),
             s if s.starts_with('@') => write!(
                 f,
                 "{}({})",
@@ -58,7 +65,7 @@ impl std::fmt::Display for E {
         }
     }
 }
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 struct Fun {
     name: String,
     args: Vec<(String, Ty)>,
@@ -67,6 +74,55 @@ struct Fun {
     q: E,
     body: Option<E>,
     entry: bool,
+}
+#[derive(Clone, Debug)]
+enum Stmt {
+    Let {
+        name: String,
+        ty: Ty,
+        init: E,
+        mutable: bool,
+    },
+    Assign {
+        name: String,
+        value: E,
+    },
+    IndexAssign {
+        array: String,
+        index: E,
+        value: E,
+    },
+    If {
+        cond: E,
+        then_body: Vec<Stmt>,
+        else_body: Vec<Stmt>,
+    },
+    While {
+        cond: E,
+        invariants: Vec<E>,
+        decreases: Vec<E>,
+        body: Vec<Stmt>,
+    },
+    Assert(E),
+    Return(Option<E>),
+    Block(Vec<Stmt>),
+}
+#[derive(Clone, Debug)]
+struct Proc {
+    name: String,
+    args: Vec<(String, Ty)>,
+    out: Option<Ty>,
+    p: E,
+    q: E,
+    reads: Vec<String>,
+    modifies: Vec<String>,
+    body: Vec<Stmt>,
+    entry: bool,
+}
+#[derive(Clone, Debug, Default)]
+struct Module {
+    funs: Vec<Fun>,
+    procs: Vec<Proc>,
 }
 struct Parser {
     t: Vec<String>,
@@ -103,7 +159,7 @@ impl Parser {
     }
     fn name(&mut self) -> R<String> {
         let s = self.pop()?;
-        if !ident(&s)||"fn type entry Integer Bool true false if then else not and or in result require ensure body".split_whitespace().any(|w|w==s){return Err(format!("invalid name {s}").into())}
+        if !ident(&s)||"fn proc type entry Array Integer Bool true false if then else not and or in result require requires ensure ensures body var let while invariant decreases assert return reads modifies forall exists old length".split_whitespace().any(|w|w==s){return Err(format!("invalid name {s}").into())}
         Ok(s)
     }
     fn bound(&mut self) -> R<N> {
@@ -135,6 +191,15 @@ impl Parser {
                 Ok(Ty::Int(l, h))
             }
             "Integer" => Ok(Ty::Int(None, None)),
+            "Array" => {
+                self.need("<")?;
+                let inner = self.ty()?;
+                self.need(">")?;
+                if !matches!(inner, Ty::Bool | Ty::Int(None, None)) {
+                    return Err("array element must be Bool or Integer".into());
+                }
+                Ok(Ty::Array(Box::new(inner)))
+            }
             _ => self
                 .types
                 .get(&s)
@@ -168,6 +233,23 @@ impl Parser {
                 self.need("else")?;
                 e("if", vec![c, a, self.expr(0)?])
             }
+            "forall" | "exists" => {
+                let var = self.name()?;
+                self.need("in")?;
+                let lo = self.expr(0)?;
+                self.need("..")?;
+                let hi = self.expr(0)?;
+                self.need("::")?;
+                let body = self.expr(0)?;
+                e(
+                    if s == "forall" {
+                        "forall_b"
+                    } else {
+                        "exists_b"
+                    },
+                    vec![leaf(&var), lo, hi, body],
+                )
+            }
             "-" | "not" => e(if s == "-" { "neg" } else { "not" }, vec![self.expr(6)?]),
             _ if ident(&s) && self.take("(") => {
                 let mut a = vec![];
@@ -189,8 +271,15 @@ impl Parser {
             }
             _ => return Err(format!("bad expression {s}").into()),
         };
+        while self.take("[") {
+            let idx = self.expr(0)?;
+            self.need("]")?;
+            budget::charge(&x)?;
+            x = e("index", vec![x, idx]);
+        }
         loop {
             let prec = match self.peek() {
+                "==>" => 0,
                 "or" => 1,
                 "and" => 2,
                 "==" | "!=" | "<" | ">" | "<=" | ">=" | "in" => 3,
@@ -212,37 +301,177 @@ impl Parser {
                 }
                 self.need("}")?;
                 x = v
+            } else if op == "==>" {
+                let rhs = self.expr(prec + 1)?;
+                x = e("or", vec![e("not", vec![x]), rhs]);
             } else {
                 x = bin(&op, x, self.expr(prec + 1)?)
             }
         }
         Ok(x)
     }
-    fn module(&mut self) -> R<Vec<Fun>> {
-        let mut fs: Vec<Fun> = vec![];
+    fn parse_names(&mut self, out: &mut Vec<String>) -> R<()> {
+        loop {
+            let name = self.name()?;
+            if out.iter().any(|n| n == &name) {
+                return Err(format!("duplicate name {name}").into());
+            }
+            out.push(name);
+            if !self.take(",") {
+                return Ok(());
+            }
+        }
+    }
+    fn parse_block(&mut self) -> R<Vec<Stmt>> {
+        self.need("{")?;
+        let mut body = vec![];
+        while !self.take("}") {
+            if self.peek().is_empty() {
+                return Err("unterminated block".into());
+            }
+            budget::tick()?;
+            body.push(self.parse_stmt()?);
+        }
+        Ok(body)
+    }
+    fn parse_binding(&mut self, mutable: bool) -> R<Stmt> {
+        let name = self.name()?;
+        self.need(":")?;
+        let ty = self.ty()?;
+        if mutable {
+            self.need(":=")?;
+        } else {
+            self.need("=")?;
+        }
+        let init = self.expr(0)?;
+        self.need(";")?;
+        Ok(Stmt::Let {
+            name,
+            ty,
+            init,
+            mutable,
+        })
+    }
+    fn parse_if(&mut self) -> R<Stmt> {
+        let cond = self.expr(0)?;
+        let then_body = self.parse_block()?;
+        let else_body = if self.take("else") {
+            if self.take("if") {
+                vec![self.parse_if()?]
+            } else {
+                self.parse_block()?
+            }
+        } else {
+            vec![]
+        };
+        Ok(Stmt::If {
+            cond,
+            then_body,
+            else_body,
+        })
+    }
+    fn parse_stmt(&mut self) -> R<Stmt> {
+        if self.take("var") {
+            return self.parse_binding(true);
+        }
+        if self.take("let") {
+            return self.parse_binding(false);
+        }
+        if self.take("if") {
+            return self.parse_if();
+        }
+        if self.take("while") {
+            let cond = self.expr(0)?;
+            let mut invariants = vec![];
+            let mut decreases = vec![];
+            loop {
+                if self.take("invariant") {
+                    invariants.push(self.expr(0)?);
+                } else if self.take("decreases") {
+                    decreases.push(self.expr(0)?);
+                } else {
+                    break;
+                }
+            }
+            let body = self.parse_block()?;
+            return Ok(Stmt::While {
+                cond,
+                invariants,
+                decreases,
+                body,
+            });
+        }
+        if self.take("assert") {
+            let cond = self.expr(0)?;
+            self.need(";")?;
+            return Ok(Stmt::Assert(cond));
+        }
+        if self.take("return") {
+            if self.take(";") {
+                return Ok(Stmt::Return(None));
+            }
+            let value = self.expr(0)?;
+            self.need(";")?;
+            return Ok(Stmt::Return(Some(value)));
+        }
+        if self.peek() == "{" {
+            return Ok(Stmt::Block(self.parse_block()?));
+        }
+        let name = self.name()?;
+        if self.take(":=") {
+            let value = self.expr(0)?;
+            self.need(";")?;
+            return Ok(Stmt::Assign { name, value });
+        }
+        if self.take("[") {
+            let index = self.expr(0)?;
+            self.need("]")?;
+            self.need(":=")?;
+            let value = self.expr(0)?;
+            self.need(";")?;
+            return Ok(Stmt::IndexAssign {
+                array: name,
+                index,
+                value,
+            });
+        }
+        Err(format!("expected assignment to {name}").into())
+    }
+    fn module(&mut self) -> R<Module> {
+        let mut module = Module::default();
         let mut entry_seen = false;
         while !self.peek().is_empty() {
             budget::tick()?;
             let is_entry = self.take("entry");
-            let alias = self.take("type");
-            if is_entry && alias {
-                return Err("entry must be followed by fn".into());
-            }
-            if !alias {
-                self.need("fn")?
-            }
-            let name = self.name()?;
-            if fs.iter().any(|f| f.name == name) || self.types.contains_key(&name) {
-                return Err(format!("duplicate {name}").into());
-            }
-            if alias {
+            if self.take("type") {
+                if is_entry {
+                    return Err("entry must be followed by fn or proc".into());
+                }
+                let name = self.name()?;
+                if module.funs.iter().any(|f| f.name == name)
+                    || module.procs.iter().any(|p| p.name == name)
+                    || self.types.contains_key(&name)
+                {
+                    return Err(format!("duplicate {name}").into());
+                }
                 self.need("=")?;
                 let t = self.ty()?;
-                if matches!(t, Ty::Bool | Ty::Int(None, None)) {
+                if matches!(t, Ty::Bool | Ty::Int(None, None) | Ty::Array(_)) {
                     return Err("expected range".into());
                 }
                 self.types.insert(name, t);
                 continue;
+            }
+            let is_proc = self.take("proc");
+            if !is_proc {
+                self.need("fn")?;
+            }
+            let name = self.name()?;
+            if module.funs.iter().any(|f| f.name == name)
+                || module.procs.iter().any(|p| p.name == name)
+                || self.types.contains_key(&name)
+            {
+                return Err(format!("duplicate {name}").into());
             }
             if is_entry && entry_seen {
                 return Err("multiple entry functions".into());
@@ -264,15 +493,62 @@ impl Parser {
                     self.need(",")?
                 }
             }
+            if is_proc {
+                let out = if self.take("->") {
+                    Some(self.ty()?)
+                } else {
+                    None
+                };
+                let mut p = leaf("true");
+                let mut q = leaf("true");
+                let mut q_seen = false;
+                let mut reads = vec![];
+                let mut modifies = vec![];
+                loop {
+                    if self.take("require") || self.take("requires") {
+                        p = both(p, self.expr(0)?);
+                    } else if self.take("ensure") || self.take("ensures") {
+                        let e = self.expr(0)?;
+                        q = if q_seen { both(q, e) } else { e };
+                        q_seen = true;
+                    } else if self.take("reads") {
+                        self.parse_names(&mut reads)?;
+                    } else if self.take("modifies") {
+                        self.parse_names(&mut modifies)?;
+                    } else {
+                        break;
+                    }
+                }
+                if !q_seen {
+                    return Err("ensure required".into());
+                }
+                budget::charge(&p)?;
+                budget::charge(&q)?;
+                let body = self.parse_block()?;
+                module.procs.push(Proc {
+                    name,
+                    args,
+                    out,
+                    p,
+                    q,
+                    reads,
+                    modifies,
+                    body,
+                    entry: is_entry,
+                });
+                continue;
+            }
             self.need("->")?;
             let out = self.ty()?;
             let mut p = leaf("true");
-            while self.take("require") {
+            while self.take("require") || self.take("requires") {
                 p = both(p, self.expr(0)?)
             }
-            self.need("ensure")?;
+            if !(self.take("ensure") || self.take("ensures")) {
+                return Err("expected ensure".into());
+            }
             let mut q = self.expr(0)?;
-            while self.take("ensure") {
+            while self.take("ensure") || self.take("ensures") {
                 q = both(q, self.expr(0)?)
             }
             budget::charge(&p)?;
@@ -282,7 +558,7 @@ impl Parser {
             } else {
                 None
             };
-            fs.push(Fun {
+            module.funs.push(Fun {
                 name,
                 args,
                 out,
@@ -290,18 +566,18 @@ impl Parser {
                 q,
                 body,
                 entry: is_entry,
-            })
+            });
         }
-        if fs.is_empty() {
+        if module.funs.is_empty() && module.procs.is_empty() {
             return Err("no functions".into());
         }
-        Ok(fs)
+        Ok(module)
     }
 }
 fn ident(s: &str) -> bool {
     s.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
 }
-fn parse(src: &str) -> R<Vec<Fun>> {
+fn parse_module(src: &str) -> R<Module> {
     budget::source(src.len())?;
     let mut t = vec![];
     for line in src.lines() {
@@ -314,12 +590,12 @@ fn parse(src: &str) -> R<Vec<Fun>> {
                     .count()
             } else if s.as_bytes()[0].is_ascii_digit() {
                 s.bytes().take_while(u8::is_ascii_digit).count()
-            } else if ["->", "..", "==", "!=", "<=", ">="]
+            } else if let Some(op) = ["==>", "->", "..", "==", "!=", "<=", ">=", ":=", "::"]
                 .iter()
-                .any(|p| s.starts_with(p))
+                .find(|p| s.starts_with(**p))
             {
-                2
-            } else if "()[]{},:=<>+-*/%".contains(s.chars().next().unwrap()) {
+                op.len()
+            } else if "()[]{},:=<>+-*/%;".contains(s.chars().next().unwrap()) {
                 1
             } else {
                 return Err(format!("unexpected token {s}").into());
@@ -336,6 +612,13 @@ fn parse(src: &str) -> R<Vec<Fun>> {
     };
     p.module()
         .map_err(|m| m.context(format!("token {}", p.i + 1)))
+}
+fn parse(src: &str) -> R<Vec<Fun>> {
+    let module = parse_module(src)?;
+    if !module.procs.is_empty() {
+        return Err("procedures require the imperative verification path".into());
+    }
+    Ok(module.funs)
 }
 fn check(x: &E, env: &Map<String, bool>) -> R<bool> {
     let a = x.1.iter().map(|v| check(v, env)).collect::<R<Vec<_>>>()?;
@@ -811,11 +1094,28 @@ fn lines_for(funs: &[Fun]) -> Vec<String> {
         })
         .collect()
 }
+struct VerifiedModule {
+    funs: Vec<Fun>,
+    lines: Vec<String>,
+}
 #[cfg(test)]
 fn run_module(src: &str, explicit: bool, z3: Option<&str>) -> R<Vec<String>> {
-    Ok(lines_for(&verify_module(src, explicit, z3)?))
+    Ok(verify_module(src, explicit, z3)?.lines)
 }
-fn verify_module(src: &str, explicit: bool, z3: Option<&str>) -> R<Vec<Fun>> {
+fn verify_module(src: &str, explicit: bool, z3: Option<&str>) -> R<VerifiedModule> {
+    let module = parse_module(src)?;
+    if imp::is_legacy_module(&module) {
+        let funs = verify_module_legacy(src, explicit, z3)?;
+        let lines = lines_for(&funs);
+        return Ok(VerifiedModule { funs, lines });
+    }
+    let (module, lines) = imp::verify_module(module, z3)?;
+    Ok(VerifiedModule {
+        funs: module.funs,
+        lines,
+    })
+}
+fn verify_module_legacy(src: &str, explicit: bool, z3: Option<&str>) -> R<Vec<Fun>> {
     let mut todo = parse(src)?;
     let mut done = Map::new();
     let mut verified_funs = vec![];
@@ -945,6 +1245,7 @@ fn verify_module(src: &str, explicit: bool, z3: Option<&str>) -> R<Vec<Fun>> {
 mod smt;
 use smt::Z3;
 mod codegen;
+mod imp;
 mod worker;
 #[derive(Clone)]
 struct Options {
@@ -1027,7 +1328,7 @@ fn compile_from_artifact(options: &Options, artifact: &str) -> R<()> {
     let source_limit = options.limits.source_bytes;
     let source = read_source(&options.path, source_limit)?;
     budget::source(source.len())?;
-    let mut funs = parse(&source)?;
+    let mut module = parse_module(&source)?;
     let mut bodies: Map<String, String> = Map::new();
     for line in artifact.lines() {
         if line.is_empty() {
@@ -1038,7 +1339,7 @@ fn compile_from_artifact(options: &Options, artifact: &str) -> R<()> {
             return Err("duplicate verified body".into());
         }
     }
-    for f in &mut funs {
+    for f in &mut module.funs {
         let expr = bodies
             .remove(&f.name)
             .ok_or_else(|| format!("missing verified body for {}", f.name))?;
@@ -1051,7 +1352,7 @@ fn compile_from_artifact(options: &Options, artifact: &str) -> R<()> {
         .out
         .as_deref()
         .ok_or("compile requires --out PATH")?;
-    let entry = codegen::compile(&funs, out)?;
+    let entry = codegen::compile(&module, out)?;
     println!("compiled {entry} -> {out}");
     Ok(())
 }
@@ -1102,16 +1403,16 @@ fn cli() -> R<()> {
     let result = || -> R<Vec<String>> {
         let source = read_source(&options.path, source_limit)?;
         budget::source(source.len())?;
-        let funs = verify_module(&source, options.explicit, options.z3.as_deref())?;
+        let verified = verify_module(&source, options.explicit, options.z3.as_deref())?;
         if let Some(path) = &options.emit_verified {
             let mut text = String::new();
-            for f in &funs {
+            for f in &verified.funs {
                 let body = f.body.as_ref().ok_or("internal: missing verified body")?;
                 text.push_str(&format!("{}\t{}\n", f.name, body));
             }
             std::fs::write(path, text).map_err(|e| e.to_string())?;
         }
-        Ok(lines_for(&funs))
+        Ok(verified.lines)
     }();
     if options.stats {
         let s = budget::stats();

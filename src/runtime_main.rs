@@ -493,6 +493,103 @@ pub extern "C" fn axiom_ge(a: u64, b: u64) -> u64 {
     bool_value(compare(a, b) != Ordering::Less)
 }
 
+#[repr(C)]
+struct AxiomArray {
+    len: u64,
+    data: *mut u64,
+}
+
+fn make_array(values: Vec<u64>) -> u64 {
+    let len = values.len() as u64;
+    let boxed = values.into_boxed_slice();
+    let data = Box::into_raw(boxed) as *mut u64;
+    let header = Box::into_raw(Box::new(AxiomArray { len, data }));
+    header as u64
+}
+fn array_ref(ptr: u64) -> &'static AxiomArray {
+    if ptr == 0 {
+        fault("invalid array value");
+    }
+    unsafe { &*(ptr as *const AxiomArray) }
+}
+fn decode_index(value: u64) -> usize {
+    let n = if is_small(value) {
+        decode_small(value) as i128
+    } else {
+        let big = decode(value);
+        match big.to_small() {
+            Some(n) => n as i128,
+            None => fault("array index is too large"),
+        }
+    };
+    if n < 0 {
+        fault("negative array index");
+    }
+    usize::try_from(n).unwrap_or_else(|_| fault("array index is too large"))
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_array_len(ptr: u64) -> u64 {
+    encode_small(array_ref(ptr).len as i64)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_array_get(ptr: u64, index: u64) -> u64 {
+    let arr = array_ref(ptr);
+    let i = decode_index(index);
+    if i >= arr.len as usize {
+        fault("array index out of bounds");
+    }
+    unsafe { *arr.data.add(i) }
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_array_set(ptr: u64, index: u64, value: u64) -> u64 {
+    let arr = array_ref(ptr);
+    let i = decode_index(index);
+    if i >= arr.len as usize {
+        fault("array index out of bounds");
+    }
+    unsafe {
+        *arr.data.add(i) = value;
+    }
+    0
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_fail() -> u64 {
+    fault("assertion failed");
+}
+
+fn parse_array_int(text: &str) -> Result<u64, (i32, String)> {
+    let inner = text
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .ok_or_else(|| (2, format!("array must look like [a,b,...], got {text}")))?;
+    let mut values = vec![];
+    if !inner.is_empty() {
+        for part in inner.split(',') {
+            let value = Big::parse(part)
+                .map_err(|e| (2, format!("invalid integer {part:?} in array: {e}")))?;
+            values.push(encode_big(value));
+        }
+    }
+    Ok(make_array(values))
+}
+fn parse_array_bool(text: &str) -> Result<u64, (i32, String)> {
+    let inner = text
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .ok_or_else(|| (2, format!("array must look like [true,false], got {text}")))?;
+    let mut values = vec![];
+    if !inner.is_empty() {
+        for part in inner.split(',') {
+            match part {
+                "true" => values.push(1u64),
+                "false" => values.push(0u64),
+                _ => return Err((2, format!("expected true or false in array, got {part}"))),
+            }
+        }
+    }
+    Ok(make_array(values))
+}
+
 unsafe extern "C" {
     fn axiom_entry(args: *const u64, out: *mut u64) -> i64;
 }
@@ -511,16 +608,19 @@ fn run() -> Result<(), (i32, String)> {
     }
     let mut values = Vec::with_capacity(args.len());
     for (text, kind) in args.iter().zip(PARAM_KINDS.iter()) {
-        if *kind == 1 {
-            match text.as_str() {
+        match *kind {
+            1 => match text.as_str() {
                 "true" => values.push(1u64),
                 "false" => values.push(0u64),
                 _ => return Err((2, format!("expected true or false, got {text}"))),
+            },
+            2 => values.push(parse_array_int(text)?),
+            3 => values.push(parse_array_bool(text)?),
+            _ => {
+                let value =
+                    Big::parse(text).map_err(|e| (2, format!("invalid integer {text:?}: {e}")))?;
+                values.push(encode_big(value));
             }
-        } else {
-            let value =
-                Big::parse(text).map_err(|e| (2, format!("invalid integer {text:?}: {e}")))?;
-            values.push(encode_big(value));
         }
     }
     let mut out = 0u64;
@@ -531,19 +631,19 @@ fn run() -> Result<(), (i32, String)> {
         3 => return Err((3, "precondition violated".into())),
         code => return Err((4, format!("runtime failure ({code})"))),
     }
-    if RESULT_IS_BOOL {
-        match out {
+    match RESULT_KIND {
+        2 => {}
+        1 => match out {
             0 => println!("false"),
             1 => println!("true"),
             _ => return Err((4, "invalid boolean result".into())),
+        },
+        _ if is_small(out) => println!("{}", decode_small(out)),
+        _ if out == 0 => return Err((4, "invalid integer result".into())),
+        _ => {
+            let value = unsafe { &*(out as *const Big) };
+            println!("{}", value.text());
         }
-    } else if is_small(out) {
-        println!("{}", decode_small(out));
-    } else if out == 0 {
-        return Err((4, "invalid integer result".into()));
-    } else {
-        let value = unsafe { &*(out as *const Big) };
-        println!("{}", value.text());
     }
     Ok(())
 }

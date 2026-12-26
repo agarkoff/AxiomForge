@@ -20,7 +20,11 @@ cargo run -- compile examples/shop.ax --out order_total.exe
 .\order_total.exe 10 25 false true
 cargo run -- compile examples/car_policy.ax --out can_buy.exe
 .\can_buy.exe 1173681 41927 3417 19024 1200000
+cargo run -- compile examples/binary_search.ax --z3 .tools\bin\z3.exe --out binary_search.exe
+.\binary_search.exe "[1,3,5,8,13]" 8
 ```
+
+Для императивных модулей с массивами и кванторами нужен SMT-решатель (флаг `--z3 PATH` или `AXIOM_Z3` в тестах); собранный `.exe` от него не зависит.
 
 Команды `check` и `synthesize` проверяют весь модуль и печатают подтверждённые тела. По умолчанию отсутствующие тела синтезируются. Флаг `--no-synth` требует явного тела у каждой функции. Ненулевой код выхода означает, что модуль не принят.
 
