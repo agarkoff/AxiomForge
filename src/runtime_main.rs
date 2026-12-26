@@ -1,0 +1,552 @@
+// Runtime linked into native Axiom programs. Compiled together with a small
+// generated wrapper by rustc; native functions are emitted separately by
+// Cranelift and linked from an object file.
+use std::cmp::Ordering;
+
+const BASE: u64 = 1_000_000_000;
+const MAX_LIMBS: usize = 2192;
+const SMALL_MIN: i64 = -(1 << 62);
+const SMALL_MAX: i64 = (1 << 62) - 1;
+
+fn fault(message: &str) -> ! {
+    eprintln!("runtime error: {message}");
+    std::process::exit(4)
+}
+
+#[derive(Clone)]
+struct Big {
+    neg: bool,
+    limbs: Vec<u32>,
+}
+
+impl Big {
+    fn zero() -> Self {
+        Self {
+            neg: false,
+            limbs: vec![],
+        }
+    }
+    fn normalize(&mut self) {
+        while self.limbs.last() == Some(&0) {
+            self.limbs.pop();
+        }
+        if self.limbs.is_empty() {
+            self.neg = false;
+        }
+    }
+    fn check_limit(&self) {
+        if self.limbs.len() > MAX_LIMBS {
+            fault("integer limit exceeded");
+        }
+    }
+    fn from_i128(n: i128) -> Self {
+        let neg = n < 0;
+        let mut value = n.unsigned_abs();
+        let mut limbs = vec![];
+        while value > 0 {
+            limbs.push((value % BASE as u128) as u32);
+            value /= BASE as u128;
+        }
+        Self { neg, limbs }
+    }
+    fn to_small(&self) -> Option<i64> {
+        if self.limbs.len() > 3 {
+            return None;
+        }
+        let mut value: i128 = 0;
+        for limb in self.limbs.iter().rev() {
+            value = value * BASE as i128 + *limb as i128;
+        }
+        if self.neg {
+            value = -value;
+        }
+        if (SMALL_MIN as i128..=SMALL_MAX as i128).contains(&value) {
+            Some(value as i64)
+        } else {
+            None
+        }
+    }
+    fn cmp_abs(&self, other: &Self) -> Ordering {
+        self.limbs
+            .len()
+            .cmp(&other.limbs.len())
+            .then_with(|| self.limbs.iter().rev().cmp(other.limbs.iter().rev()))
+    }
+    fn cmp(&self, other: &Self) -> Ordering {
+        match (self.neg, other.neg) {
+            (true, false) => Ordering::Less,
+            (false, true) => Ordering::Greater,
+            _ => self.cmp_abs(other).map_ordering(self.neg),
+        }
+    }
+    fn add_abs(a: &[u32], b: &[u32]) -> Vec<u32> {
+        let n = a.len().max(b.len());
+        let mut out = Vec::with_capacity(n + 1);
+        let mut carry = 0u64;
+        for i in 0..n {
+            let x = *a.get(i).unwrap_or(&0) as u64;
+            let y = *b.get(i).unwrap_or(&0) as u64;
+            let sum = x + y + carry;
+            out.push((sum % BASE) as u32);
+            carry = sum / BASE;
+        }
+        if carry > 0 {
+            out.push(carry as u32);
+        }
+        out
+    }
+    fn sub_abs(a: &[u32], b: &[u32]) -> Vec<u32> {
+        let mut out = Vec::with_capacity(a.len());
+        let mut borrow = 0i64;
+        for i in 0..a.len() {
+            let x = a[i] as i64 - borrow;
+            let y = *b.get(i).unwrap_or(&0) as i64;
+            if x >= y {
+                out.push((x - y) as u32);
+                borrow = 0;
+            } else {
+                out.push((x + BASE as i64 - y) as u32);
+                borrow = 1;
+            }
+        }
+        while out.last() == Some(&0) {
+            out.pop();
+        }
+        out
+    }
+    fn mul_abs(a: &[u32], b: &[u32]) -> Vec<u32> {
+        if a.is_empty() || b.is_empty() {
+            return vec![];
+        }
+        let mut out = vec![0u32; a.len() + b.len() + 1];
+        for (i, x) in a.iter().enumerate() {
+            let mut carry = 0u64;
+            for (j, y) in b.iter().enumerate() {
+                let cur = out[i + j] as u64 + *x as u64 * *y as u64 + carry;
+                out[i + j] = (cur % BASE) as u32;
+                carry = cur / BASE;
+            }
+            let mut k = i + b.len();
+            while carry > 0 {
+                let cur = out[k] as u64 + carry;
+                out[k] = (cur % BASE) as u32;
+                carry = cur / BASE;
+                k += 1;
+            }
+        }
+        while out.last() == Some(&0) {
+            out.pop();
+        }
+        out
+    }
+    fn mul_small_abs(a: &[u32], k: u32) -> Vec<u32> {
+        if k == 0 || a.is_empty() {
+            return vec![];
+        }
+        let mut out = Vec::with_capacity(a.len() + 1);
+        let mut carry = 0u64;
+        for x in a {
+            let cur = *x as u64 * k as u64 + carry;
+            out.push((cur % BASE) as u32);
+            carry = cur / BASE;
+        }
+        while carry > 0 {
+            out.push((carry % BASE) as u32);
+            carry /= BASE;
+        }
+        while out.last() == Some(&0) {
+            out.pop();
+        }
+        out
+    }
+    fn div_rem_abs(a: &[u32], b: &[u32]) -> (Vec<u32>, Vec<u32>) {
+        if b.is_empty() {
+            fault("division by zero");
+        }
+        let mut q = vec![0u32; a.len()];
+        let mut rem: Vec<u32> = vec![];
+        for i in (0..a.len()).rev() {
+            rem.insert(0, a[i]);
+            while rem.last() == Some(&0) {
+                rem.pop();
+            }
+            if rem.len() < b.len() {
+                continue;
+            }
+            let mut lo: u64 = 0;
+            let mut hi: u64 = BASE - 1;
+            while lo < hi {
+                let mid = (lo + hi) / 2 + (lo + hi) % 2;
+                let prod = Big::mul_small_abs(b, mid as u32);
+                let at_most = rem
+                    .len()
+                    .cmp(&prod.len())
+                    .then_with(|| rem.iter().rev().cmp(prod.iter().rev()));
+                if at_most != Ordering::Less {
+                    lo = mid;
+                } else {
+                    hi = mid - 1;
+                }
+            }
+            q[i] = lo as u32;
+            let prod = Big::mul_small_abs(b, lo as u32);
+            rem = Big::sub_abs(&rem, &prod);
+        }
+        while q.last() == Some(&0) {
+            q.pop();
+        }
+        while rem.last() == Some(&0) {
+            rem.pop();
+        }
+        (q, rem)
+    }
+    fn add(&self, other: &Self) -> Self {
+        let mut out = if self.neg == other.neg {
+            Self {
+                neg: self.neg,
+                limbs: Self::add_abs(&self.limbs, &other.limbs),
+            }
+        } else {
+            match self.cmp_abs(other) {
+                Ordering::Less => Self {
+                    neg: other.neg,
+                    limbs: Self::sub_abs(&other.limbs, &self.limbs),
+                },
+                Ordering::Equal => Self::zero(),
+                Ordering::Greater => Self {
+                    neg: self.neg,
+                    limbs: Self::sub_abs(&self.limbs, &other.limbs),
+                },
+            }
+        };
+        out.normalize();
+        out.check_limit();
+        out
+    }
+    fn neg(&self) -> Self {
+        if self.limbs.is_empty() {
+            return Self::zero();
+        }
+        Self {
+            neg: !self.neg,
+            limbs: self.limbs.clone(),
+        }
+    }
+    fn sub(&self, other: &Self) -> Self {
+        self.add(&other.neg())
+    }
+    fn mul(&self, other: &Self) -> Self {
+        if self.limbs.is_empty() || other.limbs.is_empty() {
+            return Self::zero();
+        }
+        let mut out = Self {
+            neg: self.neg != other.neg,
+            limbs: Self::mul_abs(&self.limbs, &other.limbs),
+        };
+        out.normalize();
+        out.check_limit();
+        out
+    }
+    fn div_rem(&self, other: &Self) -> (Self, Self) {
+        if other.limbs.is_empty() {
+            fault("division by zero");
+        }
+        let (q, r) = Self::div_rem_abs(&self.limbs, &other.limbs);
+        let mut quotient = Self {
+            neg: self.neg != other.neg,
+            limbs: q,
+        };
+        let mut remainder = Self {
+            neg: self.neg,
+            limbs: r,
+        };
+        quotient.normalize();
+        remainder.normalize();
+        (quotient, remainder)
+    }
+    fn parse(s: &str) -> Result<Self, &'static str> {
+        let (neg, digits) = match s.strip_prefix('-') {
+            Some(rest) => (true, rest),
+            None => (false, s),
+        };
+        if digits.is_empty() {
+            return Err("expected decimal digits");
+        }
+        if digits.len() > 21000 {
+            return Err("integer is too long");
+        }
+        if !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return Err("expected decimal digits");
+        }
+        let bytes = digits.as_bytes();
+        let mut limbs = vec![];
+        let mut end = bytes.len();
+        while end > 0 {
+            let start = end.saturating_sub(9);
+            let mut chunk: u32 = 0;
+            for b in &bytes[start..end] {
+                chunk = chunk * 10 + (b - b'0') as u32;
+            }
+            limbs.push(chunk);
+            end = start;
+        }
+        let mut value = Self { neg, limbs };
+        value.normalize();
+        value.check_limit();
+        Ok(value)
+    }
+    fn text(&self) -> String {
+        if self.limbs.is_empty() {
+            return "0".into();
+        }
+        let mut out = String::new();
+        if self.neg {
+            out.push('-');
+        }
+        let mut iter = self.limbs.iter().rev();
+        if let Some(first) = iter.next() {
+            out.push_str(&first.to_string());
+        }
+        for limb in iter {
+            out.push_str(&format!("{limb:09}"));
+        }
+        out
+    }
+}
+
+trait OrderExt {
+    fn map_ordering(self, reverse: bool) -> Ordering;
+}
+impl OrderExt for Ordering {
+    fn map_ordering(self, reverse: bool) -> Ordering {
+        if reverse { self.reverse() } else { self }
+    }
+}
+
+fn is_small(value: u64) -> bool {
+    value & 1 == 1
+}
+fn decode_small(value: u64) -> i64 {
+    (value as i64) >> 1
+}
+fn encode_small(value: i64) -> u64 {
+    ((value as u64) << 1) | 1
+}
+fn encode_big(value: Big) -> u64 {
+    if let Some(n) = value.to_small() {
+        return encode_small(n);
+    }
+    value.check_limit();
+    if value.limbs.is_empty() {
+        return encode_small(0);
+    }
+    Box::into_raw(Box::new(value)) as u64
+}
+fn to_big(value: u64) -> Big {
+    if is_small(value) {
+        Big::from_i128(decode_small(value) as i128)
+    } else if value == 0 {
+        fault("invalid integer value");
+    } else {
+        unsafe { (&*(value as *const Big)).clone() }
+    }
+}
+fn decode(value: u64) -> Big {
+    to_big(value)
+}
+fn small_or_big(value: Big) -> u64 {
+    encode_big(value)
+}
+
+fn small_binary_big(lhs: u64, rhs: u64, op: impl FnOnce(&Big, &Big) -> Big) -> u64 {
+    let a = decode(lhs);
+    let b = decode(rhs);
+    small_or_big(op(&a, &b))
+}
+fn add_small(lhs: u64, rhs: u64) -> Option<u64> {
+    if !(is_small(lhs) && is_small(rhs)) {
+        return None;
+    }
+    let value = decode_small(lhs) as i128 + decode_small(rhs) as i128;
+    if (SMALL_MIN as i128..=SMALL_MAX as i128).contains(&value) {
+        Some(encode_small(value as i64))
+    } else {
+        Some(encode_big(Big::from_i128(value)))
+    }
+}
+fn sub_small(lhs: u64, rhs: u64) -> Option<u64> {
+    if !(is_small(lhs) && is_small(rhs)) {
+        return None;
+    }
+    let value = decode_small(lhs) as i128 - decode_small(rhs) as i128;
+    if (SMALL_MIN as i128..=SMALL_MAX as i128).contains(&value) {
+        Some(encode_small(value as i64))
+    } else {
+        Some(encode_big(Big::from_i128(value)))
+    }
+}
+fn mul_small(lhs: u64, rhs: u64) -> Option<u64> {
+    if !(is_small(lhs) && is_small(rhs)) {
+        return None;
+    }
+    let value = decode_small(lhs) as i128 * decode_small(rhs) as i128;
+    if (SMALL_MIN as i128..=SMALL_MAX as i128).contains(&value) {
+        Some(encode_small(value as i64))
+    } else {
+        Some(encode_big(Big::from_i128(value)))
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_neg(value: u64) -> u64 {
+    if is_small(value) {
+        let n = decode_small(value);
+        if (-SMALL_MAX..=SMALL_MAX).contains(&(-n)) {
+            return encode_small(-n);
+        }
+    }
+    encode_big(decode(value).neg())
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_add(a: u64, b: u64) -> u64 {
+    if let Some(v) = add_small(a, b) {
+        return v;
+    }
+    small_or_big(decode(a).add(&decode(b)))
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_sub(a: u64, b: u64) -> u64 {
+    if let Some(v) = sub_small(a, b) {
+        return v;
+    }
+    small_or_big(decode(a).sub(&decode(b)))
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_mul(a: u64, b: u64) -> u64 {
+    if let Some(v) = mul_small(a, b) {
+        return v;
+    }
+    small_or_big(decode(a).mul(&decode(b)))
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_div(a: u64, b: u64) -> u64 {
+    if is_small(b) && decode_small(b) == 0 || b == 0 {
+        fault("division by zero");
+    }
+    if is_small(a) && is_small(b) {
+        let x = decode_small(a);
+        let y = decode_small(b);
+        return encode_big(Big::from_i128((x / y) as i128));
+    }
+    let (q, _) = decode(a).div_rem(&decode(b));
+    small_or_big(q)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_rem(a: u64, b: u64) -> u64 {
+    if is_small(b) && decode_small(b) == 0 || b == 0 {
+        fault("division by zero");
+    }
+    if is_small(a) && is_small(b) {
+        let x = decode_small(a);
+        let y = decode_small(b);
+        return encode_small(x % y);
+    }
+    let (_, r) = decode(a).div_rem(&decode(b));
+    small_or_big(r)
+}
+fn compare(a: u64, b: u64) -> Ordering {
+    if is_small(a) && is_small(b) {
+        decode_small(a).cmp(&decode_small(b))
+    } else {
+        decode(a).cmp(&decode(b))
+    }
+}
+fn bool_value(value: bool) -> u64 {
+    if value { 1 } else { 0 }
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_eq_i(a: u64, b: u64) -> u64 {
+    bool_value(compare(a, b) == Ordering::Equal)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_ne_i(a: u64, b: u64) -> u64 {
+    bool_value(compare(a, b) != Ordering::Equal)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_lt(a: u64, b: u64) -> u64 {
+    bool_value(compare(a, b) == Ordering::Less)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_le(a: u64, b: u64) -> u64 {
+    bool_value(compare(a, b) != Ordering::Greater)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_gt(a: u64, b: u64) -> u64 {
+    bool_value(compare(a, b) == Ordering::Greater)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_ge(a: u64, b: u64) -> u64 {
+    bool_value(compare(a, b) != Ordering::Less)
+}
+
+unsafe extern "C" {
+    fn axiom_entry(args: *const u64, out: *mut u64) -> i64;
+}
+
+fn run() -> Result<(), (i32, String)> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.len() != PARAM_KINDS.len() {
+        return Err((
+            2,
+            format!(
+                "expected {} argument(s), got {}",
+                PARAM_KINDS.len(),
+                args.len()
+            ),
+        ));
+    }
+    let mut values = Vec::with_capacity(args.len());
+    for (text, kind) in args.iter().zip(PARAM_KINDS.iter()) {
+        if *kind == 1 {
+            match text.as_str() {
+                "true" => values.push(1u64),
+                "false" => values.push(0u64),
+                _ => return Err((2, format!("expected true or false, got {text}"))),
+            }
+        } else {
+            let value =
+                Big::parse(text).map_err(|e| (2, format!("invalid integer {text:?}: {e}")))?;
+            values.push(encode_big(value));
+        }
+    }
+    let mut out = 0u64;
+    let status = unsafe { axiom_entry(values.as_ptr(), &mut out) };
+    match status {
+        0 => {}
+        2 => return Err((2, "input out of domain".into())),
+        3 => return Err((3, "precondition violated".into())),
+        code => return Err((4, format!("runtime failure ({code})"))),
+    }
+    if RESULT_IS_BOOL {
+        match out {
+            0 => println!("false"),
+            1 => println!("true"),
+            _ => return Err((4, "invalid boolean result".into())),
+        }
+    } else if is_small(out) {
+        println!("{}", decode_small(out));
+    } else if out == 0 {
+        return Err((4, "invalid integer result".into()));
+    } else {
+        let value = unsafe { &*(out as *const Big) };
+        println!("{}", value.text());
+    }
+    Ok(())
+}
+
+fn main() {
+    if let Err((code, message)) = run() {
+        eprintln!("error: {message}");
+        std::process::exit(code);
+    }
+}

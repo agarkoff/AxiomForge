@@ -727,10 +727,25 @@ fn run(src: &str, explicit: bool, z3: Option<&str>) -> R<Vec<String>> {
     let _scope = budget::Scope::new(budget::Limits::default());
     run_module(src, explicit, z3)
 }
+fn lines_for(funs: &[Fun]) -> Vec<String> {
+    funs.iter()
+        .map(|f| {
+            format!(
+                "{}: verified {}",
+                f.name,
+                f.body.as_ref().expect("verified body")
+            )
+        })
+        .collect()
+}
+#[cfg(test)]
 fn run_module(src: &str, explicit: bool, z3: Option<&str>) -> R<Vec<String>> {
+    Ok(lines_for(&verify_module(src, explicit, z3)?))
+}
+fn verify_module(src: &str, explicit: bool, z3: Option<&str>) -> R<Vec<Fun>> {
     let mut todo = parse(src)?;
     let mut done = Map::new();
-    let mut lines = vec![];
+    let mut verified_funs = vec![];
     while !todo.is_empty() {
         budget::tick()?;
         let pos = todo
@@ -847,35 +862,45 @@ fn run_module(src: &str, explicit: bool, z3: Option<&str>) -> R<Vec<String>> {
             })
         };
         let (x, _) = result().map_err(|m| m.context(f.name.clone()))?;
-        lines.push(format!("{}: verified {x}", f.name));
         let mut verified = f;
-        verified.body = None;
+        verified.body = Some(x);
+        verified_funs.push(verified.clone());
         done.insert(verified.name.clone(), verified);
     }
-    Ok(lines)
+    Ok(verified_funs)
 }
 mod smt;
 use smt::Z3;
+mod codegen;
 mod worker;
 #[derive(Clone)]
 struct Options {
+    command: String,
     path: String,
     explicit: bool,
     z3: Option<String>,
+    entry: Option<String>,
+    out: Option<String>,
+    emit_verified: Option<String>,
     limits: budget::Limits,
     stats: bool,
 }
 impl Options {
     fn parse(args: &[String]) -> R<Self> {
-        let usage = "axiom check|synthesize FILE [--no-synth] [--z3 PATH] [--time-ms N] [--memory-mb N] [--candidates N] [--steps N] [--nodes N] [--stats]";
+        let usage = "axiom check|synthesize|compile FILE [--no-synth] [--z3 PATH] [--entry NAME] [--out PATH] [--time-ms N] [--memory-mb N] [--candidates N] [--steps N] [--nodes N] [--stats]";
         let mut a = args.iter();
-        if !matches!(a.next().map(String::as_str), Some("check" | "synthesize")) {
+        let command = a.next().ok_or(usage)?.clone();
+        if !matches!(command.as_str(), "check" | "synthesize" | "compile") {
             return Err(usage.into());
         }
         let mut o = Self {
+            command,
             path: a.next().ok_or(usage)?.clone(),
             explicit: false,
             z3: None,
+            entry: None,
+            out: None,
+            emit_verified: None,
             limits: budget::Limits::default(),
             stats: false,
         };
@@ -884,6 +909,9 @@ impl Options {
                 "--no-synth" => o.explicit = true,
                 "--stats" => o.stats = true,
                 "--z3" => o.z3 = Some(a.next().ok_or(usage)?.clone()),
+                "--entry" => o.entry = Some(a.next().ok_or(usage)?.clone()),
+                "--out" => o.out = Some(a.next().ok_or(usage)?.clone()),
+                "--emit-verified" => o.emit_verified = Some(a.next().ok_or(usage)?.clone()),
                 "--time-ms" | "--memory-mb" | "--candidates" | "--steps" | "--nodes" => {
                     let n = a.next().ok_or(usage)?.parse::<usize>().map_err(|_| usage)?;
                     match k.as_str() {
@@ -902,11 +930,64 @@ impl Options {
                 _ => return Err(usage.into()),
             }
         }
+        if o.command == "compile" && o.out.is_none() {
+            return Err("compile requires --out PATH".into());
+        }
         Ok(o)
     }
 }
+fn read_source(path: &str, limit: usize) -> R<String> {
+    use std::io::Read;
+    let mut source = String::new();
+    std::fs::File::open(path)
+        .map_err(|e| e.to_string())?
+        .take(limit as u64 + 1)
+        .read_to_string(&mut source)
+        .map_err(|e| e.to_string())?;
+    Ok(source)
+}
+fn parse_body_text(text: &str) -> R<E> {
+    let f = parse(&format!("fn __body()->Integer ensure true body {text}"))?
+        .into_iter()
+        .next()
+        .ok_or("invalid verified body")?;
+    f.body.ok_or_else(|| "invalid verified body".into())
+}
+fn compile_from_artifact(options: &Options, artifact: &str) -> R<()> {
+    let source_limit = options.limits.source_bytes;
+    let source = read_source(&options.path, source_limit)?;
+    budget::source(source.len())?;
+    let mut funs = parse(&source)?;
+    let mut bodies: Map<String, String> = Map::new();
+    for line in artifact.lines() {
+        if line.is_empty() {
+            continue;
+        }
+        let (name, expr) = line.split_once('\t').ok_or("invalid verified artifact")?;
+        if bodies.insert(name.to_string(), expr.to_string()).is_some() {
+            return Err("duplicate verified body".into());
+        }
+    }
+    for f in &mut funs {
+        let expr = bodies
+            .remove(&f.name)
+            .ok_or_else(|| format!("missing verified body for {}", f.name))?;
+        f.body = Some(parse_body_text(&expr)?);
+    }
+    if !bodies.is_empty() {
+        return Err("unexpected verified artifact entries".into());
+    }
+    let out = options
+        .out
+        .as_deref()
+        .ok_or("compile requires --out PATH")?;
+    codegen::compile(&funs, options.entry.as_deref(), out)?;
+    let entry = options.entry.as_deref().unwrap_or(&funs[0].name);
+    println!("compiled {entry} -> {out}");
+    Ok(())
+}
 fn cli() -> R<()> {
-    use std::io::{BufRead, Read};
+    use std::io::BufRead;
     let mut args = std::env::args().skip(1).collect::<Vec<_>>();
     let is_worker = args.first().is_some_and(|s| s == "--worker");
     if is_worker {
@@ -914,6 +995,27 @@ fn cli() -> R<()> {
     }
     let mut options = Options::parse(&args)?;
     if !is_worker {
+        if options.command == "compile" {
+            let artifact = std::env::temp_dir().join(format!(
+                "axiom-verified-{}-{}.txt",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0)
+            ));
+            let mut worker_args = args.clone();
+            worker_args.push("--emit-verified".into());
+            worker_args.push(artifact.to_string_lossy().into_owned());
+            let supervised = worker::supervise(&worker_args, &options.limits);
+            if let Err(e) = supervised {
+                let _ = std::fs::remove_file(&artifact);
+                return Err(e);
+            }
+            let text = std::fs::read_to_string(&artifact).map_err(|e| e.to_string());
+            let _ = std::fs::remove_file(&artifact);
+            return compile_from_artifact(&options, &text?);
+        }
         return worker::supervise(&args, &options.limits);
     }
     let mut gate = String::new();
@@ -929,14 +1031,18 @@ fn cli() -> R<()> {
     let source_limit = options.limits.source_bytes;
     let _scope = budget::Scope::new(options.limits);
     let result = || -> R<Vec<String>> {
-        let mut source = String::new();
-        std::fs::File::open(&options.path)
-            .map_err(|e| e.to_string())?
-            .take(source_limit as u64 + 1)
-            .read_to_string(&mut source)
-            .map_err(|e| e.to_string())?;
+        let source = read_source(&options.path, source_limit)?;
         budget::source(source.len())?;
-        run_module(&source, options.explicit, options.z3.as_deref())
+        let funs = verify_module(&source, options.explicit, options.z3.as_deref())?;
+        if let Some(path) = &options.emit_verified {
+            let mut text = String::new();
+            for f in &funs {
+                let body = f.body.as_ref().ok_or("internal: missing verified body")?;
+                text.push_str(&format!("{}\t{}\n", f.name, body));
+            }
+            std::fs::write(path, text).map_err(|e| e.to_string())?;
+        }
+        Ok(lines_for(&funs))
     }();
     if options.stats {
         let s = budget::stats();

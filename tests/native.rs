@@ -1,0 +1,253 @@
+#![cfg(windows)]
+use num_bigint::BigInt;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+struct Temp(PathBuf);
+impl Temp {
+    fn new() -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "axiom-test-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+    fn file(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+}
+impl Drop for Temp {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn compile(src: &Path, entry: Option<&str>, out: &Path) -> Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_axiom"));
+    cmd.arg("compile").arg(src);
+    if let Some(entry) = entry {
+        cmd.arg("--entry").arg(entry);
+    }
+    cmd.arg("--out").arg(out);
+    cmd.output().unwrap()
+}
+fn compile_ok(src: &Path, entry: Option<&str>, out: &Path) {
+    let result = compile(src, entry, out);
+    assert!(
+        result.status.success(),
+        "compile failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr)
+    );
+}
+fn run(path: &Path, args: &[&str]) -> Output {
+    Command::new(path).args(args).output().unwrap()
+}
+fn stdout_text(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+fn stderr_text(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stderr).trim().to_string()
+}
+fn big(text: &str) -> BigInt {
+    BigInt::parse_bytes(text.as_bytes(), 10).unwrap()
+}
+fn example(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("examples")
+        .join(name)
+}
+
+#[test]
+fn native_max_matches_exact_reference() {
+    let temp = Temp::new();
+    let exe = temp.file("max.exe");
+    compile_ok(&example("max.ax"), None, &exe);
+    for a in 1..=12 {
+        for b in 1..=12 {
+            let sa = a.to_string();
+            let sb = b.to_string();
+            let out = run(&exe, &[&sa, &sb]);
+            assert!(out.status.success(), "{}", stderr_text(&out));
+            assert_eq!(stdout_text(&out), a.max(b).to_string(), "{a} {b}");
+        }
+    }
+    for (a, b) in [
+        ("0", "0"),
+        ("-1", "-2"),
+        ("4611686018427387903", "4611686018427387904"),
+        ("-4611686018427387905", "-4611686018427387904"),
+        (
+            "99999999999999999999999999999999999999999999999999",
+            "100000000000000000000000000000000000000000000000000",
+        ),
+        (
+            "-99999999999999999999999999999999999999999999999999",
+            "-100000000000000000000000000000000000000000000000000",
+        ),
+    ] {
+        let out = run(&exe, &[a, b]);
+        assert!(out.status.success(), "{}", stderr_text(&out));
+        let expected = big(a).max(big(b));
+        assert_eq!(big(&stdout_text(&out)), expected, "{a} {b}");
+    }
+}
+
+#[test]
+fn native_increment_average_and_invalid_input() {
+    let temp = Temp::new();
+    let inc = temp.file("increment.exe");
+    let avg = temp.file("average.exe");
+    compile_ok(&example("domain.ax"), Some("increment"), &inc);
+    compile_ok(&example("domain.ax"), Some("average"), &avg);
+    for (input, expected) in [
+        ("0", "1"),
+        ("-1", "0"),
+        ("9223372036854775807", "9223372036854775808"),
+        ("-9223372036854775808", "-9223372036854775807"),
+        (
+            "99999999999999999999999999999999999999",
+            "100000000000000000000000000000000000000",
+        ),
+        (
+            "-99999999999999999999999999999999999999",
+            "-99999999999999999999999999999999999998",
+        ),
+    ] {
+        let out = run(&inc, &[input]);
+        assert!(out.status.success(), "{input}: {}", stderr_text(&out));
+        assert_eq!(stdout_text(&out), expected, "{input}");
+    }
+    for (a, b, expected) in [
+        ("150", "150", "150"),
+        ("149", "150", "149"),
+        ("0", "1", "0"),
+        ("0", "0", "0"),
+    ] {
+        let out = run(&avg, &[a, b]);
+        assert!(out.status.success(), "{a} {b}: {}", stderr_text(&out));
+        assert_eq!(stdout_text(&out), expected, "{a} {b}");
+    }
+    for (args, fragment) in [
+        (vec!["12abc", "1"], "invalid integer"),
+        (vec!["1"], "expected 2 argument"),
+        (vec!["1", "2", "3"], "expected 2 argument"),
+        (vec!["-1", "150"], "input out of domain"),
+        (vec!["0", "151"], "input out of domain"),
+        (vec!["", "1"], "invalid integer"),
+    ] {
+        let out = run(&avg, &args);
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert!(
+            stderr_text(&out).contains(fragment),
+            "{args:?}: {}",
+            stderr_text(&out)
+        );
+        assert!(out.stdout.is_empty(), "{args:?}");
+    }
+}
+
+#[test]
+fn native_boolean_arguments_and_delivery() {
+    let temp = Temp::new();
+    let exe = temp.file("delivery.exe");
+    compile_ok(&example("delivery.ax"), None, &exe);
+    for (args, expected) in [
+        (["5", "false", "false"], "15"),
+        (["5", "true", "false"], "30"),
+        (["5", "true", "true"], "0"),
+        (["30", "false", "false"], "40"),
+    ] {
+        let out = run(&exe, &args);
+        assert!(out.status.success(), "{args:?}: {}", stderr_text(&out));
+        assert_eq!(stdout_text(&out), expected, "{args:?}");
+    }
+    let out = run(&exe, &["5", "maybe", "true"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(stderr_text(&out).contains("expected true or false"));
+    let out = run(&exe, &["0", "false", "false"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(stderr_text(&out).contains("input out of domain"));
+}
+
+#[test]
+fn native_big_division_and_remainder() {
+    let temp = Temp::new();
+    let src = temp.file("big.ax");
+    fs::write(
+        &src,
+        "type Around = Integer[1000000000000000000000000000000..1000000000000000000000000000005]\n\
+         type NegativeAround = Integer[-1000000000000000000000000000005..-1000000000000000000000000000000]\n\
+         type ThreeAround = Integer[3000000000000000000000000000000..3000000000000000000000000000005]\n\
+         fn div_half(a: Around) -> Integer[500000000000000000000000000000..500000000000000000000000000002]\n\
+             ensure result == a / 2\n\
+             body a / 2\n\
+         fn div_three(a: ThreeAround) -> Integer[3..3]\n\
+             ensure result == a / 1000000000000000000000000000000\n\
+             body a / 1000000000000000000000000000000\n\
+         fn rem_neg(a: NegativeAround) -> Integer[-5..0]\n\
+             ensure result == a % 1000000000000000000000000000000\n\
+             body a % 1000000000000000000000000000000\n",
+    )
+    .unwrap();
+    let half = temp.file("half.exe");
+    let three = temp.file("three.exe");
+    let rem = temp.file("rem.exe");
+    compile_ok(&src, Some("div_half"), &half);
+    compile_ok(&src, Some("div_three"), &three);
+    compile_ok(&src, Some("rem_neg"), &rem);
+    for (exe, input, expected) in [
+        (
+            &half,
+            "1000000000000000000000000000005",
+            "500000000000000000000000000002",
+        ),
+        (&three, "3000000000000000000000000000005", "3"),
+        (&rem, "-1000000000000000000000000000005", "-5"),
+    ] {
+        let out = run(exe, &[input]);
+        assert!(out.status.success(), "{input}: {}", stderr_text(&out));
+        assert_eq!(stdout_text(&out), expected, "{input}");
+    }
+}
+
+#[test]
+fn native_precondition_and_entry_selection() {
+    let temp = Temp::new();
+    let exe = temp.file("earlier.exe");
+    let missing = compile(&example("order.ax"), None, &exe);
+    assert!(!missing.status.success());
+    assert!(stderr_text(&missing).contains("choose --entry"));
+    assert!(!exe.exists());
+    compile_ok(&example("order.ax"), Some("earlier"), &exe);
+    let out = run(&exe, &["3", "5"]);
+    assert!(out.status.success(), "{}", stderr_text(&out));
+    assert_eq!(stdout_text(&out), "3");
+    let out = run(&exe, &["5", "5"]);
+    assert_eq!(out.status.code(), Some(3));
+    assert!(stderr_text(&out).contains("precondition violated"));
+}
+
+#[test]
+fn native_compilation_rejects_wrong_body_before_emitting() {
+    let temp = Temp::new();
+    let max = fs::read_to_string(example("max.ax")).unwrap();
+    let src = temp.file("min.ax");
+    fs::write(&src, format!("{max}\n    body if a < b then a else b\n")).unwrap();
+    let exe = temp.file("rejected.exe");
+    let out = compile(&src, None, &exe);
+    assert!(!out.status.success());
+    assert!(!exe.exists());
+    assert!(out.stdout.is_empty());
+    assert!(
+        stderr_text(&out).contains("contract violated"),
+        "{}",
+        stderr_text(&out)
+    );
+}
