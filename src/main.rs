@@ -961,4 +961,6 @@ fn main() {
 mod tests;
 
 #[cfg(test)]
+mod oracle_tests;
+#[cfg(test)]
 mod resource_tests;
