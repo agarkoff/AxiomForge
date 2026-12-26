@@ -1,0 +1,742 @@
+use num_bigint::BigInt as N;
+use std::collections::BTreeMap as Map;
+type R<T> = Result<T, String>;
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Ty {
+    Bool,
+    Int(Option<N>, Option<N>),
+}
+impl Ty {
+    fn range(&self) -> (Option<N>, Option<N>) {
+        match self {
+            Self::Int(a, b) => (a.clone(), b.clone()),
+            _ => unreachable!(),
+        }
+    }
+    fn boolean(&self) -> bool {
+        matches!(self, Self::Bool)
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct E(String, Vec<E>);
+fn e(s: &str, v: Vec<E>) -> E {
+    E(s.into(), v)
+}
+fn leaf(s: &str) -> E {
+    e(s, vec![])
+}
+fn bin(s: &str, a: E, b: E) -> E {
+    e(s, vec![a, b])
+}
+fn both(a: E, b: E) -> E {
+    bin("and", a, b)
+}
+impl std::fmt::Display for E {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        let a = &self.1;
+        match self.0.as_str() {
+            s if a.is_empty() && !s.starts_with('@') => write!(f, "{s}"),
+            "if" => write!(f, "(if {} then {} else {})", a[0], a[1], a[2]),
+            s if s.starts_with('@') => write!(
+                f,
+                "{}({})",
+                &s[1..],
+                a.iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            "neg" => write!(f, "(-{})", a[0]),
+            "not" => write!(f, "(not {})", a[0]),
+            s if a.is_empty() => write!(f, "{s}"),
+            s => write!(f, "({} {s} {})", a[0], a[1]),
+        }
+    }
+}
+#[derive(Clone)]
+struct Fun {
+    name: String,
+    args: Vec<(String, Ty)>,
+    out: Ty,
+    p: E,
+    q: E,
+    body: Option<E>,
+}
+struct Parser {
+    t: Vec<String>,
+    i: usize,
+    types: Map<String, Ty>,
+}
+impl Parser {
+    fn peek(&self) -> &str {
+        self.t.get(self.i).map(String::as_str).unwrap_or("")
+    }
+    fn pop(&mut self) -> R<String> {
+        let s = self.peek().to_owned();
+        if s.is_empty() {
+            return Err("unexpected EOF".into());
+        }
+        self.i += 1;
+        Ok(s)
+    }
+    fn take(&mut self, s: &str) -> bool {
+        if self.peek() == s {
+            self.i += 1;
+            true
+        } else {
+            false
+        }
+    }
+    fn need(&mut self, s: &str) -> R<()> {
+        if self.take(s) {
+            Ok(())
+        } else {
+            Err(format!("expected {s}, got {}", self.peek()))
+        }
+    }
+    fn name(&mut self) -> R<String> {
+        let s = self.pop()?;
+        if !ident(&s)||"fn type Integer Bool true false if then else not and or in result require ensure body".split_whitespace().any(|w|w==s){return Err(format!("invalid name {s}"))}
+        Ok(s)
+    }
+    fn bound(&mut self) -> R<N> {
+        let neg = self.take("-");
+        let n: N = self.pop()?.parse().map_err(|_| "integer expected")?;
+        Ok(if neg { -n } else { n })
+    }
+    fn ty(&mut self) -> R<Ty> {
+        let s = self.pop()?;
+        match s.as_str() {
+            "Bool" => Ok(Ty::Bool),
+            "Integer" if self.take("[") => {
+                let l = if self.peek() == ".." {
+                    None
+                } else {
+                    Some(self.bound()?)
+                };
+                self.need("..")?;
+                let h = if self.peek() == "]" {
+                    None
+                } else {
+                    Some(self.bound()?)
+                };
+                self.need("]")?;
+                if l.is_none() && h.is_none() || matches!((&l,&h),(Some(a),Some(b)) if a>b) {
+                    return Err("invalid range".into());
+                }
+                Ok(Ty::Int(l, h))
+            }
+            "Integer" => Ok(Ty::Int(None, None)),
+            _ => self
+                .types
+                .get(&s)
+                .cloned()
+                .ok_or(format!("unknown type {s}")),
+        }
+    }
+    fn expr(&mut self, min: u8) -> R<E> {
+        let s = self.pop()?;
+        let mut x = match s.as_str() {
+            "(" => {
+                let v = self.expr(0)?;
+                self.need(")")?;
+                v
+            }
+            "if" => {
+                let c = self.expr(0)?;
+                self.need("then")?;
+                let a = self.expr(0)?;
+                self.need("else")?;
+                e("if", vec![c, a, self.expr(0)?])
+            }
+            "-" | "not" => e(if s == "-" { "neg" } else { "not" }, vec![self.expr(6)?]),
+            _ if ident(&s) && self.take("(") => {
+                let mut a = vec![];
+                if !self.take(")") {
+                    loop {
+                        a.push(self.expr(0)?);
+                        if self.take(")") {
+                            break;
+                        }
+                        self.need(",")?
+                    }
+                }
+                e(&format!("@{s}"), a)
+            }
+            _ if ident(&s) || s.parse::<N>().is_ok() => leaf(&s),
+            _ => return Err(format!("bad expression {s}")),
+        };
+        loop {
+            let prec = match self.peek() {
+                "or" => 1,
+                "and" => 2,
+                "==" | "!=" | "<" | ">" | "<=" | ">=" | "in" => 3,
+                "+" | "-" => 4,
+                "*" | "/" | "%" => 5,
+                _ => break,
+            };
+            if prec < min {
+                break;
+            }
+            let op = self.pop()?;
+            if op == "in" {
+                self.need("{")?;
+                let mut v = bin("==", x.clone(), self.expr(0)?);
+                while self.take(",") {
+                    v = bin("or", v, bin("==", x.clone(), self.expr(0)?))
+                }
+                self.need("}")?;
+                x = v
+            } else {
+                x = bin(&op, x, self.expr(prec + 1)?)
+            }
+        }
+        Ok(x)
+    }
+    fn module(&mut self) -> R<Vec<Fun>> {
+        let mut fs: Vec<Fun> = vec![];
+        while !self.peek().is_empty() {
+            let alias = self.take("type");
+            if !alias {
+                self.need("fn")?
+            }
+            let name = self.name()?;
+            if fs.iter().any(|f| f.name == name) || self.types.contains_key(&name) {
+                return Err(format!("duplicate {name}"));
+            }
+            if alias {
+                self.need("=")?;
+                let t = self.ty()?;
+                if matches!(t, Ty::Bool | Ty::Int(None, None)) {
+                    return Err("expected range".into());
+                }
+                self.types.insert(name, t);
+                continue;
+            }
+            self.need("(")?;
+            let mut args: Vec<(String, Ty)> = vec![];
+            if !self.take(")") {
+                loop {
+                    let k = self.name()?;
+                    if args.iter().any(|(n, _)| n == &k) {
+                        return Err("duplicate parameter".into());
+                    }
+                    self.need(":")?;
+                    args.push((k, self.ty()?));
+                    if self.take(")") {
+                        break;
+                    }
+                    self.need(",")?
+                }
+            }
+            self.need("->")?;
+            let out = self.ty()?;
+            let mut p = leaf("true");
+            while self.take("require") {
+                p = both(p, self.expr(0)?)
+            }
+            self.need("ensure")?;
+            let mut q = self.expr(0)?;
+            while self.take("ensure") {
+                q = both(q, self.expr(0)?)
+            }
+            let body = if self.take("body") {
+                Some(self.expr(0)?)
+            } else {
+                None
+            };
+            fs.push(Fun {
+                name,
+                args,
+                out,
+                p,
+                q,
+                body,
+            })
+        }
+        if fs.is_empty() {
+            return Err("no functions".into());
+        }
+        Ok(fs)
+    }
+}
+fn ident(s: &str) -> bool {
+    s.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+}
+fn parse(src: &str) -> R<Vec<Fun>> {
+    let mut t = vec![];
+    for line in src.lines() {
+        let mut s = line.split("//").next().unwrap().trim();
+        while !s.is_empty() {
+            let n = if ident(s) {
+                s.bytes()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == b'_')
+                    .count()
+            } else if s.as_bytes()[0].is_ascii_digit() {
+                s.bytes().take_while(u8::is_ascii_digit).count()
+            } else if ["->", "..", "==", "!=", "<=", ">="]
+                .iter()
+                .any(|p| s.starts_with(p))
+            {
+                2
+            } else if "()[]{},:=<>+-*/%".contains(s.chars().next().unwrap()) {
+                1
+            } else {
+                return Err(format!("unexpected token {s}"));
+            };
+            t.push(s[..n].to_string());
+            s = s[n..].trim_start()
+        }
+    }
+    let mut p = Parser {
+        t,
+        i: 0,
+        types: Map::new(),
+    };
+    p.module().map_err(|m| format!("token {}: {m}", p.i + 1))
+}
+fn check(x: &E, env: &Map<String, bool>) -> R<bool> {
+    let a = x.1.iter().map(|v| check(v, env)).collect::<R<Vec<_>>>()?;
+    match (x.0.as_str(), a.as_slice()) {
+        ("true" | "false", []) => Ok(true),
+        (s, []) if s.parse::<N>().is_ok() => Ok(false),
+        (s, []) => env.get(s).copied().ok_or(format!("unknown name {s}")),
+        ("not", [true])
+        | ("and" | "or", [true, true])
+        | ("<" | ">" | "<=" | ">=", [false, false]) => Ok(true),
+        ("==" | "!=", [l, r]) if l == r => Ok(true),
+        ("neg", [false]) | ("+" | "-" | "*" | "/" | "%", [false, false]) => Ok(false),
+        ("guard", [true, r]) => Ok(*r),
+        ("if", [true, l, r]) if l == r => Ok(*l),
+        _ => Err(format!("type error: {x}")),
+    }
+}
+fn subst(x: &E, m: &Map<String, E>) -> E {
+    if x.1.is_empty()
+        && let Some(y) = m.get(&x.0)
+    {
+        return y.clone();
+    }
+    e(&x.0, x.1.iter().map(|z| subst(z, m)).collect())
+}
+fn domain(t: &Ty, x: E) -> E {
+    let mut d = leaf("true");
+    if let Ty::Int(l, h) = t {
+        for (op, b) in [(">=", l), ("<=", h)] {
+            if let Some(v) = b {
+                d = both(d, bin(op, x.clone(), leaf(&v.to_string())))
+            }
+        }
+    }
+    d
+}
+fn inline(x: &E, done: &Map<String, (Fun, E)>, env: &Map<String, bool>) -> R<E> {
+    let args =
+        x.1.iter()
+            .map(|y| inline(y, done, env))
+            .collect::<R<Vec<_>>>()?;
+    let Some(name) = x.0.strip_prefix('@') else {
+        return Ok(e(&x.0, args));
+    };
+    let (f, b) = done
+        .get(name)
+        .ok_or(format!("unknown function or cycle: {name}"))?;
+    if args.len() != f.args.len() {
+        return Err(format!("wrong arity: {name}"));
+    }
+    let mut m = Map::new();
+    let mut guard = leaf("true");
+    for ((k, t), v) in f.args.iter().zip(args) {
+        if check(&v, env)? != t.boolean() {
+            return Err(format!("type error: {name}"));
+        }
+        guard = both(guard, bin("==", v.clone(), v.clone()));
+        guard = both(guard, domain(t, v.clone()));
+        m.insert(k.clone(), v);
+    }
+    Ok(bin("guard", both(guard, subst(&f.p, &m)), subst(b, &m)))
+}
+type Env = Map<String, N>;
+fn eval(x: &E, m: &Env) -> R<N> {
+    let op = x.0.as_str();
+    let z = N::from(0);
+    let one = N::from(1);
+    if x.1.is_empty() {
+        return match op {
+            "true" => Ok(one),
+            "false" => Ok(z),
+            _ => m
+                .get(op)
+                .cloned()
+                .or_else(|| op.parse().ok())
+                .ok_or(format!("unknown {op}")),
+        };
+    }
+    let a = eval(&x.1[0], m)?;
+    match op {
+        "neg" => return Ok(-a),
+        "not" => return Ok(one - a),
+        "if" => return eval(&x.1[if a == z { 2 } else { 1 }], m),
+        "and" if a == z => return Ok(z),
+        "or" if a == one => return Ok(one),
+        "guard" if a == z => return Err("invalid call".into()),
+        _ => (),
+    }
+    let b = eval(&x.1[1], m)?;
+    Ok(match op {
+        "guard" | "and" | "or" => b,
+        "+" => a + b,
+        "-" => a - b,
+        "*" => a * b,
+        "/" | "%" if b == z => return Err("division by zero".into()),
+        "/" => a / b,
+        "%" => a % b,
+        _ => N::from(match op {
+            "==" => a == b,
+            "!=" => a != b,
+            ">" => a > b,
+            "<" => a < b,
+            ">=" => a >= b,
+            "<=" => a <= b,
+            _ => unreachable!(),
+        } as u8),
+    })
+}
+fn yes(x: &E, m: &Env) -> R<bool> {
+    Ok(eval(x, m)? == N::from(1))
+}
+fn values(t: &Ty) -> (Vec<N>, bool) {
+    if t.boolean() {
+        return (vec![0.into(), 1.into()], true);
+    }
+    let (l, h) = t.range();
+    if let (Some(a), Some(b)) = (&l, &h)
+        && b - a < N::from(256)
+    {
+        let mut v = vec![];
+        let mut x = a.clone();
+        while &x <= b {
+            v.push(x.clone());
+            x += 1
+        }
+        return (v, true);
+    }
+    let mut v: Vec<N> = (-2..=4).map(N::from).collect();
+    for n in [&l, &h].into_iter().flatten() {
+        v.extend([n - 1, n.clone(), n + 1])
+    }
+    v.retain(|n| l.as_ref().is_none_or(|a| a <= n) && h.as_ref().is_none_or(|b| n <= b));
+    v.sort();
+    v.dedup();
+    (v, false)
+}
+fn interval(x: &E, f: &Fun) -> Option<(Option<N>, Option<N>)> {
+    if x.1.is_empty() {
+        if let Ok(n) = x.0.parse::<N>() {
+            return Some((Some(n.clone()), Some(n)));
+        }
+        return f
+            .args
+            .iter()
+            .find(|(k, _)| k == &x.0)
+            .map(|(_, t)| t.range());
+    }
+    if !matches!(x.0.as_str(), "neg" | "+" | "-" | "*" | "/") {
+        return None;
+    }
+    let (l, h) = interval(&x.1[0], f)?;
+    if x.0 == "neg" {
+        return Some((h.map(|n| -n), l.map(|n| -n)));
+    }
+    if !matches!(x.0.as_str(), "+" | "-" | "*" | "/") {
+        return None;
+    }
+    let (a, b) = interval(&x.1[1], f)?;
+    match x.0.as_str() {
+        "+" => Some((l.zip(a).map(|(x, y)| x + y), h.zip(b).map(|(x, y)| x + y))),
+        "-" => Some((l.zip(b).map(|(x, y)| x - y), h.zip(a).map(|(x, y)| x - y))),
+        "/" => {
+            let d = a?;
+            if d != b? || d <= N::from(0) {
+                return None;
+            }
+            Some((l.map(|n| n / &d), h.map(|n| n / &d)))
+        }
+        _ => {
+            let (l, h, a, b) = (l?, h?, a?, b?);
+            let v = [&l * &a, &l * &b, &h * &a, &h * &b];
+            Some((v.iter().min().cloned(), v.iter().max().cloned()))
+        }
+    }
+}
+fn equality(f: &Fun) -> Option<E> {
+    if f.q.0 != "==" {
+        return None;
+    }
+    for i in 0..2 {
+        if f.q.1[i] == leaf("result") {
+            let v = &f.q.1[1 - i];
+            if !mentions(v, "result") {
+                return Some(v.clone());
+            }
+        }
+    }
+    None
+}
+fn mentions(x: &E, s: &str) -> bool {
+    x.0 == s || x.1.iter().any(|a| mentions(a, s))
+}
+fn maximum(f: &Fun) -> Option<E> {
+    if f.args.len() != 2 || f.out.boolean() || f.args.iter().any(|(_, t)| t.boolean()) {
+        return None;
+    }
+    let a = leaf(&f.args[0].0);
+    let b = leaf(&f.args[1].0);
+    let cmp = |s: &str, x: &E| bin(s, leaf("result"), x.clone());
+    if f.q
+        != both(
+            both(cmp(">=", &a), cmp(">=", &b)),
+            bin("or", cmp("==", &a), cmp("==", &b)),
+        )
+    {
+        return None;
+    }
+    Some(e("if", vec![bin(">=", a.clone(), b.clone()), a, b]))
+}
+fn symbolic(f: &Fun, b: &E) -> bool {
+    if f.p != leaf("true") || f.out.boolean() {
+        return false;
+    }
+    if maximum(f).as_ref() == Some(b) {
+        return f.args.iter().all(|(_, t)| t == &f.out) || f.out == Ty::Int(None, None);
+    }
+    if equality(f).as_ref() != Some(b) {
+        return false;
+    }
+    let Some((l, h)) = interval(b, f) else {
+        return false;
+    };
+    let (a, z) = f.out.range();
+    a.is_none_or(|n| l.is_some_and(|v| v >= n)) && z.is_none_or(|n| h.is_some_and(|v| v <= n))
+}
+trait Solver {
+    fn prove(&self, f: &Fun, b: &E) -> R<bool>;
+}
+struct Builtin;
+impl Solver for Builtin {
+    fn prove(&self, f: &Fun, b: &E) -> R<bool> {
+        let (ys, finite_y) = values(&f.out);
+        if f.args
+            .iter()
+            .any(|(_, t)| matches!(t, Ty::Int(None, _) | Ty::Int(_, None)))
+            && symbolic(f, b)
+        {
+            return Ok(true);
+        }
+        let mut full = true;
+        let mut total = 1usize;
+        let mut axes = vec![];
+        for (_, t) in &f.args {
+            let (v, all) = values(t);
+            full &= all;
+            total = total.saturating_mul(v.len());
+            axes.push(v)
+        }
+        if total > 20000 && symbolic(f, b) {
+            return Ok(true);
+        }
+        let enumerate = finite_y && total.saturating_mul(ys.len()) <= 200_000;
+        let mut witness = false;
+        for idx in 0..total.min(20000) {
+            let mut m = Env::new();
+            let mut j = idx;
+            for ((k, _), v) in f.args.iter().zip(&axes) {
+                m.insert(k.clone(), v[j % v.len()].clone());
+                j /= v.len()
+            }
+            let mut test = || -> R<bool> {
+                if !yes(&f.p, &m)? {
+                    return Ok(false);
+                }
+                let actual = eval(b, &m);
+                let mut found = None;
+                let mut outputs = ys.clone();
+                if !enumerate {
+                    outputs.truncate(8);
+                    if let Ok(n) = &actual {
+                        outputs.extend([n.clone(), n + 1, n - 1])
+                    }
+                }
+                for y in outputs {
+                    m.insert("result".into(), y.clone());
+                    if yes(&domain(&f.out, leaf("result")), &m)? && yes(&f.q, &m)? {
+                        if let Some(old) = &found
+                            && old != &y
+                        {
+                            return Err(format!("ambiguous results: {old}, {y}"));
+                        }
+                        found = Some(y);
+                    }
+                }
+                if enumerate && found.is_none() {
+                    return Err("no result satisfies contract".into());
+                }
+                let n = actual?;
+                m.insert("result".into(), n.clone());
+                if !yes(&domain(&f.out, leaf("result")), &m)? {
+                    return Err(format!("result {n} outside domain"));
+                }
+                if !yes(&f.q, &m)? {
+                    return Err(format!("contract violated: result {n}"));
+                }
+                Ok(true)
+            };
+
+            let res = test();
+            m.remove("result");
+            witness |= res.map_err(|err| format!("{err}, input {m:?}"))?;
+        }
+        if full && total <= 20000 {
+            if !witness {
+                return Err("empty precondition".into());
+            }
+            if enumerate || equality(f).is_some() {
+                return Ok(true);
+            }
+        }
+        Ok(symbolic(f, b))
+    }
+}
+fn ready(x: &E, done: &Map<String, (Fun, E)>) -> bool {
+    x.0.strip_prefix('@').is_none_or(|n| done.contains_key(n)) && x.1.iter().all(|z| ready(z, done))
+}
+fn run(src: &str, explicit: bool, z3: Option<&str>) -> R<Vec<String>> {
+    let mut todo = parse(src)?;
+    let mut done = Map::new();
+    let mut lines = vec![];
+    while !todo.is_empty() {
+        let pos = todo
+            .iter()
+            .position(|f| f.body.as_ref().is_none_or(|b| ready(b, &done)))
+            .ok_or("unknown function or cycle")?;
+        let f = todo.remove(pos);
+        let mut env: Map<_, _> = f
+            .args
+            .iter()
+            .map(|(k, t)| (k.clone(), t.boolean()))
+            .collect();
+        if !check(&f.p, &env)? {
+            return Err("require must be Bool".into());
+        }
+        env.insert("result".into(), f.out.boolean());
+        if !check(&f.q, &env)? {
+            return Err("ensure must be Bool".into());
+        }
+        env.remove("result");
+        let result = || -> R<(E, E)> {
+            let mut choices = vec![];
+            if let Some(x) = &f.body {
+                choices.push(x.clone())
+            } else if explicit {
+                return Err("body required".into());
+            } else if let Some(x) = equality(&f) {
+                choices.push(x)
+            } else {
+                for (k, t) in &f.args {
+                    if t.boolean() == f.out.boolean() {
+                        choices.push(leaf(k))
+                    }
+                }
+                if f.out.boolean() {
+                    choices.extend([leaf("true"), leaf("false")])
+                } else {
+                    choices.extend([leaf("0"), leaf("1")]);
+                    for (i, (a, t)) in f.args.iter().enumerate() {
+                        if t.boolean() {
+                            continue;
+                        }
+                        for (b, u) in &f.args[i + 1..] {
+                            if u.boolean() {
+                                continue;
+                            }
+                            for op in [">=", "<="] {
+                                choices.push(e(
+                                    "if",
+                                    vec![bin(op, leaf(a), leaf(b)), leaf(a), leaf(b)],
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            let mut last = "unproved".to_string();
+            for x in choices {
+                let b = inline(&x, &done, &env)?;
+                if check(&b, &env)? != f.out.boolean() {
+                    return Err("body type mismatch".into());
+                }
+                let proof = if let Some(path) = z3 {
+                    Z3(path).prove(&f, &b)
+                } else {
+                    Builtin.prove(&f, &b)
+                };
+                match proof {
+                    Ok(true) => return Ok((x, b)),
+                    Ok(false) => last = "unproved".into(),
+                    Err(m)
+                        if f.body.is_some()
+                            || m.starts_with("solver ")
+                            || m.contains("ambiguous")
+                            || m.contains("no result")
+                            || m.contains("empty precondition") =>
+                    {
+                        return Err(m);
+                    }
+                    Err(m) => last = m,
+                }
+            }
+            Err(if f.body.is_some() {
+                last
+            } else {
+                format!("synthesis incomplete: {last}")
+            })
+        };
+        let (x, b) = result().map_err(|m| format!("{}: {m}", f.name))?;
+        lines.push(format!("{}: verified {x}", f.name));
+        done.insert(f.name.clone(), (f, b));
+    }
+    Ok(lines)
+}
+mod smt;
+use smt::Z3;
+fn cli() -> R<()> {
+    let mut a = std::env::args().skip(1);
+    let cmd = a.next().unwrap_or_default();
+    let usage = "axiom check|synthesize FILE [--no-synth] [--z3 PATH]";
+    if !matches!(cmd.as_str(), "check" | "synthesize") {
+        return Err(usage.into());
+    }
+    let src = std::fs::read_to_string(a.next().ok_or(usage)?).map_err(|e| e.to_string())?;
+    let mut explicit = false;
+    let mut z = None;
+    while let Some(k) = a.next() {
+        match k.as_str() {
+            "--no-synth" => explicit = true,
+            "--z3" => z = Some(a.next().ok_or(usage)?),
+            _ => return Err(usage.into()),
+        }
+    }
+    for line in run(&src, explicit, z.as_deref())? {
+        println!("{line}")
+    }
+    Ok(())
+}
+fn main() {
+    if let Err(m) = cli() {
+        eprintln!("error: {m}");
+        std::process::exit(1)
+    }
+}
+
+#[cfg(test)]
+mod tests;

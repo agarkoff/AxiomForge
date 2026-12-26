@@ -1,0 +1,11 @@
+type Month = Integer[1..12]
+type Age = Integer[0..150]
+
+fn increment(x: Integer) -> Integer
+    ensure result == x + 1
+
+fn average(a: Age, b: Age) -> Age
+    ensure result == (a + b) / 2
+
+fn nextMonth(m: Month) -> Month
+    ensure result == (if m == 12 then 1 else m + 1)
