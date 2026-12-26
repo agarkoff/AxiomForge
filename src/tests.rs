@@ -97,7 +97,7 @@ fn calls() {
 #[test]
 fn unbounded_samples_are_not_proofs() {
     reject(
-        "fn f(x:Integer)->Integer ensure result==x body if x==999 then 0 else x",
+        "fn f(x:Integer)->Integer ensure result==x body if x*x==998001 then 0 else x",
         "unproved",
     )
 }
@@ -127,5 +127,106 @@ fn differential() {
         let a = run(s, false, None);
         let b = run(s, false, Some(&path));
         assert_eq!(a.is_ok(), b.is_ok(), "{s}: {a:?} {b:?}");
+    }
+}
+const ORDER: &str = include_str!("../examples/order.ax");
+#[test]
+fn order_contracts() {
+    let lines = run(ORDER, false, None).unwrap();
+    assert_eq!(lines.len(), 3);
+    assert!(lines[0].contains("<="));
+    assert!(lines[1].contains(">="));
+}
+#[test]
+fn distant_exception() {
+    reject(
+        "fn f(x:Integer)->Integer ensure result==x body if x==999 then 0 else x",
+        "999",
+    );
+    reject(
+        "fn f(x:Integer)->Integer require x>999 and x<1000 ensure result==x",
+        "empty precondition",
+    );
+}
+#[test]
+fn ties_and_large_gaps() {
+    run("fn f(x:Integer,y:Integer)->Integer require x>999999999999999999999999 require x<y ensure result==y body if x<y then y else x",true,None).unwrap();
+    reject(
+        "fn f()->Integer require true ensure result>1000000000000000000000 body 1000000000000000000001",
+        "ambiguous",
+    );
+}
+#[test]
+fn negative_cuts_and_bool() {
+    run(
+        "fn f(x:Integer)->Bool ensure result==(x < -200) body not (x >= -200)",
+        true,
+        None,
+    )
+    .unwrap();
+    reject(
+        "fn f(x:Integer)->Integer[..10] ensure result==x body x",
+        "no result",
+    );
+    reject(
+        "fn f(x:Integer)->Integer[..10] ensure result==10 body 11",
+        "outside domain",
+    );
+}
+#[test]
+fn arithmetic_is_not_order_invariant() {
+    for term in ["x+1", "-x", "x/2", "x%3", "x*x"] {
+        let f = parse(&format!("fn f(x:Integer)->Integer ensure result=={term}"))
+            .unwrap()
+            .remove(0);
+        assert!(order::representatives(&f, &leaf("x")).is_none());
+    }
+}
+#[test]
+#[ignore = "set AXIOM_Z3 to the solver executable"]
+fn differential_order() {
+    let path = std::env::var("AXIOM_Z3").unwrap();
+    for s in [
+        ORDER,
+        "fn change(price:Integer,paid:Integer)->Integer ensure result + price == paid",
+        "fn f(x:Integer)->Integer ensure result==x body if x==999 then 0 else x",
+        "fn f(x:Integer)->Bool ensure result==(x < -200) body not (x >= -200)",
+    ] {
+        let a = run(s, false, None);
+        let b = run(s, false, Some(&path));
+        assert_eq!(a.is_ok(), b.is_ok(), "{a:?} {b:?}");
+    }
+}
+#[test]
+fn linear_equations() {
+    let s = "fn change(price:Integer,paid:Integer)->Integer ensure result + price == paid";
+    let out = run(s, false, None).unwrap();
+    assert!(out[0].contains("paid"));
+    run(&format!("{s} body paid-price"), true, None).unwrap();
+    run(
+        "fn double(x:Integer)->Integer ensure result==2*x body x+x",
+        true,
+        None,
+    )
+    .unwrap();
+    reject(
+        "fn f(x:Integer)->Integer ensure result==x body x+0*(1/0)",
+        "division by zero",
+    );
+    reject(
+        "fn f(x:Integer)->Integer ensure result==x body x+1",
+        "contract violated",
+    );
+}
+#[test]
+fn round_trip_synthesized_body() {
+    for s in [
+        include_str!("../examples/linear.ax"),
+        "fn f(a:Integer)->Integer ensure result+2*a==5",
+        MAX,
+    ] {
+        let output = run(s, false, None).unwrap();
+        let (_, body) = output[0].split_once(": verified ").unwrap();
+        run(&format!("{s} body {body}"), true, None).unwrap();
     }
 }

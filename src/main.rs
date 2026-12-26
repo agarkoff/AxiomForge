@@ -463,6 +463,22 @@ fn interval(x: &E, f: &Fun) -> Option<(Option<N>, Option<N>)> {
             Some((l.map(|n| n / &d), h.map(|n| n / &d)))
         }
         _ => {
+            // Constant factors preserve one-sided and unbounded intervals.
+            for (factor, upper, x, y) in [(&l, &h, &a, &b), (&a, &b, &l, &h)] {
+                if let Some(k) = factor
+                    && factor == upper
+                {
+                    if k == &N::from(0) {
+                        return Some((Some(0.into()), Some(0.into())));
+                    }
+                    let pair = (x.as_ref().map(|n| n * k), y.as_ref().map(|n| n * k));
+                    return Some(if k < &N::from(0) {
+                        (pair.1, pair.0)
+                    } else {
+                        pair
+                    });
+                }
+            }
             let (l, h, a, b) = (l?, h?, a?, b?);
             let v = [&l * &a, &l * &b, &h * &a, &h * &b];
             Some((v.iter().min().cloned(), v.iter().max().cloned()))
@@ -481,36 +497,18 @@ fn equality(f: &Fun) -> Option<E> {
             }
         }
     }
-    None
+    linear::solve(f)
 }
 fn mentions(x: &E, s: &str) -> bool {
     x.0 == s || x.1.iter().any(|a| mentions(a, s))
 }
-fn maximum(f: &Fun) -> Option<E> {
-    if f.args.len() != 2 || f.out.boolean() || f.args.iter().any(|(_, t)| t.boolean()) {
-        return None;
-    }
-    let a = leaf(&f.args[0].0);
-    let b = leaf(&f.args[1].0);
-    let cmp = |s: &str, x: &E| bin(s, leaf("result"), x.clone());
-    if f.q
-        != both(
-            both(cmp(">=", &a), cmp(">=", &b)),
-            bin("or", cmp("==", &a), cmp("==", &b)),
-        )
-    {
-        return None;
-    }
-    Some(e("if", vec![bin(">=", a.clone(), b.clone()), a, b]))
-}
+mod linear;
+mod order;
 fn symbolic(f: &Fun, b: &E) -> bool {
     if f.p != leaf("true") || f.out.boolean() {
         return false;
     }
-    if maximum(f).as_ref() == Some(b) {
-        return f.args.iter().all(|(_, t)| t == &f.out) || f.out == Ty::Int(None, None);
-    }
-    if equality(f).as_ref() != Some(b) {
+    if !equality(f).is_some_and(|rhs| rhs == *b || linear::equivalent(&rhs, b)) {
         return false;
     }
     let Some((l, h)) = interval(b, f) else {
@@ -525,7 +523,7 @@ trait Solver {
 struct Builtin;
 impl Solver for Builtin {
     fn prove(&self, f: &Fun, b: &E) -> R<bool> {
-        let (ys, finite_y) = values(&f.out);
+        let (mut ys, mut finite_y) = values(&f.out);
         if f.args
             .iter()
             .any(|(_, t)| matches!(t, Ty::Int(None, _) | Ty::Int(_, None)))
@@ -544,6 +542,28 @@ impl Solver for Builtin {
         }
         if total > 20000 && symbolic(f, b) {
             return Ok(true);
+        }
+        // Keep exhaustive checking for small finite domains. Only replace
+        // the search space if we can exhaust the entire order abstraction.
+        if (!full || !finite_y || total > 20000 || total.saturating_mul(ys.len()) > 200_000)
+            && let Some(points) = order::representatives(f, b)
+        {
+            let reduced: Vec<_> = f
+                .args
+                .iter()
+                .map(|(_, t)| order::axis(t, &points))
+                .collect();
+            let size = reduced
+                .iter()
+                .fold(1usize, |acc, v| acc.saturating_mul(v.len()));
+            let outputs = order::axis(&f.out, &points);
+            if size <= 20000 && size.saturating_mul(outputs.len()) <= 200_000 {
+                axes = reduced;
+                ys = outputs;
+                total = size;
+                full = true;
+                finite_y = true;
+            }
         }
         let enumerate = finite_y && total.saturating_mul(ys.len()) <= 200_000;
         let mut witness = false;
@@ -651,6 +671,25 @@ fn run(src: &str, explicit: bool, z3: Option<&str>) -> R<Vec<String>> {
                     choices.extend([leaf("true"), leaf("false")])
                 } else {
                     choices.extend([leaf("0"), leaf("1")]);
+                    let inputs: Vec<_> = f
+                        .args
+                        .iter()
+                        .filter(|(_, t)| !t.boolean())
+                        .map(|(k, _)| leaf(k))
+                        .collect();
+                    // Build bounded selection trees over all numeric parameters.
+                    if (3..=6).contains(&inputs.len()) {
+                        for op in [">=", "<="] {
+                            let mut best = inputs[0].clone();
+                            for y in &inputs[1..] {
+                                best = e(
+                                    "if",
+                                    vec![bin(op, best.clone(), y.clone()), best, y.clone()],
+                                );
+                            }
+                            choices.push(best);
+                        }
+                    }
                     for (i, (a, t)) in f.args.iter().enumerate() {
                         if t.boolean() {
                             continue;

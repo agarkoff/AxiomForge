@@ -1,0 +1,2 @@
+fn change(price: Integer, paid: Integer) -> Integer
+    ensure result + price == paid
