@@ -18,6 +18,8 @@ cargo run -- compile examples/max.ax --out max.exe
 .\max.exe 2 3
 cargo run -- compile examples/shop.ax --out order_total.exe
 .\order_total.exe 10 25 false true
+cargo run -- compile examples/car_policy.ax --out can_buy.exe
+.\can_buy.exe 1173681 41927 3417 19024 1200000
 ```
 
 Команды `check` и `synthesize` проверяют весь модуль и печатают подтверждённые тела. По умолчанию отсутствующие тела синтезируются. Флаг `--no-synth` требует явного тела у каждой функции. Ненулевой код выхода означает, что модуль не принят.

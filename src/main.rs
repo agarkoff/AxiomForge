@@ -595,10 +595,16 @@ fn mentions(x: &E, s: &str) -> bool {
 mod linear;
 mod order;
 fn symbolic(f: &Fun, b: &E) -> bool {
-    if f.p != leaf("true") || f.out.boolean() {
+    if f.p != leaf("true") {
         return false;
     }
-    if !equality(f).is_some_and(|rhs| rhs == *b || linear::equivalent(&rhs, b)) {
+    let Some(rhs) = equality(f) else {
+        return false;
+    };
+    if f.out.boolean() {
+        return rhs == *b && total_expr(b, f);
+    }
+    if rhs != *b && !linear::equivalent(&rhs, b) {
         return false;
     }
     let Some((l, h)) = interval(b, f) else {

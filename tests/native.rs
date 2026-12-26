@@ -305,6 +305,44 @@ fn native_shop_pricing_and_fee() {
 }
 
 #[test]
+fn native_car_purchase_policy() {
+    let temp = Temp::new();
+    let exe = temp.file("can_buy.exe");
+    compile_ok(&example("car_policy.ax"), &exe);
+    for (args, expected) in [
+        (["1173681", "41927", "3417", "19024", "1200000"], "false"),
+        (["1173681", "41927", "3417", "19024", "1200001"], "true"),
+        (["1000000", "0", "0", "1500000", "0"], "true"),
+        (["500000", "50000", "10000", "100000", "459999"], "false"),
+        (["500000", "50000", "10000", "100000", "460000"], "true"),
+    ] {
+        let out = run(&exe, &args);
+        assert!(out.status.success(), "{args:?}: {}", stderr_text(&out));
+        assert_eq!(stdout_text(&out), expected, "{args:?}");
+    }
+    let price = "1000000000000000000000000000000";
+    let tax = "100000000000000000000000000000";
+    let fees = "10000000000000000000000000000";
+    let discount = "1000000000000000000000000000";
+    let budget = big(price) + big(tax) + big(fees) - big(discount);
+    let budget = budget.to_string();
+    let args = [price, tax, fees, discount, budget.as_str()];
+    let out = run(&exe, &args);
+    assert!(out.status.success(), "{}", stderr_text(&out));
+    assert_eq!(stdout_text(&out), "true");
+    let invalid: [&[&str]; 3] = [
+        &["-1", "0", "0", "0", "0"],
+        &["0", "0", "0", "0"],
+        &["0", "0", "0", "0", "0", "0"],
+    ];
+    for args in invalid {
+        let out = run(&exe, args);
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert!(out.stdout.is_empty(), "{args:?}");
+    }
+}
+
+#[test]
 fn native_compilation_rejects_wrong_body_before_emitting() {
     let temp = Temp::new();
     let max = fs::read_to_string(example("max.ax")).unwrap();

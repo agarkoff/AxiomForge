@@ -100,8 +100,13 @@ pub(super) fn abstract_calls(f: &Fun, x: &E, done: &Map<String, Fun>) -> R<(Fun,
                         .find(|(param, _)| param == &v.0)
                         .is_some_and(|(_, actual)| subtype(actual, t));
                 if !from_param {
-                    valid = both(valid, bin("==", v.clone(), v.clone()));
-                    valid = both(valid, domain(t, v.clone()));
+                    if !total_expr(&v, &self.f) {
+                        valid = both(valid, bin("==", v.clone(), v.clone()));
+                    }
+                    let dom = domain(t, v.clone());
+                    if dom != leaf("true") {
+                        valid = both(valid, dom);
+                    }
                 }
                 substitutions.insert(k.clone(), v);
             }

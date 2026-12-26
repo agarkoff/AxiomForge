@@ -1,0 +1,27 @@
+// Car purchase policy adapted from the verified Dafny `CanBuy` example
+// (Sumeet More, "Can I Trust an AI Agent to Make the Correct Payment on My Behalf?"):
+// a deal is approved only when price + tax + fees - capped discount fits the budget.
+
+type Money = Integer[0..]
+
+fn capped_discount(price: Money, discount: Money) -> Money
+    ensure result == (if discount <= price then discount else price)
+    body if discount <= price then discount else price
+
+fn total_due(price: Money, tax: Money, fees: Money, discount: Money) -> Integer
+    ensure result == price + tax + fees - (if discount <= price then discount else price)
+    body price + tax + fees - capped_discount(price, discount)
+
+fn within_budget(total: Integer, budget: Money) -> Bool
+    ensure result == (total <= budget)
+    body total <= budget
+
+entry fn can_buy(
+    price: Money,
+    tax: Money,
+    fees: Money,
+    discount: Money,
+    budget: Money
+) -> Bool
+    ensure result == (price + tax + fees - (if discount <= price then discount else price) <= budget)
+    body within_budget(total_due(price, tax, fees, discount), budget)
