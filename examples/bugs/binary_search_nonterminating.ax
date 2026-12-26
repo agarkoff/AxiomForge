@@ -1,0 +1,30 @@
+fn sorted(a: Array<Integer>) -> Bool
+    ensure result == (forall i in 0..length(a) - 1 :: forall j in i..length(a) - 1 :: a[i] <= a[j])
+    body forall i in 0..length(a) - 1 :: forall j in i..length(a) - 1 :: a[i] <= a[j]
+
+entry proc binary_search(a: Array<Integer>, key: Integer) -> Integer
+    require sorted(a)
+    ensure result == -1 or (0 <= result and result < length(a) and a[result] == key)
+    ensure result == -1 ==> (forall i in 0..length(a) - 1 :: a[i] != key)
+    reads a
+{
+    var lo: Integer := 0;
+    var hi: Integer := length(a) - 1;
+    while lo <= hi
+        invariant 0 <= lo and hi < length(a)
+        invariant lo <= hi + 1
+        invariant forall i in 0..lo - 1 :: a[i] < key
+        invariant forall i in hi + 1..length(a) - 1 :: a[i] > key
+        decreases hi - lo + 1
+    {
+        var mid: Integer := lo + (hi - lo) / 2;
+        if a[mid] < key {
+            lo := mid;
+        } else if a[mid] > key {
+            hi := mid - 1;
+        } else {
+            return mid;
+        }
+    }
+    return -1;
+}
