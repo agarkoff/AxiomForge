@@ -1,5 +1,5 @@
 //! One cooperative budget for the complete module, including failed candidates.
-use super::{E, N, R};
+use super::{Diagnostic, E, Kind, N, R};
 use std::{
     cell::RefCell,
     time::{Duration, Instant},
@@ -42,7 +42,7 @@ struct State {
     limits: Limits,
     stats: Stats,
     start: Instant,
-    failed: Option<String>,
+    failed: Option<Diagnostic>,
     phase: String,
 }
 thread_local! {static STATE:RefCell<Option<State>>=const{RefCell::new(None)};}
@@ -76,7 +76,7 @@ fn with<T>(f: impl FnOnce(&mut State) -> R<T>, fallback: T) -> R<T> {
             let result = f(s);
             match result {
                 Err(error) => {
-                    let error = format!("{error}; at {}", s.phase);
+                    let error = error.context(format!("at {}", s.phase));
                     s.failed = Some(error.clone());
                     Err(error)
                 }
@@ -86,8 +86,8 @@ fn with<T>(f: impl FnOnce(&mut State) -> R<T>, fallback: T) -> R<T> {
         None => Ok(fallback),
     })
 }
-fn limit(resource: &str) -> String {
-    format!("BUDGET_EXHAUSTED: {resource}; obligation remains unproved")
+fn limit(resource: &str) -> Diagnostic {
+    Diagnostic::budget(resource)
 }
 fn time(s: &State) -> R<()> {
     if s.start.elapsed() >= Duration::from_millis(s.limits.millis) {
@@ -229,8 +229,8 @@ pub fn charge(x: &E) -> R<()> {
         (),
     )
 }
-pub fn terminal(s: &str) -> bool {
-    s.contains("BUDGET_EXHAUSTED")
+pub fn terminal(d: &Diagnostic) -> bool {
+    matches!(d.kind, Kind::Budget { .. })
 }
 
 pub fn phase(label: impl Into<String>) -> R<()> {

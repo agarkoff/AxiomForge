@@ -1,6 +1,6 @@
 //! Run verification in a supervised process. Windows Job Objects enforce the
 //! aggregate committed-memory limit for the worker and its solver children.
-use super::{R, budget::Limits};
+use super::{Diagnostic, R, budget::Limits};
 use std::{
     io::{Read, Write},
     process::{Child, Command, Stdio},
@@ -54,7 +54,8 @@ mod platform {
                 return Err(format!(
                     "cannot create resource job: {}",
                     std::io::Error::last_os_error()
-                ));
+                )
+                .into());
             }
             let job = Self(handle);
             let mut limits = Extended::default();
@@ -76,7 +77,8 @@ mod platform {
                 return Err(format!(
                     "cannot enforce memory limit: {}",
                     std::io::Error::last_os_error()
-                ));
+                )
+                .into());
             }
             Ok(job)
         }
@@ -159,7 +161,7 @@ pub fn supervise(args: &[String], limits: &Limits) -> R<()> {
         drop(job.take());
         let _ = child.kill();
         let _ = child.wait();
-        return Err(e.to_string());
+        return Err(e.to_string().into());
     }
     let timed_out;
     let status = loop {
@@ -173,7 +175,7 @@ pub fn supervise(args: &[String], limits: &Limits) -> R<()> {
                 drop(job.take());
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(e.to_string());
+                return Err(e.to_string().into());
             }
         }
         if start.elapsed() >= Duration::from_millis(limits.millis) {
@@ -194,7 +196,7 @@ pub fn supervise(args: &[String], limits: &Limits) -> R<()> {
         .map_err(|_| "error reader failed")?
         .map_err(|e| e.to_string())?;
     if timed_out {
-        return Err("BUDGET_EXHAUSTED: time; obligation remains unproved".into());
+        return Err(Diagnostic::budget("time"));
     }
     std::io::stderr()
         .write_all(&err)
@@ -203,7 +205,8 @@ pub fn supervise(args: &[String], limits: &Limits) -> R<()> {
         return Err(format!(
             "verification worker failed ({status}); no result accepted; memory cap {} MiB",
             limits.memory_mb
-        ));
+        )
+        .into());
     }
     std::io::stdout()
         .write_all(&out)

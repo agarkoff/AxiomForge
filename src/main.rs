@@ -1,6 +1,8 @@
 use num_bigint::BigInt as N;
 use std::collections::BTreeMap as Map;
-type R<T> = Result<T, String>;
+mod outcome;
+use outcome::{Diagnostic, Kind, Obligation, Verification};
+type R<T> = Result<T, Diagnostic>;
 mod budget;
 mod contract;
 mod derive;
@@ -95,12 +97,12 @@ impl Parser {
         if self.take(s) {
             Ok(())
         } else {
-            Err(format!("expected {s}, got {}", self.peek()))
+            Err(format!("expected {s}, got {}", self.peek()).into())
         }
     }
     fn name(&mut self) -> R<String> {
         let s = self.pop()?;
-        if !ident(&s)||"fn type Integer Bool true false if then else not and or in result require ensure body".split_whitespace().any(|w|w==s){return Err(format!("invalid name {s}"))}
+        if !ident(&s)||"fn type Integer Bool true false if then else not and or in result require ensure body".split_whitespace().any(|w|w==s){return Err(format!("invalid name {s}").into())}
         Ok(s)
     }
     fn bound(&mut self) -> R<N> {
@@ -136,7 +138,7 @@ impl Parser {
                 .types
                 .get(&s)
                 .cloned()
-                .ok_or(format!("unknown type {s}")),
+                .ok_or_else(|| Diagnostic::from(format!("unknown type {s}"))),
         }
     }
     fn expr(&mut self, min: u8) -> R<E> {
@@ -184,7 +186,7 @@ impl Parser {
                 budget::integer(&s.parse::<N>().unwrap())?;
                 leaf(&s)
             }
-            _ => return Err(format!("bad expression {s}")),
+            _ => return Err(format!("bad expression {s}").into()),
         };
         loop {
             let prec = match self.peek() {
@@ -225,7 +227,7 @@ impl Parser {
             }
             let name = self.name()?;
             if fs.iter().any(|f| f.name == name) || self.types.contains_key(&name) {
-                return Err(format!("duplicate {name}"));
+                return Err(format!("duplicate {name}").into());
             }
             if alias {
                 self.need("=")?;
@@ -309,7 +311,7 @@ fn parse(src: &str) -> R<Vec<Fun>> {
             } else if "()[]{},:=<>+-*/%".contains(s.chars().next().unwrap()) {
                 1
             } else {
-                return Err(format!("unexpected token {s}"));
+                return Err(format!("unexpected token {s}").into());
             };
             t.push(s[..n].to_string());
             s = s[n..].trim_start()
@@ -321,14 +323,18 @@ fn parse(src: &str) -> R<Vec<Fun>> {
         types: Map::new(),
         nesting: 0,
     };
-    p.module().map_err(|m| format!("token {}: {m}", p.i + 1))
+    p.module()
+        .map_err(|m| m.context(format!("token {}", p.i + 1)))
 }
 fn check(x: &E, env: &Map<String, bool>) -> R<bool> {
     let a = x.1.iter().map(|v| check(v, env)).collect::<R<Vec<_>>>()?;
     match (x.0.as_str(), a.as_slice()) {
         ("true" | "false", []) => Ok(true),
         (s, []) if s.parse::<N>().is_ok() => Ok(false),
-        (s, []) => env.get(s).copied().ok_or(format!("unknown name {s}")),
+        (s, []) => env
+            .get(s)
+            .copied()
+            .ok_or_else(|| Diagnostic::from(format!("unknown name {s}"))),
         ("not", [true])
         | ("and" | "or", [true, true])
         | ("<" | ">" | "<=" | ">=", [false, false]) => Ok(true),
@@ -336,7 +342,7 @@ fn check(x: &E, env: &Map<String, bool>) -> R<bool> {
         ("neg", [false]) | ("+" | "-" | "*" | "/" | "%", [false, false]) => Ok(false),
         ("guard", [true, r]) => Ok(*r),
         ("if", [true, l, r]) if l == r => Ok(*l),
-        _ => Err(format!("type error: {x}")),
+        _ => Err(format!("type error: {x}").into()),
     }
 }
 fn subst(x: &E, m: &Map<String, E>) -> E {
@@ -372,7 +378,7 @@ fn eval(x: &E, m: &Env) -> R<N> {
                 .get(op)
                 .cloned()
                 .or_else(|| op.parse().ok())
-                .ok_or(format!("unknown {op}")),
+                .ok_or_else(|| Diagnostic::new(Kind::Internal, format!("unknown {op}"))),
         };
     }
     let a = eval(&x.1[0], m)?;
@@ -382,7 +388,7 @@ fn eval(x: &E, m: &Env) -> R<N> {
         "if" => return eval(&x.1[if a == z { 2 } else { 1 }], m),
         "and" if a == z => return Ok(z),
         "or" if a == one => return Ok(one),
-        "guard" if a == z => return Err("invalid call".into()),
+        "guard" if a == z => return Err(Diagnostic::new(Kind::Undefined, "invalid call")),
         _ => (),
     }
     let b = eval(&x.1[1], m)?;
@@ -397,7 +403,7 @@ fn eval(x: &E, m: &Env) -> R<N> {
         "+" => a + b,
         "-" => a - b,
         "*" => a * b,
-        "/" | "%" if b == z => return Err("division by zero".into()),
+        "/" | "%" if b == z => return Err(Diagnostic::new(Kind::Undefined, "division by zero")),
         "/" => a / b,
         "%" => a % b,
         _ => N::from(match op {
@@ -535,11 +541,16 @@ fn symbolic(f: &Fun, b: &E) -> bool {
     a.is_none_or(|n| l.is_some_and(|v| v >= n)) && z.is_none_or(|n| h.is_some_and(|v| v <= n))
 }
 trait Solver {
-    fn prove(&self, f: &Fun, b: &E) -> R<bool>;
+    fn prove(&self, f: &Fun, b: &E) -> Verification;
 }
 struct Builtin;
 impl Solver for Builtin {
-    fn prove(&self, f: &Fun, b: &E) -> R<bool> {
+    fn prove(&self, f: &Fun, b: &E) -> Verification {
+        Self::check(f, b).into()
+    }
+}
+impl Builtin {
+    fn check(f: &Fun, b: &E) -> R<Verification> {
         budget::tick()?;
         let (mut ys, mut finite_y) = values(&f.out);
         if f.args
@@ -547,7 +558,7 @@ impl Solver for Builtin {
             .any(|(_, t)| matches!(t, Ty::Int(None, _) | Ty::Int(_, None)))
             && symbolic(f, b)
         {
-            return Ok(true);
+            return Ok(Verification::Proven);
         }
         let mut full = true;
         let mut total = 1usize;
@@ -559,7 +570,7 @@ impl Solver for Builtin {
             axes.push(v)
         }
         if total > 20000 && symbolic(f, b) {
-            return Ok(true);
+            return Ok(Verification::Proven);
         }
         // Keep exhaustive checking for small finite domains. Only replace
         // the search space if we can exhaust the entire order abstraction.
@@ -598,17 +609,17 @@ impl Solver for Builtin {
                     "{}: precondition definedness and nonempty domain",
                     f.name
                 ))?;
-                if !yes(&f.p, &m)? {
+                if !yes(&f.p, &m).map_err(|d| d.into_refutation(Obligation::PreconditionDefined))? {
                     return Ok(false);
                 }
                 budget::phase(format!("{}: body safety", f.name))?;
-                let actual = eval(b, &m);
+                let actual = eval(b, &m).map_err(|d| d.into_refutation(Obligation::BodySafety));
                 if let Err(m) = &actual
                     && budget::terminal(m)
                 {
                     return Err(m.clone());
                 }
-                let mut found = None;
+                let mut found: Option<N> = None;
                 let mut outputs = ys.clone();
                 if !enumerate {
                     outputs.truncate(8);
@@ -622,43 +633,75 @@ impl Solver for Builtin {
                 ))?;
                 for y in outputs {
                     m.insert("result".into(), y.clone());
-                    if yes(&domain(&f.out, leaf("result")), &m)? && yes(&f.q, &m)? {
+                    if yes(&domain(&f.out, leaf("result")), &m)?
+                        && yes(&f.q, &m)
+                            .map_err(|d| d.into_refutation(Obligation::PostconditionDefined))?
+                    {
                         if let Some(old) = &found
                             && old != &y
                         {
-                            return Err(format!("ambiguous results: {old}, {y}"));
+                            return Err(Diagnostic::refuted(
+                                Obligation::Uniqueness,
+                                vec![old.clone(), y.clone()],
+                                format!("ambiguous results: {old}, {y}"),
+                            ));
                         }
                         found = Some(y);
                     }
                 }
                 if enumerate && found.is_none() {
-                    return Err("no result satisfies contract".into());
+                    return Err(Diagnostic::refuted(
+                        Obligation::Existence,
+                        vec![],
+                        "no result satisfies contract",
+                    ));
                 }
                 budget::phase(format!("{}: result domain and postcondition", f.name))?;
                 let n = actual?;
                 m.insert("result".into(), n.clone());
                 if !yes(&domain(&f.out, leaf("result")), &m)? {
-                    return Err(format!("result {n} outside domain"));
+                    return Err(Diagnostic::refuted(
+                        Obligation::ResultDomain,
+                        vec![n.clone()],
+                        format!("result {n} outside domain"),
+                    ));
                 }
-                if !yes(&f.q, &m)? {
-                    return Err(format!("contract violated: result {n}"));
+                if !yes(&f.q, &m)
+                    .map_err(|d| d.into_refutation(Obligation::PostconditionDefined))?
+                {
+                    return Err(Diagnostic::refuted(
+                        Obligation::Postcondition,
+                        vec![n.clone()],
+                        format!("contract violated: result {n}"),
+                    ));
                 }
                 Ok(true)
             };
 
             let res = test();
             m.remove("result");
-            witness |= res.map_err(|err| format!("{err}, input {m:?}"))?;
+            witness |= res.map_err(|err| err.with_inputs(&m))?;
         }
         if full && total <= 20000 {
             if !witness {
-                return Err("empty precondition".into());
+                return Err(Diagnostic::refuted(
+                    Obligation::DomainNonempty,
+                    vec![],
+                    "empty precondition",
+                ));
             }
             if enumerate || equality(f).is_some() {
-                return Ok(true);
+                return Ok(Verification::Proven);
             }
         }
-        Ok(symbolic(f, b))
+        Ok(if symbolic(f, b) {
+            Verification::Proven
+        } else {
+            Verification::NotApplicable(Diagnostic::new(
+                Kind::NotApplicable,
+                "unproved: built-in methods do not cover this obligation",
+            ))
+        })
     }
 }
 #[derive(Default)]
@@ -764,7 +807,7 @@ fn run_module(src: &str, explicit: bool, z3: Option<&str>) -> R<Vec<String>> {
                     }
                 }
             }
-            let mut last = "unproved".to_string();
+            let mut last = Diagnostic::new(Kind::NotApplicable, "unproved");
             for x in choices.0 {
                 budget::phase(format!("{}: candidate and call contracts", f.name))?;
                 budget::candidate()?;
@@ -785,28 +828,25 @@ fn run_module(src: &str, explicit: bool, z3: Option<&str>) -> R<Vec<String>> {
                 };
                 budget::tick()?;
                 match proof {
-                    Ok(true) => return Ok((x, b)),
-                    Ok(false) => last = "unproved".into(),
-                    Err(m)
-                        if f.body.is_some()
-                            || budget::terminal(&m)
-                            || m.starts_with("solver ")
-                            || m.contains("ambiguous")
-                            || m.contains("no result")
-                            || m.contains("empty precondition") =>
-                    {
-                        return Err(m);
+                    Verification::Proven => return Ok((x, b)),
+                    Verification::Refuted(d) if f.body.is_some() || d.contract_failure() => {
+                        return Err(d);
                     }
-                    Err(m) => last = m,
+                    Verification::Refuted(d)
+                    | Verification::NotApplicable(d)
+                    | Verification::Unknown(d) => last = d,
+                    Verification::BudgetExhausted(d) | Verification::InternalError(d) => {
+                        return Err(d);
+                    }
                 }
             }
             Err(if f.body.is_some() {
                 last
             } else {
-                format!("synthesis incomplete: {last}")
+                last.context("synthesis incomplete")
             })
         };
-        let (x, _) = result().map_err(|m| format!("{}: {m}", f.name))?;
+        let (x, _) = result().map_err(|m| m.context(f.name.clone()))?;
         lines.push(format!("{}: verified {x}", f.name));
         let mut verified = f;
         verified.body = None;

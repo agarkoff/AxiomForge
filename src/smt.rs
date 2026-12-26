@@ -74,7 +74,12 @@ fn term_inner(x: &E) -> R<(String, String)> {
     })
 }
 impl Solver for Z3<'_> {
-    fn prove(&self, f: &Fun, b: &E) -> R<bool> {
+    fn prove(&self, f: &Fun, b: &E) -> Verification {
+        self.check(f, b).into()
+    }
+}
+impl Z3<'_> {
+    fn check(&self, f: &Fun, b: &E) -> R<Verification> {
         budget::phase(format!("{}: SMT contract obligations", f.name))?;
         let ms = budget::remaining_ms()?.min(1000);
         let mut script = format!(
@@ -114,7 +119,9 @@ impl Solver for Z3<'_> {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
-            .map_err(|e| format!("solver unavailable: {e}"))?;
+            .map_err(|e| {
+                Diagnostic::new(Kind::NotApplicable, format!("solver unavailable: {e}"))
+            })?;
         child
             .stdin
             .take()
@@ -135,26 +142,45 @@ impl Solver for Z3<'_> {
         let out = child.wait_with_output().map_err(|e| e.to_string())?;
         budget::tick()?;
         let s = String::from_utf8_lossy(&out.stdout);
-        if verdict(&s, out.status.success())? {
-            return Ok(true);
+        if matches!(verdict(&s, out.status.success())?, Reply::Proven) {
+            return Ok(Verification::Proven);
         }
-        match Builtin.prove(f, b) {
-            Ok(true) => Err("solver disagreement".into()),
-            Ok(false) => Err("unconfirmed counterexample".into()),
-            Err(m) => Err(m),
-        }
+        Ok(match Builtin.prove(f, b) {
+            Verification::Proven => {
+                Verification::InternalError(Diagnostic::new(Kind::Internal, "solver disagreement"))
+            }
+            Verification::NotApplicable(_) | Verification::Unknown(_) => {
+                Verification::Unknown(Diagnostic::new(Kind::Unknown, "unconfirmed counterexample"))
+            }
+            other => other,
+        })
     }
 }
 
-fn verdict(s: &str, success: bool) -> R<bool> {
+#[derive(Debug)]
+enum Reply {
+    Proven,
+    Refuted,
+}
+fn verdict(s: &str, success: bool) -> R<Reply> {
     let a = s.split_whitespace().collect::<Vec<_>>();
     if a.contains(&"timeout") {
-        return Err("solver timeout".into());
+        return Err(Diagnostic::budget("solver time"));
     }
-    if !success || a.len() != 3 || a.iter().any(|v| !matches!(*v, "sat" | "unsat")) {
-        return Err(format!("solver inconclusive: {s}"));
+    if !success || a.len() != 3 || a.iter().any(|v| !matches!(*v, "sat" | "unsat" | "unknown")) {
+        return Err(Diagnostic::new(
+            Kind::Internal,
+            format!("invalid solver response: {s}"),
+        ));
     }
-    Ok(a == ["unsat", "sat", "unsat"])
+    if a.contains(&"unknown") {
+        return Err(Diagnostic::new(Kind::Unknown, "solver returned unknown"));
+    }
+    Ok(if a == ["unsat", "sat", "unsat"] {
+        Reply::Proven
+    } else {
+        Reply::Refuted
+    })
 }
 #[test]
 fn incomplete_answers_block_verification() {

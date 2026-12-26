@@ -68,13 +68,13 @@ pub(super) fn abstract_calls(f: &Fun, x: &E, done: &Map<String, Fun>) -> R<(Fun,
                 .ok_or(format!("unknown function or cycle: {name}"))?;
             budget::call()?;
             if args.len() != callee.args.len() {
-                return Err(format!("wrong arity: {name}"));
+                return Err(format!("wrong arity: {name}").into());
             }
             let mut substitutions = Map::new();
             let mut valid = leaf("true");
             for ((k, t), v) in callee.args.iter().zip(args) {
                 if check(&v, &self.env)? != t.boolean() {
-                    return Err(format!("type error: {name}"));
+                    return Err(format!("type error: {name}").into());
                 }
                 valid = both(valid, bin("==", v.clone(), v.clone()));
                 valid = both(valid, domain(t, v.clone()));
