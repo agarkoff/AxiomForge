@@ -265,18 +265,22 @@ impl Big {
         (quotient, remainder)
     }
     fn parse(s: &str) -> Result<Self, &'static str> {
-        let (neg, digits) = match s.strip_prefix('-') {
-            Some(rest) => (true, rest),
-            None => (false, s),
+        let (neg, digits) = if let Some(rest) = s.strip_prefix('-') {
+            (true, rest)
+        } else if let Some(rest) = s.strip_prefix('+') {
+            (false, rest)
+        } else {
+            (false, s)
         };
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return Err("expected decimal digits");
+        }
+        let digits = digits.trim_start_matches('0');
         if digits.is_empty() {
-            return Err("expected decimal digits");
+            return Ok(Self::zero());
         }
-        if digits.len() > 21000 {
-            return Err("integer is too long");
-        }
-        if !digits.bytes().all(|b| b.is_ascii_digit()) {
-            return Err("expected decimal digits");
+        if digits.len() > MAX_LIMBS * 9 {
+            fault("integer limit exceeded");
         }
         let bytes = digits.as_bytes();
         let mut limbs = vec![];
