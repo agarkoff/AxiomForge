@@ -282,7 +282,8 @@ fn mutated_binary_search_is_rejected() {
     let temp = Temp::new();
     let original =
         fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/binary_search.ax"))
-            .unwrap();
+            .unwrap()
+            .replace("\r\n", "\n");
     let mutations = [
         (
             "no_sorted_precondition",
