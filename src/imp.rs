@@ -188,6 +188,11 @@ fn check_expr(
                 if !kind_compatible(&actual, param) {
                     return Err(format!("type error in call to {name}").into());
                 }
+                if param.array() && (!argument.1.is_empty() || argument.0.starts_with('@')) {
+                    return Err(
+                        format!("array argument in call to {name} must be a variable").into(),
+                    );
+                }
             }
             Ok(f.out.clone())
         }
@@ -214,6 +219,7 @@ fn check_stmts(
     param_arrays: &[String],
     modifies: &[String],
     funs: &Map<String, Fun>,
+    procs: &Map<String, Proc>,
     used_arrays: &mut BTreeSet<String>,
     out: Option<&Ty>,
 ) -> R<()> {
@@ -304,6 +310,7 @@ fn check_stmts(
                         param_arrays,
                         modifies,
                         funs,
+                        procs,
                         used_arrays,
                         out,
                     )?;
@@ -342,6 +349,7 @@ fn check_stmts(
                     param_arrays,
                     modifies,
                     funs,
+                    procs,
                     used_arrays,
                     out,
                 )?;
@@ -375,9 +383,91 @@ fn check_stmts(
                     param_arrays,
                     modifies,
                     funs,
+                    procs,
                     used_arrays,
                     out,
                 )?;
+            }
+            Stmt::Call { proc, args, mode } => {
+                let callee = procs
+                    .get(proc)
+                    .ok_or_else(|| format!("unknown procedure {proc}"))?;
+                if args.len() != callee.args.len() {
+                    return Err(format!("wrong arity in call to {proc}").into());
+                }
+                let env = env_of(vars);
+                let mut array_args: Map<String, String> = Map::new();
+                for ((formal, pty), arg) in callee.args.iter().zip(args) {
+                    if pty.array() {
+                        if !arg.1.is_empty() || arg.0.starts_with('@') {
+                            return Err(format!(
+                                "array argument for {formal} in call to {proc} must be a variable"
+                            )
+                            .into());
+                        }
+                        let actual = check_expr(arg, &env, funs, &Map::new(), false)?;
+                        if !kind_compatible(&actual, pty) {
+                            return Err(format!("type error in call to {proc}").into());
+                        }
+                        if array_args.values().any(|v| v == &arg.0) {
+                            return Err(format!(
+                                "the same array is passed to multiple parameters in call to {proc}"
+                            )
+                            .into());
+                        }
+                        if callee.modifies.contains(formal) && !modifies.contains(&arg.0) {
+                            return Err(format!(
+                                "call to {proc} modifies array {}; add modifies {}",
+                                arg.0, arg.0
+                            )
+                            .into());
+                        }
+                        used_arrays.insert(arg.0.clone());
+                        array_args.insert(formal.clone(), arg.0.clone());
+                    } else {
+                        let actual = check_expr(arg, &env, funs, &Map::new(), false)?;
+                        if !kind_compatible(&actual, pty) || actual.array() {
+                            return Err(format!("type error in call to {proc}").into());
+                        }
+                        collect_array_names(arg, &env, used_arrays);
+                    }
+                }
+                match mode {
+                    CallMode::Discard => {
+                        if callee.out.is_some() {
+                            return Err(format!("call to {proc} returns a value; bind it").into());
+                        }
+                    }
+                    CallMode::Bind { name, ty, mutable } => {
+                        let out_ty = callee
+                            .out
+                            .as_ref()
+                            .ok_or_else(|| format!("procedure {proc} has no result"))?;
+                        if !kind_compatible(out_ty, ty) || ty.array() {
+                            return Err(format!("type mismatch binding result of {proc}").into());
+                        }
+                        if vars.contains_key(name) {
+                            return Err(format!("duplicate local {name}").into());
+                        }
+                        vars.insert(name.clone(), (ty.clone(), *mutable));
+                    }
+                    CallMode::Assign { name } => {
+                        let out_ty = callee
+                            .out
+                            .as_ref()
+                            .ok_or_else(|| format!("procedure {proc} has no result"))?;
+                        let (target_ty, mutable) = vars
+                            .get(name)
+                            .cloned()
+                            .ok_or_else(|| format!("unknown variable {name}"))?;
+                        if !mutable {
+                            return Err(format!("cannot assign to immutable {name}").into());
+                        }
+                        if !kind_compatible(out_ty, &target_ty) || target_ty.array() {
+                            return Err(format!("type mismatch assigning result of {proc}").into());
+                        }
+                    }
+                }
             }
         }
     }
@@ -389,6 +479,11 @@ fn typecheck_module(module: &Module) -> R<()> {
         .funs
         .iter()
         .map(|f| (f.name.clone(), f.clone()))
+        .collect();
+    let procs: Map<String, Proc> = module
+        .procs
+        .iter()
+        .map(|p| (p.name.clone(), p.clone()))
         .collect();
     for f in &module.funs {
         let env: Map<String, Ty> = f.args.iter().cloned().collect();
@@ -459,6 +554,7 @@ fn typecheck_module(module: &Module) -> R<()> {
             &array_params,
             &p.modifies,
             &funs,
+            &procs,
             &mut used_arrays,
             p.out.as_ref(),
         )?;
@@ -474,6 +570,59 @@ fn typecheck_module(module: &Module) -> R<()> {
                 .into());
             }
         }
+    }
+    // Reject recursive procedure call cycles: recursion with measures is not
+    // part of this slice, and cyclic assumptions would be unsound.
+    fn collect_calls(stmts: &[Stmt], out: &mut BTreeSet<String>) {
+        for stmt in stmts {
+            match stmt {
+                Stmt::Call { proc, .. } => {
+                    out.insert(proc.clone());
+                }
+                Stmt::If {
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    collect_calls(then_body, out);
+                    collect_calls(else_body, out);
+                }
+                Stmt::While { body, .. } | Stmt::Block(body) => collect_calls(body, out),
+                _ => {}
+            }
+        }
+    }
+    fn visit(
+        name: &str,
+        graph: &Map<String, BTreeSet<String>>,
+        visiting: &mut BTreeSet<String>,
+        done: &mut BTreeSet<String>,
+    ) -> R<()> {
+        if done.contains(name) {
+            return Ok(());
+        }
+        if !visiting.insert(name.to_string()) {
+            return Err(format!("recursive procedure call cycle at {name}").into());
+        }
+        if let Some(callees) = graph.get(name) {
+            for callee in callees {
+                visit(callee, graph, visiting, done)?;
+            }
+        }
+        visiting.remove(name);
+        done.insert(name.to_string());
+        Ok(())
+    }
+    let mut graph = Map::new();
+    for p in &module.procs {
+        let mut calls = BTreeSet::new();
+        collect_calls(&p.body, &mut calls);
+        graph.insert(p.name.clone(), calls);
+    }
+    let mut visiting = BTreeSet::new();
+    let mut done = BTreeSet::new();
+    for p in &module.procs {
+        visit(&p.name, &graph, &mut visiting, &mut done)?;
     }
     Ok(())
 }
@@ -608,6 +757,7 @@ impl SmtBuilder {
 
 struct Vc<'a> {
     funs: &'a Map<String, Fun>,
+    procs: &'a Map<String, Proc>,
     smt: SmtBuilder,
 }
 
@@ -659,20 +809,39 @@ impl Vc<'_> {
             let f = self
                 .funs
                 .get(name)
+                .cloned()
                 .ok_or_else(|| format!("unknown function {name}"))?;
-            if f.p != leaf("true") {
-                return Err(format!(
-                    "call {name} with precondition is not supported inside expressions"
-                )
-                .into());
+            let mut valid = "true".to_string();
+            let mut callee_state = State::default();
+            for ((param, pty), argument) in f.args.iter().zip(&x.1) {
+                if pty.array() {
+                    let arr = self.array_val(argument, state, old, bound)?;
+                    callee_state.arrays.insert(param.clone(), arr);
+                } else {
+                    let (term, def) = self.encode(argument, state, old, bound, result)?;
+                    valid = and_s(valid, def);
+                    let dom = domain_smt(pty, &term);
+                    if dom != "true" {
+                        valid = and_s(valid, dom);
+                    }
+                    callee_state.vars.insert(
+                        param.clone(),
+                        SVal {
+                            term,
+                            ty: pty.clone(),
+                        },
+                    );
+                }
             }
-            let rhs = equality(f).ok_or_else(|| format!("call {name} has no defining equality"))?;
-            let mut sub = Map::new();
-            for ((param, _), argument) in f.args.iter().zip(&x.1) {
-                sub.insert(param.clone(), argument.clone());
+            let (pterm, pdef) = self.encode(&f.p, &callee_state, None, &Map::new(), None)?;
+            valid = and_s(valid, pdef);
+            if pterm != "true" {
+                valid = and_s(valid, pterm);
             }
-            let expanded = subst(&rhs, &sub);
-            return self.encode(&expanded, state, old, bound, result);
+            let rhs =
+                equality(&f).ok_or_else(|| format!("call {name} has no defining equality"))?;
+            let (value, vdef) = self.encode(&rhs, &callee_state, None, &Map::new(), None)?;
+            return Ok((value, and_s(valid, vdef)));
         }
         let enc = |vc: &mut Self, e: &E| -> R<(String, String)> {
             vc.encode(e, state, old, bound, result)
@@ -902,6 +1071,7 @@ fn check_return(
 fn collect_modified(
     stmts: &[Stmt],
     state: &State,
+    procs: &Map<String, Proc>,
     vars: &mut BTreeSet<String>,
     arrays: &mut BTreeSet<String>,
 ) {
@@ -917,20 +1087,203 @@ fn collect_modified(
                     arrays.insert(array.clone());
                 }
             }
+            Stmt::Call { proc, args, .. } => {
+                if let Some(callee) = procs.get(proc) {
+                    for (i, (formal, _)) in callee.args.iter().enumerate() {
+                        if callee.modifies.contains(formal)
+                            && let Some(arg) = args.get(i)
+                            && arg.1.is_empty()
+                            && state.arrays.contains_key(&arg.0)
+                        {
+                            arrays.insert(arg.0.clone());
+                        }
+                    }
+                }
+            }
             Stmt::If {
                 then_body,
                 else_body,
                 ..
             } => {
-                collect_modified(then_body, state, vars, arrays);
-                collect_modified(else_body, state, vars, arrays);
+                collect_modified(then_body, state, procs, vars, arrays);
+                collect_modified(else_body, state, procs, vars, arrays);
             }
             Stmt::While { body, .. } | Stmt::Block(body) => {
-                collect_modified(body, state, vars, arrays);
+                collect_modified(body, state, procs, vars, arrays);
             }
             _ => {}
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn exec_call(
+    vc: &mut Vc,
+    base: &[String],
+    path: &Path,
+    callee: &Proc,
+    args: &[E],
+    mode: &CallMode,
+) -> R<Path> {
+    let ctx = add_ctx(base, &path.assume);
+    let mut arg_terms = vec![];
+    let mut arg_defs = vec![];
+    for ((_, pty), arg) in callee.args.iter().zip(args) {
+        if pty.array() {
+            arg_terms.push(String::new());
+        } else {
+            let (term, def) = encode_to_smt(vc, arg, &path.state, None)?;
+            check_defined(vc, &ctx, def.clone(), "call argument definedness");
+            arg_terms.push(term);
+            arg_defs.push(def);
+        }
+    }
+    let ctx2 = add_ctx(&ctx, &arg_defs);
+    let mut callee_pre = State::default();
+    let mut array_map: Map<String, String> = Map::new();
+    for (((formal, pty), arg), term) in callee.args.iter().zip(args).zip(&arg_terms) {
+        if pty.array() {
+            let arr = path
+                .state
+                .arrays
+                .get(&arg.0)
+                .cloned()
+                .ok_or_else(|| format!("unknown array argument {}", arg.0))?;
+            callee_pre.arrays.insert(formal.clone(), arr);
+            array_map.insert(formal.clone(), arg.0.clone());
+        } else {
+            check_domain(vc, &ctx2, pty, term, "call argument domain");
+            callee_pre.vars.insert(
+                formal.clone(),
+                SVal {
+                    term: term.clone(),
+                    ty: pty.clone(),
+                },
+            );
+        }
+    }
+    let (pterm, pdef) = encode_to_smt(vc, &callee.p, &callee_pre, None)?;
+    check_defined(vc, &ctx2, pdef.clone(), "callee precondition definedness");
+    check_goal(vc, &add_ctx(&ctx2, &[pdef]), pterm, "callee precondition");
+    let mut post_state = path.state.clone();
+    for formal in &callee.modifies {
+        if let Some(caller_arr) = array_map.get(formal) {
+            let arr = post_state.arrays[caller_arr].clone();
+            let sort = array_sort(&arr.elem)?;
+            let fresh = vc.smt.fresh_const(&format!("call_{caller_arr}"), &sort);
+            post_state.arrays.insert(
+                caller_arr.clone(),
+                ArrVal {
+                    len: arr.len,
+                    elems: fresh,
+                    elem: arr.elem,
+                },
+            );
+        }
+    }
+    let mut callee_post = State::default();
+    let mut callee_old = State::default();
+    for (((formal, pty), _), term) in callee.args.iter().zip(args).zip(&arg_terms) {
+        if pty.array() {
+            let caller_arr = &array_map[formal];
+            callee_post
+                .arrays
+                .insert(formal.clone(), post_state.arrays[caller_arr].clone());
+            callee_old
+                .arrays
+                .insert(formal.clone(), path.state.arrays[caller_arr].clone());
+        } else {
+            let value = SVal {
+                term: term.clone(),
+                ty: pty.clone(),
+            };
+            callee_post.vars.insert(formal.clone(), value.clone());
+            callee_old.vars.insert(formal.clone(), value);
+        }
+    }
+    let mut post_assume = path.assume.clone();
+    let result_val = if let Some(out_ty) = &callee.out {
+        let sort = sort_of(out_ty)?;
+        let sym = vc.smt.fresh_const("call_res", &sort);
+        let dom = domain_smt(out_ty, &sym);
+        if dom != "true" {
+            post_assume.push(dom);
+        }
+        let rv = SVal {
+            term: sym,
+            ty: out_ty.clone(),
+        };
+        let (qterm, _qdef) = vc.encode(
+            &callee.q,
+            &callee_post,
+            Some(&callee_old),
+            &Map::new(),
+            Some(&rv),
+        )?;
+        if qterm != "true" {
+            post_assume.push(qterm);
+        }
+        Some(rv)
+    } else {
+        let (qterm, _qdef) = vc.encode(
+            &callee.q,
+            &callee_post,
+            Some(&callee_old),
+            &Map::new(),
+            None,
+        )?;
+        if qterm != "true" {
+            post_assume.push(qterm);
+        }
+        None
+    };
+    let mut result_state = post_state;
+    match mode {
+        CallMode::Discard => {
+            if callee.out.is_some() {
+                return Err("call result must be used".into());
+            }
+        }
+        CallMode::Bind { name, ty, .. } => {
+            let rv = result_val.ok_or("procedure has no result")?;
+            let post_ctx = add_ctx(base, &post_assume);
+            check_domain(vc, &post_ctx, ty, &rv.term, "call result binding domain");
+            result_state.vars.insert(
+                name.clone(),
+                SVal {
+                    term: rv.term,
+                    ty: ty.clone(),
+                },
+            );
+        }
+        CallMode::Assign { name } => {
+            let rv = result_val.ok_or("procedure has no result")?;
+            let target = result_state
+                .vars
+                .get(name)
+                .cloned()
+                .ok_or_else(|| format!("unknown variable {name}"))?;
+            let post_ctx = add_ctx(base, &post_assume);
+            check_domain(
+                vc,
+                &post_ctx,
+                &target.ty,
+                &rv.term,
+                "call result assignment domain",
+            );
+            result_state.vars.insert(
+                name.clone(),
+                SVal {
+                    term: rv.term,
+                    ty: target.ty,
+                },
+            );
+        }
+    }
+    Ok(Path {
+        state: result_state,
+        assume: post_assume,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -955,7 +1308,13 @@ fn exec_while(
     // Build an arbitrary loop-head state.
     let mut mutated_vars = BTreeSet::new();
     let mut mutated_arrays = BTreeSet::new();
-    collect_modified(body, &path.state, &mut mutated_vars, &mut mutated_arrays);
+    collect_modified(
+        body,
+        &path.state,
+        vc.procs,
+        &mut mutated_vars,
+        &mut mutated_arrays,
+    );
     let mut loop_state = path.state.clone();
     for name in &mutated_vars {
         let sty = loop_state.vars[name].ty.clone();
@@ -1209,6 +1568,15 @@ fn exec_stmts(
                     let out = exec_stmts(vc, proc, old, base, body, vec![path])?;
                     next.extend(out);
                 }
+                Stmt::Call { proc, args, mode } => {
+                    let callee = vc
+                        .procs
+                        .get(proc)
+                        .cloned()
+                        .ok_or_else(|| format!("unknown procedure {proc}"))?;
+                    let out = exec_call(vc, base, &path, &callee, args, mode)?;
+                    next.push(out);
+                }
             }
         }
         paths = next;
@@ -1448,12 +1816,18 @@ pub(super) fn verify_module(module: Module, z3: Option<&str>) -> R<(Module, Vec<
         .iter()
         .map(|f| (f.name.clone(), f.clone()))
         .collect();
+    let procs: Map<String, Proc> = module
+        .procs
+        .iter()
+        .map(|p| (p.name.clone(), p.clone()))
+        .collect();
     let mut lines = vec![];
     // Verify pure functions first.
     for f in &module.funs {
         budget::phase(format!("{}: SMT verification", f.name))?;
         let mut vc = Vc {
             funs: &funs,
+            procs: &procs,
             smt: SmtBuilder::default(),
         };
         verify_pure_function(&mut vc, f)?;
@@ -1465,9 +1839,10 @@ pub(super) fn verify_module(module: Module, z3: Option<&str>) -> R<(Module, Vec<
         budget::phase(format!("{}: SMT verification", p.name))?;
         let mut vc = Vc {
             funs: &funs,
+            procs: &procs,
             smt: SmtBuilder::default(),
         };
-        verify_proc(&mut vc, p)?;
+        verify_proc(&mut vc, p).map_err(|d| d.context(p.name.clone()))?;
         run_solver(&vc.smt, z3).map_err(|d| d.context(p.name.clone()))?;
         lines.push(format!("{}: verified proc", p.name));
     }

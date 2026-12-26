@@ -290,6 +290,235 @@ fn mutated_binary_search_is_rejected() {
 }
 
 #[test]
+fn native_procedure_calls_and_frame() {
+    let Some(z3) = z3() else {
+        return;
+    };
+    let temp = Temp::new();
+    let call_src = temp.file("call.ax");
+    fs::write(
+        &call_src,
+        "proc clear_at(a: Array<Integer>, i: Integer)\n\
+             require 0 <= i and i < length(a)\n\
+             ensure a[i] == 0\n\
+             ensure forall j in 0..length(a) - 1 :: j != i ==> a[j] == old(a[j])\n\
+             modifies a\n\
+         {\n\
+             a[i] := 0;\n\
+         }\n\
+         entry proc test_call(a: Array<Integer>, b: Array<Integer>, i: Integer) -> Integer\n\
+             require 0 <= i and i < length(a) and i < length(b)\n\
+             ensure a[i] == 0\n\
+             ensure forall j in 0..length(a) - 1 :: j != i ==> a[j] == old(a[j])\n\
+             ensure forall j in 0..length(b) - 1 :: b[j] == old(b[j])\n\
+             modifies a\n\
+             reads b\n\
+         {\n\
+             call clear_at(a, i);\n\
+             return a[i];\n\
+         }\n",
+    )
+    .unwrap();
+    let call_exe = temp.file("call.exe");
+    let out = axiom(&[
+        "compile",
+        call_src.to_str().unwrap(),
+        "--z3",
+        &z3,
+        "--out",
+        call_exe.to_str().unwrap(),
+    ]);
+    assert!(out.status.success(), "{}", stderr_text(&out));
+    let out = run(&call_exe, &["[1,2,3]", "[4,5,6]", "1"]);
+    assert!(out.status.success(), "{}", stderr_text(&out));
+    assert_eq!(stdout_text(&out), "0");
+    let out = run(&call_exe, &["[1,2,3]", "[4,5,6]", "3"]);
+    assert_eq!(out.status.code(), Some(3));
+
+    let inc_src = temp.file("inc.ax");
+    fs::write(
+        &inc_src,
+        "proc inc(x: Integer) -> Integer\n\
+             ensure result == x + 1\n\
+         {\n\
+             return x + 1;\n\
+         }\n\
+         entry proc use_inc(x: Integer) -> Integer\n\
+             ensure result == x + 2\n\
+         {\n\
+             var y: Integer := call inc(x);\n\
+             y := call inc(y);\n\
+             return y;\n\
+         }\n",
+    )
+    .unwrap();
+    let inc_exe = temp.file("inc.exe");
+    let out = axiom(&[
+        "compile",
+        inc_src.to_str().unwrap(),
+        "--z3",
+        &z3,
+        "--out",
+        inc_exe.to_str().unwrap(),
+    ]);
+    assert!(out.status.success(), "{}", stderr_text(&out));
+    let out = run(&inc_exe, &["5"]);
+    assert!(out.status.success(), "{}", stderr_text(&out));
+    assert_eq!(stdout_text(&out), "7");
+}
+
+#[test]
+fn rejects_bad_calls_and_range_arguments() {
+    let Some(z3) = z3() else {
+        return;
+    };
+    let temp = Temp::new();
+    let cases = [
+        (
+            "range_bad.ax",
+            "fn positive(x: Integer[1..]) -> Integer\n\
+                 ensure result == x\n\
+                 body x\n\
+             entry proc bad(x: Integer) -> Integer\n\
+                 ensure result == x\n\
+             {\n\
+                 return positive(x);\n\
+             }\n",
+            "counterexample",
+        ),
+        (
+            "missing_modifies.ax",
+            "proc clear_at(a: Array<Integer>, i: Integer)\n\
+                 require 0 <= i and i < length(a)\n\
+                 ensure a[i] == 0\n\
+                 modifies a\n\
+             {\n\
+                 a[i] := 0;\n\
+             }\n\
+             entry proc bad(a: Array<Integer>, i: Integer) -> Integer\n\
+                 require 0 <= i and i < length(a)\n\
+                 ensure result == 0\n\
+                 reads a\n\
+             {\n\
+                 call clear_at(a, i);\n\
+                 return 0;\n\
+             }\n",
+            "add modifies a",
+        ),
+        (
+            "precondition.ax",
+            "proc clear_at(a: Array<Integer>, i: Integer)\n\
+                 require 0 <= i and i < length(a)\n\
+                 ensure a[i] == 0\n\
+                 modifies a\n\
+             {\n\
+                 a[i] := 0;\n\
+             }\n\
+             entry proc bad(a: Array<Integer>, i: Integer) -> Integer\n\
+                 ensure result == 0\n\
+                 modifies a\n\
+             {\n\
+                 call clear_at(a, i);\n\
+                 return 0;\n\
+             }\n",
+            "counterexample",
+        ),
+        (
+            "frame_bad.ax",
+            "proc clear_at(a: Array<Integer>, i: Integer)\n\
+                 require 0 <= i and i < length(a)\n\
+                 ensure a[i] == 0\n\
+                 modifies a\n\
+             {\n\
+                 a[i] := 0;\n\
+             }\n\
+             entry proc bad(a: Array<Integer>, b: Array<Integer>, i: Integer) -> Integer\n\
+                 require 0 <= i and i < length(a) and 0 < length(b)\n\
+                 ensure result == 0\n\
+                 ensure b[0] == old(b[0]) + 1\n\
+                 modifies a\n\
+                 reads b\n\
+             {\n\
+                 call clear_at(a, i);\n\
+                 return 0;\n\
+             }\n",
+            "counterexample",
+        ),
+    ];
+    for (name, source, needle) in cases {
+        let src = temp.file(name);
+        fs::write(&src, source).unwrap();
+        let out = axiom(&[
+            "check",
+            src.to_str().unwrap(),
+            "--z3",
+            &z3,
+            "--time-ms",
+            "20000",
+        ]);
+        assert!(!out.status.success(), "{name}");
+        let err = stderr_text(&out);
+        assert!(err.contains(needle), "{name}: {err}");
+    }
+    let ok = temp.file("range_ok.ax");
+    fs::write(
+        &ok,
+        "fn positive(x: Integer[1..]) -> Integer\n\
+             ensure result == x\n\
+             body x\n\
+         entry proc good(x: Integer) -> Integer\n\
+             require x >= 1\n\
+             ensure result == x\n\
+         {\n\
+             return positive(x);\n\
+         }\n",
+    )
+    .unwrap();
+    let out = axiom(&[
+        "check",
+        ok.to_str().unwrap(),
+        "--z3",
+        &z3,
+        "--time-ms",
+        "20000",
+    ]);
+    assert!(out.status.success(), "{}", stderr_text(&out));
+
+    // Recursive procedure calls are rejected before SMT.
+    let cycle = temp.file("cycle.ax");
+    fs::write(
+        &cycle,
+        "proc a(x: Integer) -> Integer\n\
+             ensure result == x\n\
+         {\n\
+             let y: Integer = call b(x);\n\
+             return y;\n\
+         }\n\
+         proc b(x: Integer) -> Integer\n\
+             ensure result == x\n\
+         {\n\
+             let y: Integer = call a(x);\n\
+             return y;\n\
+         }\n",
+    )
+    .unwrap();
+    let out = axiom(&[
+        "check",
+        cycle.to_str().unwrap(),
+        "--z3",
+        &z3,
+        "--time-ms",
+        "20000",
+    ]);
+    assert!(!out.status.success());
+    assert!(
+        stderr_text(&out).contains("recursive procedure call cycle"),
+        "{}",
+        stderr_text(&out)
+    );
+}
+
+#[test]
 fn native_swap_old_and_countdown_loop() {
     let Some(z3) = z3() else {
         return;

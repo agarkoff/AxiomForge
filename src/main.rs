@@ -106,6 +106,17 @@ enum Stmt {
     Assert(E),
     Return(Option<E>),
     Block(Vec<Stmt>),
+    Call {
+        proc: String,
+        args: Vec<E>,
+        mode: CallMode,
+    },
+}
+#[derive(Clone, Debug)]
+enum CallMode {
+    Discard,
+    Bind { name: String, ty: Ty, mutable: bool },
+    Assign { name: String },
 }
 #[derive(Clone, Debug)]
 struct Proc {
@@ -159,7 +170,7 @@ impl Parser {
     }
     fn name(&mut self) -> R<String> {
         let s = self.pop()?;
-        if !ident(&s)||"fn proc type entry Array Integer Bool true false if then else not and or in result require requires ensure ensures body var let while invariant decreases assert return reads modifies forall exists old length".split_whitespace().any(|w|w==s){return Err(format!("invalid name {s}").into())}
+        if !ident(&s)||"fn proc type entry Array Integer Bool true false if then else not and or in result require requires ensure ensures body var let while invariant decreases assert return reads modifies forall exists old length call".split_whitespace().any(|w|w==s){return Err(format!("invalid name {s}").into())}
         Ok(s)
     }
     fn bound(&mut self) -> R<N> {
@@ -334,6 +345,21 @@ impl Parser {
         }
         Ok(body)
     }
+    fn parse_call_args(&mut self) -> R<(String, Vec<E>)> {
+        let name = self.name()?;
+        self.need("(")?;
+        let mut args = vec![];
+        if !self.take(")") {
+            loop {
+                args.push(self.expr(0)?);
+                if self.take(")") {
+                    break;
+                }
+                self.need(",")?;
+            }
+        }
+        Ok((name, args))
+    }
     fn parse_binding(&mut self, mutable: bool) -> R<Stmt> {
         let name = self.name()?;
         self.need(":")?;
@@ -342,6 +368,15 @@ impl Parser {
             self.need(":=")?;
         } else {
             self.need("=")?;
+        }
+        if self.take("call") {
+            let (proc, args) = self.parse_call_args()?;
+            self.need(";")?;
+            return Ok(Stmt::Call {
+                proc,
+                args,
+                mode: CallMode::Bind { name, ty, mutable },
+            });
         }
         let init = self.expr(0)?;
         self.need(";")?;
@@ -417,8 +452,26 @@ impl Parser {
         if self.peek() == "{" {
             return Ok(Stmt::Block(self.parse_block()?));
         }
+        if self.take("call") {
+            let (proc, args) = self.parse_call_args()?;
+            self.need(";")?;
+            return Ok(Stmt::Call {
+                proc,
+                args,
+                mode: CallMode::Discard,
+            });
+        }
         let name = self.name()?;
         if self.take(":=") {
+            if self.take("call") {
+                let (proc, args) = self.parse_call_args()?;
+                self.need(";")?;
+                return Ok(Stmt::Call {
+                    proc,
+                    args,
+                    mode: CallMode::Assign { name },
+                });
+            }
             let value = self.expr(0)?;
             self.need(";")?;
             return Ok(Stmt::Assign { name, value });

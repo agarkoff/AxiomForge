@@ -145,6 +145,12 @@ impl Cg<'_> {
         b.inst_results(call)[0]
     }
 
+    fn call_func(&mut self, b: &mut FunctionBuilder, id: FuncId, args: &[Value]) -> Value {
+        let fref = self.module.declare_func_in_func(id, b.func);
+        let call = b.ins().call(fref, args);
+        b.inst_results(call)[0]
+    }
+
     fn literal(&mut self, b: &mut FunctionBuilder, n: &N) -> Value {
         let text = n.to_string();
         if let Ok(v) = text.parse::<i64>()
@@ -664,6 +670,32 @@ fn emit_proc_stmts(
                 let block_term = emit_proc_stmts(b, cg, body, &mut block_vars, types)?;
                 if block_term {
                     terminated = true;
+                }
+            }
+            Stmt::Call { proc, args, mode } => {
+                let vals = snapshot(b, vars);
+                let arg_vals = args
+                    .iter()
+                    .map(|a| cg.emit(b, a, &vals, types))
+                    .collect::<R<Vec<_>>>()?;
+                let id = *cg
+                    .func_ids
+                    .get(proc)
+                    .ok_or_else(|| format!("codegen: unknown procedure {proc}"))?;
+                let result = cg.call_func(b, id, &arg_vals);
+                match mode {
+                    CallMode::Discard => {}
+                    CallMode::Bind { name, .. } => {
+                        let var = b.declare_var(I64);
+                        b.def_var(var, result);
+                        vars.insert(name.clone(), var);
+                    }
+                    CallMode::Assign { name } => {
+                        let var = *vars
+                            .get(name)
+                            .ok_or_else(|| format!("codegen: unknown variable {name}"))?;
+                        b.def_var(var, result);
+                    }
                 }
             }
         }
