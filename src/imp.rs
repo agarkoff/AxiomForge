@@ -22,6 +22,7 @@ pub(super) fn is_legacy_module(module: &Module) -> bool {
         && module.funs.iter().all(|f| {
             f.args.iter().all(|(_, t)| is_legacy_ty(t))
                 && is_legacy_ty(&f.out)
+                && f.decreases.is_none()
                 && !has_new_ops(&f.p)
                 && !has_new_ops(&f.q)
                 && f.body.as_ref().is_none_or(|b| !has_new_ops(b))
@@ -47,6 +48,7 @@ fn check_expr(
     funs: &Map<String, Fun>,
     bound: &Map<String, Ty>,
     allow_old: bool,
+    allow_unbounded: bool,
 ) -> R<Ty> {
     budget::tick()?;
     let op = x.0.as_str();
@@ -65,7 +67,8 @@ fn check_expr(
         }
         return Err(format!("unknown name {op}").into());
     }
-    let arg = |i: usize| -> R<Ty> { check_expr(&x.1[i], env, funs, bound, allow_old) };
+    let arg =
+        |i: usize| -> R<Ty> { check_expr(&x.1[i], env, funs, bound, allow_old, allow_unbounded) };
     match op {
         "neg" => {
             if kind_compatible(&arg(0)?, &int_ty()) {
@@ -152,7 +155,25 @@ fn check_expr(
             }
             let mut b = bound.clone();
             b.insert(var, int_ty());
-            if check_expr(&x.1[3], env, funs, &b, allow_old)? != Ty::Bool {
+            if check_expr(&x.1[3], env, funs, &b, allow_old, allow_unbounded)? != Ty::Bool {
+                return Err("quantifier body must be Bool".into());
+            }
+            Ok(Ty::Bool)
+        }
+        "forall_u" | "exists_u" => {
+            if !allow_unbounded {
+                return Err("unbounded quantifiers are only allowed in specifications".into());
+            }
+            if x.1.len() != 2 || !x.1[0].1.is_empty() {
+                return Err("malformed unbounded quantifier".into());
+            }
+            let var = x.1[0].0.clone();
+            if env.contains_key(&var) || bound.contains_key(&var) {
+                return Err(format!("duplicate quantifier variable {var}").into());
+            }
+            let mut b = bound.clone();
+            b.insert(var, int_ty());
+            if check_expr(&x.1[1], env, funs, &b, allow_old, true)? != Ty::Bool {
                 return Err("quantifier body must be Bool".into());
             }
             Ok(Ty::Bool)
@@ -164,7 +185,7 @@ fn check_expr(
             if x.1.len() != 1 {
                 return Err("old expects one argument".into());
             }
-            check_expr(&x.1[0], env, funs, bound, false)
+            check_expr(&x.1[0], env, funs, bound, false, allow_unbounded)
         }
         "@length" => {
             if x.1.len() != 1 {
@@ -184,7 +205,7 @@ fn check_expr(
                 return Err(format!("wrong arity for {name}").into());
             }
             for ((_, param), argument) in f.args.iter().zip(&x.1) {
-                let actual = check_expr(argument, env, funs, bound, allow_old)?;
+                let actual = check_expr(argument, env, funs, bound, allow_old, allow_unbounded)?;
                 if !kind_compatible(&actual, param) {
                     return Err(format!("type error in call to {name}").into());
                 }
@@ -222,6 +243,7 @@ fn check_stmts(
     procs: &Map<String, Proc>,
     used_arrays: &mut BTreeSet<String>,
     out: Option<&Ty>,
+    loop_depth: usize,
 ) -> R<()> {
     let env_of = |vars: &Map<String, (Ty, bool)>| -> Map<String, Ty> {
         vars.iter()
@@ -241,7 +263,7 @@ fn check_stmts(
                     return Err(format!("duplicate local {name}").into());
                 }
                 let env = env_of(vars);
-                let actual = check_expr(init, &env, funs, &Map::new(), false)?;
+                let actual = check_expr(init, &env, funs, &Map::new(), false, false)?;
                 if !kind_compatible(&actual, ty) || actual.array() {
                     return Err(format!("type mismatch in initializer of {name}").into());
                 }
@@ -257,7 +279,7 @@ fn check_stmts(
                 if !mutable {
                     return Err(format!("cannot assign to immutable {name}").into());
                 }
-                let actual = check_expr(value, &env, funs, &Map::new(), false)?;
+                let actual = check_expr(value, &env, funs, &Map::new(), false, false)?;
                 if !kind_compatible(&actual, &target_ty) || actual.array() {
                     return Err(format!("type mismatch in assignment to {name}").into());
                 }
@@ -280,11 +302,11 @@ fn check_stmts(
                 {
                     return Err(format!("modifying array {array} requires modifies {array}").into());
                 }
-                let idx = check_expr(index, &env, funs, &Map::new(), false)?;
+                let idx = check_expr(index, &env, funs, &Map::new(), false, false)?;
                 if !kind_compatible(&idx, &int_ty()) {
                     return Err("array index must be Integer".into());
                 }
-                let val = check_expr(value, &env, funs, &Map::new(), false)?;
+                let val = check_expr(value, &env, funs, &Map::new(), false, false)?;
                 if !kind_compatible(&val, &elem) {
                     return Err(format!("type mismatch storing into {array}").into());
                 }
@@ -298,7 +320,7 @@ fn check_stmts(
                 else_body,
             } => {
                 let env = env_of(vars);
-                if check_expr(cond, &env, funs, &Map::new(), false)? != Ty::Bool {
+                if check_expr(cond, &env, funs, &Map::new(), false, false)? != Ty::Bool {
                     return Err("if condition must be Bool".into());
                 }
                 collect_array_names(cond, &env, used_arrays);
@@ -313,6 +335,7 @@ fn check_stmts(
                         procs,
                         used_arrays,
                         out,
+                        loop_depth,
                     )?;
                 }
             }
@@ -323,19 +346,19 @@ fn check_stmts(
                 body,
             } => {
                 let env = env_of(vars);
-                if check_expr(cond, &env, funs, &Map::new(), false)? != Ty::Bool {
+                if check_expr(cond, &env, funs, &Map::new(), false, false)? != Ty::Bool {
                     return Err("while condition must be Bool".into());
                 }
                 collect_array_names(cond, &env, used_arrays);
                 for inv in invariants {
-                    if check_expr(inv, &env, funs, &Map::new(), false)? != Ty::Bool {
+                    if check_expr(inv, &env, funs, &Map::new(), false, false)? != Ty::Bool {
                         return Err("loop invariant must be Bool".into());
                     }
                     collect_array_names(inv, &env, used_arrays);
                 }
                 for dec in decreases {
                     if !kind_compatible(
-                        &check_expr(dec, &env, funs, &Map::new(), false)?,
+                        &check_expr(dec, &env, funs, &Map::new(), false, false)?,
                         &int_ty(),
                     ) {
                         return Err("loop decreases must be Integer".into());
@@ -352,11 +375,12 @@ fn check_stmts(
                     procs,
                     used_arrays,
                     out,
+                    loop_depth + 1,
                 )?;
             }
             Stmt::Assert(cond) => {
                 let env = env_of(vars);
-                if check_expr(cond, &env, funs, &Map::new(), false)? != Ty::Bool {
+                if check_expr(cond, &env, funs, &Map::new(), false, false)? != Ty::Bool {
                     return Err("assert condition must be Bool".into());
                 }
                 collect_array_names(cond, &env, used_arrays);
@@ -365,7 +389,7 @@ fn check_stmts(
                 let env = env_of(vars);
                 match (out, value) {
                     (Some(ty), Some(value)) => {
-                        let actual = check_expr(value, &env, funs, &Map::new(), false)?;
+                        let actual = check_expr(value, &env, funs, &Map::new(), false, false)?;
                         if !kind_compatible(&actual, ty) || actual.array() {
                             return Err("return type mismatch".into());
                         }
@@ -386,7 +410,13 @@ fn check_stmts(
                     procs,
                     used_arrays,
                     out,
+                    loop_depth,
                 )?;
+            }
+            Stmt::Break | Stmt::Continue => {
+                if loop_depth == 0 {
+                    return Err("break/continue outside loop".into());
+                }
             }
             Stmt::Call { proc, args, mode } => {
                 let callee = procs
@@ -405,7 +435,7 @@ fn check_stmts(
                             )
                             .into());
                         }
-                        let actual = check_expr(arg, &env, funs, &Map::new(), false)?;
+                        let actual = check_expr(arg, &env, funs, &Map::new(), false, false)?;
                         if !kind_compatible(&actual, pty) {
                             return Err(format!("type error in call to {proc}").into());
                         }
@@ -425,7 +455,7 @@ fn check_stmts(
                         used_arrays.insert(arg.0.clone());
                         array_args.insert(formal.clone(), arg.0.clone());
                     } else {
-                        let actual = check_expr(arg, &env, funs, &Map::new(), false)?;
+                        let actual = check_expr(arg, &env, funs, &Map::new(), false, false)?;
                         if !kind_compatible(&actual, pty) || actual.array() {
                             return Err(format!("type error in call to {proc}").into());
                         }
@@ -487,21 +517,29 @@ fn typecheck_module(module: &Module) -> R<()> {
         .collect();
     for f in &module.funs {
         let env: Map<String, Ty> = f.args.iter().cloned().collect();
-        if check_expr(&f.p, &env, &funs, &Map::new(), false)? != Ty::Bool {
+        if check_expr(&f.p, &env, &funs, &Map::new(), false, false)? != Ty::Bool {
             return Err(format!("{}: require must be Bool", f.name).into());
         }
         let mut qenv = env.clone();
         qenv.insert("result".into(), f.out.clone());
-        if check_expr(&f.q, &qenv, &funs, &Map::new(), false)? != Ty::Bool {
+        if check_expr(&f.q, &qenv, &funs, &Map::new(), false, true)? != Ty::Bool {
             return Err(format!("{}: ensure must be Bool", f.name).into());
         }
         let body = f
             .body
             .as_ref()
             .ok_or_else(|| format!("{}: explicit body required in stage 4", f.name))?;
-        let actual = check_expr(body, &env, &funs, &Map::new(), false)?;
+        let actual = check_expr(body, &env, &funs, &Map::new(), false, false)?;
         if !kind_compatible(&actual, &f.out) {
             return Err(format!("{}: body type mismatch", f.name).into());
+        }
+        if let Some(dec) = &f.decreases
+            && !kind_compatible(
+                &check_expr(dec, &env, &funs, &Map::new(), false, false)?,
+                &int_ty(),
+            )
+        {
+            return Err(format!("{}: decreases must be Integer", f.name).into());
         }
     }
     for p in &module.procs {
@@ -527,15 +565,23 @@ fn typecheck_module(module: &Module) -> R<()> {
         {
             return Err(format!("{}: array results are not supported in stage 4", p.name).into());
         }
-        if check_expr(&p.p, &env, &funs, &Map::new(), false)? != Ty::Bool {
+        if check_expr(&p.p, &env, &funs, &Map::new(), false, false)? != Ty::Bool {
             return Err(format!("{}: require must be Bool", p.name).into());
         }
         let mut qenv = env.clone();
         if let Some(t) = &p.out {
             qenv.insert("result".into(), t.clone());
         }
-        if check_expr(&p.q, &qenv, &funs, &Map::new(), true)? != Ty::Bool {
+        if check_expr(&p.q, &qenv, &funs, &Map::new(), true, true)? != Ty::Bool {
             return Err(format!("{}: ensure must be Bool", p.name).into());
+        }
+        if let Some(dec) = &p.decreases
+            && !kind_compatible(
+                &check_expr(dec, &env, &funs, &Map::new(), false, false)?,
+                &int_ty(),
+            )
+        {
+            return Err(format!("{}: decreases must be Integer", p.name).into());
         }
         let mut vars: Map<String, (Ty, bool)> = p
             .args
@@ -548,6 +594,9 @@ fn typecheck_module(module: &Module) -> R<()> {
             // Expressions may contain array names inside pure function calls;
             // those arguments are still collected by their leaf names.
         }
+        if let Some(dec) = &p.decreases {
+            collect_array_names(dec, &env, &mut used_arrays);
+        }
         check_stmts(
             &p.body,
             &mut vars,
@@ -557,6 +606,7 @@ fn typecheck_module(module: &Module) -> R<()> {
             &procs,
             &mut used_arrays,
             p.out.as_ref(),
+            0,
         )?;
         for name in used_arrays {
             if array_params.contains(&name)
@@ -571,8 +621,8 @@ fn typecheck_module(module: &Module) -> R<()> {
             }
         }
     }
-    // Reject recursive procedure call cycles: recursion with measures is not
-    // part of this slice, and cyclic assumptions would be unsound.
+    // Self-recursion is allowed only with a decreases measure; mutual
+    // recursion cycles are rejected in this slice.
     fn collect_calls(stmts: &[Stmt], out: &mut BTreeSet<String>) {
         for stmt in stmts {
             match stmt {
@@ -592,6 +642,16 @@ fn typecheck_module(module: &Module) -> R<()> {
             }
         }
     }
+    fn collect_expr_calls(x: &E, out: &mut BTreeSet<String>) {
+        if let Some(name) = x.0.strip_prefix('@')
+            && !matches!(name, "old" | "length")
+        {
+            out.insert(name.to_string());
+        }
+        for a in &x.1 {
+            collect_expr_calls(a, out);
+        }
+    }
     fn visit(
         name: &str,
         graph: &Map<String, BTreeSet<String>>,
@@ -602,7 +662,7 @@ fn typecheck_module(module: &Module) -> R<()> {
             return Ok(());
         }
         if !visiting.insert(name.to_string()) {
-            return Err(format!("recursive procedure call cycle at {name}").into());
+            return Err(format!("recursive call cycle at {name}").into());
         }
         if let Some(callees) = graph.get(name) {
             for callee in callees {
@@ -617,12 +677,35 @@ fn typecheck_module(module: &Module) -> R<()> {
     for p in &module.procs {
         let mut calls = BTreeSet::new();
         collect_calls(&p.body, &mut calls);
+        if calls.contains(&p.name) && p.decreases.is_none() {
+            return Err(format!("{}: recursive call requires decreases", p.name).into());
+        }
+        calls.remove(&p.name);
         graph.insert(p.name.clone(), calls);
     }
     let mut visiting = BTreeSet::new();
     let mut done = BTreeSet::new();
     for p in &module.procs {
         visit(&p.name, &graph, &mut visiting, &mut done)?;
+    }
+    let mut fun_graph = Map::new();
+    for f in &module.funs {
+        let mut calls = BTreeSet::new();
+        collect_expr_calls(&f.p, &mut calls);
+        collect_expr_calls(&f.q, &mut calls);
+        if let Some(body) = &f.body {
+            collect_expr_calls(body, &mut calls);
+        }
+        if calls.contains(&f.name) && f.decreases.is_none() {
+            return Err(format!("{}: recursive call requires decreases", f.name).into());
+        }
+        calls.remove(&f.name);
+        fun_graph.insert(f.name.clone(), calls);
+    }
+    let mut visiting = BTreeSet::new();
+    let mut done = BTreeSet::new();
+    for f in &module.funs {
+        visit(&f.name, &fun_graph, &mut visiting, &mut done)?;
     }
     Ok(())
 }
@@ -704,10 +787,18 @@ struct State {
     arrays: Map<String, ArrVal>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Control {
+    Normal,
+    Break,
+    Continue,
+}
+
 #[derive(Clone)]
 struct Path {
     state: State,
     assume: Vec<String>,
+    control: Control,
 }
 
 struct Check {
@@ -759,6 +850,9 @@ struct Vc<'a> {
     funs: &'a Map<String, Fun>,
     procs: &'a Map<String, Proc>,
     smt: SmtBuilder,
+    current_fun: Option<String>,
+    current_measure: Option<String>,
+    rec_assumptions: Vec<String>,
 }
 
 impl Vc<'_> {
@@ -814,8 +908,12 @@ impl Vc<'_> {
             let mut valid = "true".to_string();
             let mut callee_state = State::default();
             for ((param, pty), argument) in f.args.iter().zip(&x.1) {
-                if pty.array() {
+                if let Ty::Array(elem) = pty {
                     let arr = self.array_val(argument, state, old, bound)?;
+                    let dom = array_elem_domain_formula(self, elem, &arr.len, &arr.elems);
+                    if dom != "true" {
+                        valid = and_s(valid, dom);
+                    }
                     callee_state.arrays.insert(param.clone(), arr);
                 } else {
                     let (term, def) = self.encode(argument, state, old, bound, result)?;
@@ -837,6 +935,35 @@ impl Vc<'_> {
             valid = and_s(valid, pdef);
             if pterm != "true" {
                 valid = and_s(valid, pterm);
+            }
+            if self.current_fun.as_deref() == Some(name) {
+                if !bound.is_empty() {
+                    return Err("recursive call inside quantifier is not supported".into());
+                }
+                let current_measure = self
+                    .current_measure
+                    .clone()
+                    .ok_or("recursive call requires decreases")?;
+                let dec = f
+                    .decreases
+                    .as_ref()
+                    .ok_or("recursive call requires decreases")?;
+                let (mterm, mdef) = self.encode(dec, &callee_state, None, &Map::new(), None)?;
+                valid = and_s(valid, mdef);
+                valid = and_s(valid, format!("(>= {mterm} 0)"));
+                valid = and_s(valid, format!("(< {mterm} {current_measure})"));
+                let sort = sort_of(&f.out)?;
+                let fresh = self.smt.fresh_const("rec_res", &sort);
+                let rv = SVal {
+                    term: fresh.clone(),
+                    ty: f.out.clone(),
+                };
+                let (qterm, qdef) =
+                    self.encode(&f.q, &callee_state, None, &Map::new(), Some(&rv))?;
+                let consequent = and_s(and_s(domain_smt(&f.out, &fresh), qdef), qterm);
+                self.rec_assumptions
+                    .push(format!("(=> {valid} {consequent})"));
+                return Ok((fresh, valid));
             }
             let rhs =
                 equality(&f).ok_or_else(|| format!("call {name} has no defining equality"))?;
@@ -883,6 +1010,23 @@ impl Vc<'_> {
                 };
                 let dq = format!("(forall (({smt_var} Int)) (=> {range} {dbody}))");
                 Ok((q, and_s(and_s(dlo, dhi), dq)))
+            }
+            "forall_u" | "exists_u" => {
+                if x.1.len() != 2 || !x.1[0].1.is_empty() {
+                    return Err("malformed unbounded quantifier".into());
+                }
+                let var = x.1[0].0.clone();
+                let smt_var = self.smt.fresh_bound("q");
+                let mut b = bound.clone();
+                b.insert(var, smt_var.clone());
+                let (body, dbody) = self.encode(&x.1[1], state, old, &b, result)?;
+                let q = if op == "forall_u" {
+                    format!("(forall (({smt_var} Int)) {body})")
+                } else {
+                    format!("(exists (({smt_var} Int)) {body})")
+                };
+                let dq = format!("(forall (({smt_var} Int)) {dbody})");
+                Ok((q, dq))
             }
             "if" => {
                 let (c, dc) = enc(self, &x.1[0])?;
@@ -959,6 +1103,16 @@ impl Vc<'_> {
 
 fn encode_to_smt(vc: &mut Vc, x: &E, state: &State, old: Option<&State>) -> R<(String, String)> {
     vc.encode(x, state, old, &Map::new(), None)
+}
+
+fn array_elem_domain_formula(vc: &mut Vc, elem: &Ty, len: &str, elems: &str) -> String {
+    let q = vc.smt.fresh_bound("q");
+    let dom = domain_smt(elem, &format!("(select {elems} {q})"));
+    if dom == "true" {
+        "true".into()
+    } else {
+        format!("(forall (({q} Int)) (=> (and (<= 0 {q}) (< {q} {len})) {dom}))")
+    }
 }
 
 fn check_defined(vc: &mut Vc, ctx: &[String], def: String, label: &str) {
@@ -1119,6 +1273,7 @@ fn collect_modified(
 #[allow(clippy::too_many_arguments)]
 fn exec_call(
     vc: &mut Vc,
+    caller: &Proc,
     base: &[String],
     path: &Path,
     callee: &Proc,
@@ -1142,13 +1297,17 @@ fn exec_call(
     let mut callee_pre = State::default();
     let mut array_map: Map<String, String> = Map::new();
     for (((formal, pty), arg), term) in callee.args.iter().zip(args).zip(&arg_terms) {
-        if pty.array() {
+        if let Ty::Array(elem) = pty {
             let arr = path
                 .state
                 .arrays
                 .get(&arg.0)
                 .cloned()
                 .ok_or_else(|| format!("unknown array argument {}", arg.0))?;
+            let dom = array_elem_domain_formula(vc, elem, &arr.len, &arr.elems);
+            if dom != "true" {
+                check_goal(vc, &ctx2, dom, "call array element domain");
+            }
             callee_pre.arrays.insert(formal.clone(), arr);
             array_map.insert(formal.clone(), arg.0.clone());
         } else {
@@ -1165,6 +1324,45 @@ fn exec_call(
     let (pterm, pdef) = encode_to_smt(vc, &callee.p, &callee_pre, None)?;
     check_defined(vc, &ctx2, pdef.clone(), "callee precondition definedness");
     check_goal(vc, &add_ctx(&ctx2, &[pdef]), pterm, "callee precondition");
+    if callee.name == caller.name {
+        let dec = caller
+            .decreases
+            .as_ref()
+            .ok_or("recursive call requires decreases")?;
+        let (current_m, current_d) = encode_to_smt(vc, dec, &path.state, None)?;
+        let (callee_m, callee_d) = encode_to_smt(vc, dec, &callee_pre, None)?;
+        check_defined(
+            vc,
+            &ctx,
+            current_d.clone(),
+            "recursive decreases definedness",
+        );
+        check_defined(
+            vc,
+            &ctx2,
+            callee_d.clone(),
+            "recursive decreases definedness",
+        );
+        let ctx3 = add_ctx(&ctx2, &[current_d, callee_d]);
+        check_goal(
+            vc,
+            &ctx3,
+            format!("(>= {current_m} 0)"),
+            "recursive decreases nonnegative",
+        );
+        check_goal(
+            vc,
+            &ctx3,
+            format!("(>= {callee_m} 0)"),
+            "recursive decreases nonnegative",
+        );
+        check_goal(
+            vc,
+            &ctx3,
+            format!("(< {callee_m} {current_m})"),
+            "recursive decreases strictly",
+        );
+    }
     let mut post_state = path.state.clone();
     for formal in &callee.modifies {
         if let Some(caller_arr) = array_map.get(formal) {
@@ -1283,6 +1481,7 @@ fn exec_call(
     Ok(Path {
         state: result_state,
         assume: post_assume,
+        control: Control::Normal,
     })
 }
 
@@ -1377,23 +1576,35 @@ fn exec_while(
     let body_start = vec![Path {
         state: loop_state.clone(),
         assume: vec![],
+        control: Control::Normal,
     }];
     let surviving = exec_stmts(vc, proc, old, &head_base, body, body_start)?;
+    let mut break_paths = vec![];
     for p in &surviving {
         let ctx = add_ctx(&head_base, &p.assume);
+        let mut inv_terms = vec![];
         let mut inv_defs = vec![];
         for inv in invariants {
             let (t, d) = encode_to_smt(vc, inv, &p.state, None)?;
             check_defined(vc, &ctx, d.clone(), "loop invariant preservation");
             if d != "true" {
-                inv_defs.push(d);
+                inv_defs.push(d.clone());
             }
             check_goal(
                 vc,
                 &add_ctx(&ctx, &inv_defs),
-                t,
+                t.clone(),
                 "loop invariant preservation",
             );
+            inv_terms.push(t);
+        }
+        if p.control == Control::Break {
+            let mut bp = p.clone();
+            bp.control = Control::Normal;
+            bp.assume.extend(inv_defs);
+            bp.assume.extend(inv_terms);
+            break_paths.push(bp);
+            continue;
         }
         for (dec, old_term) in decreases.iter().zip(&dec_old_terms) {
             let (t, d) = encode_to_smt(vc, dec, &p.state, None)?;
@@ -1406,14 +1617,18 @@ fn exec_while(
             );
         }
     }
-    // After the loop: arbitrary state satisfying invariants and not condition.
+    // After the loop: arbitrary state satisfying invariants and not condition,
+    // plus every path that left the loop via break.
     let mut post_assume = inv_loop_terms;
     post_assume.extend(inv_loop_defs);
     post_assume.push(not_s(&cond_term));
-    Ok(vec![Path {
+    let mut out = vec![Path {
         state: loop_state,
         assume: post_assume,
-    }])
+        control: Control::Normal,
+    }];
+    out.extend(break_paths);
+    Ok(out)
 }
 
 fn exec_stmts(
@@ -1431,6 +1646,10 @@ fn exec_stmts(
         }
         let mut next = vec![];
         for path in paths {
+            if path.control != Control::Normal {
+                next.push(path);
+                continue;
+            }
             let ctx = add_ctx(base, &path.assume);
             match stmt {
                 Stmt::Let { name, ty, init, .. } => {
@@ -1449,6 +1668,7 @@ fn exec_stmts(
                     next.push(Path {
                         state: st,
                         assume: path.assume,
+                        control: Control::Normal,
                     });
                 }
                 Stmt::Assign { name, value } => {
@@ -1473,6 +1693,7 @@ fn exec_stmts(
                     next.push(Path {
                         state: st,
                         assume: path.assume,
+                        control: Control::Normal,
                     });
                 }
                 Stmt::IndexAssign {
@@ -1497,6 +1718,7 @@ fn exec_stmts(
                         format!("(and (<= 0 {idx}) (< {idx} {}))", arr.len),
                         "array index bounds",
                     );
+                    check_domain(vc, &ctx2, &arr.elem, &val, "array element domain");
                     let mut st = path.state.clone();
                     let new_elems = format!("(store {} {idx} {val})", arr.elems);
                     st.arrays.insert(
@@ -1510,6 +1732,7 @@ fn exec_stmts(
                     next.push(Path {
                         state: st,
                         assume: path.assume,
+                        control: Control::Normal,
                     });
                 }
                 Stmt::Assert(cond) => {
@@ -1522,6 +1745,7 @@ fn exec_stmts(
                     next.push(Path {
                         state: path.state,
                         assume,
+                        control: Control::Normal,
                     });
                 }
                 Stmt::Return(value) => {
@@ -1540,6 +1764,7 @@ fn exec_stmts(
                     let mut then_path = Path {
                         state: path.state.clone(),
                         assume: path.assume.clone(),
+                        control: Control::Normal,
                     };
                     then_path.assume.push(ct.clone());
                     let then_out = exec_stmts(vc, proc, old, base, then_body, vec![then_path])?;
@@ -1547,6 +1772,7 @@ fn exec_stmts(
                     let mut else_path = Path {
                         state: path.state,
                         assume: path.assume,
+                        control: Control::Normal,
                     };
                     else_path.assume.push(nc);
                     let else_out = exec_stmts(vc, proc, old, base, else_body, vec![else_path])?;
@@ -1568,18 +1794,35 @@ fn exec_stmts(
                     let out = exec_stmts(vc, proc, old, base, body, vec![path])?;
                     next.extend(out);
                 }
-                Stmt::Call { proc, args, mode } => {
+                Stmt::Call {
+                    proc: callee_name,
+                    args,
+                    mode,
+                } => {
                     let callee = vc
                         .procs
-                        .get(proc)
+                        .get(callee_name)
                         .cloned()
-                        .ok_or_else(|| format!("unknown procedure {proc}"))?;
-                    let out = exec_call(vc, base, &path, &callee, args, mode)?;
+                        .ok_or_else(|| format!("unknown procedure {callee_name}"))?;
+                    let out = exec_call(vc, proc, base, &path, &callee, args, mode)?;
                     next.push(out);
+                }
+                Stmt::Break => {
+                    let mut p = path;
+                    p.control = Control::Break;
+                    next.push(p);
+                }
+                Stmt::Continue => {
+                    let mut p = path;
+                    p.control = Control::Continue;
+                    next.push(p);
                 }
             }
         }
         paths = next;
+        if paths.iter().all(|p| p.control != Control::Normal) {
+            break;
+        }
     }
     Ok(paths)
 }
@@ -1595,13 +1838,24 @@ fn verify_pure_function(vc: &mut Vc, f: &Fun) -> R<()> {
     if pd != "true" {
         base.push(pd);
     }
+    if let Some(dec) = &f.decreases {
+        let (dt, dd) = encode_to_smt(vc, dec, &state, None)?;
+        check_defined(vc, &base, dd.clone(), "decreases definedness");
+        let ctx = add_ctx(&base, &[dd]);
+        check_goal(vc, &ctx, format!("(>= {dt} 0)"), "decreases nonnegative");
+        base = ctx;
+        base.push(format!("(>= {dt} 0)"));
+        vc.current_fun = Some(f.name.clone());
+        vc.current_measure = Some(dt);
+    }
     let body = f
         .body
         .as_ref()
         .ok_or_else(|| format!("{}: explicit body required", f.name))?;
     let (bt, bd) = encode_to_smt(vc, body, &state, None)?;
     check_defined(vc, &base, bd.clone(), "body definedness");
-    let base2 = add_ctx(&base, &[bd]);
+    let mut base2 = add_ctx(&base, &[bd]);
+    base2.extend(vc.rec_assumptions.clone());
     check_domain(vc, &base2, &f.out, &bt, "body result domain");
     let result = SVal {
         term: bt,
@@ -1670,6 +1924,13 @@ fn verify_proc(vc: &mut Vc, proc: &Proc) -> R<()> {
     if pd != "true" {
         base.push(pd);
     }
+    if let Some(dec) = &proc.decreases {
+        let (dt, dd) = encode_to_smt(vc, dec, &state, None)?;
+        check_defined(vc, &base, dd.clone(), "decreases definedness");
+        let ctx = add_ctx(&base, &[dd]);
+        check_goal(vc, &ctx, format!("(>= {dt} 0)"), "decreases nonnegative");
+        base = ctx;
+    }
     // Postcondition definedness for every accepted result.
     let mut env = Map::new();
     for (k, v) in &state.vars {
@@ -1696,6 +1957,7 @@ fn verify_proc(vc: &mut Vc, proc: &Proc) -> R<()> {
     let start = vec![Path {
         state,
         assume: vec![],
+        control: Control::Normal,
     }];
     let remaining = exec_stmts(vc, proc, &old, &base, &proc.body, start)?;
     if proc.out.is_some() {
@@ -1829,6 +2091,9 @@ pub(super) fn verify_module(module: Module, z3: Option<&str>) -> R<(Module, Vec<
             funs: &funs,
             procs: &procs,
             smt: SmtBuilder::default(),
+            current_fun: None,
+            current_measure: None,
+            rec_assumptions: vec![],
         };
         verify_pure_function(&mut vc, f)?;
         run_solver(&vc.smt, z3).map_err(|d| d.context(f.name.clone()))?;
@@ -1841,6 +2106,9 @@ pub(super) fn verify_module(module: Module, z3: Option<&str>) -> R<(Module, Vec<
             funs: &funs,
             procs: &procs,
             smt: SmtBuilder::default(),
+            current_fun: None,
+            current_measure: None,
+            rec_assumptions: vec![],
         };
         verify_proc(&mut vc, p).map_err(|d| d.context(p.name.clone()))?;
         run_solver(&vc.smt, z3).map_err(|d| d.context(p.name.clone()))?;

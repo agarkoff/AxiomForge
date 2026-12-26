@@ -55,6 +55,35 @@ fn stdout_text(out: &Output) -> String {
 fn run(path: &Path, args: &[&str]) -> Output {
     Command::new(path).args(args).output().unwrap()
 }
+fn compile_source(temp: &Temp, name: &str, source: &str, z3: &str) -> PathBuf {
+    let src = temp.file(&format!("{name}.ax"));
+    fs::write(&src, source).unwrap();
+    let exe = temp.file(&format!("{name}.exe"));
+    let out = axiom(&[
+        "compile",
+        src.to_str().unwrap(),
+        "--z3",
+        z3,
+        "--time-ms",
+        "20000",
+        "--out",
+        exe.to_str().unwrap(),
+    ]);
+    assert!(out.status.success(), "{name}: {}", stderr_text(&out));
+    exe
+}
+fn check_source(temp: &Temp, name: &str, source: &str, z3: &str) -> Output {
+    let src = temp.file(&format!("{name}.ax"));
+    fs::write(&src, source).unwrap();
+    axiom(&[
+        "check",
+        src.to_str().unwrap(),
+        "--z3",
+        z3,
+        "--time-ms",
+        "20000",
+    ])
+}
 
 #[test]
 fn native_binary_search() {
@@ -512,10 +541,262 @@ fn rejects_bad_calls_and_range_arguments() {
     ]);
     assert!(!out.status.success());
     assert!(
-        stderr_text(&out).contains("recursive procedure call cycle"),
+        stderr_text(&out).contains("recursive call cycle"),
         "{}",
         stderr_text(&out)
     );
+}
+
+#[test]
+fn native_recursion_and_unbounded_quantifiers() {
+    let Some(z3) = z3() else {
+        return;
+    };
+    let temp = Temp::new();
+    let add = compile_source(
+        &temp,
+        "add",
+        "entry fn add(a: Integer, b: Integer) -> Integer\n\
+             require b >= 0\n\
+             ensure result == a + b\n\
+             decreases b\n\
+             body if b == 0 then a else add(a + 1, b - 1)\n",
+        &z3,
+    );
+    let out = run(&add, &["5", "3"]);
+    assert!(out.status.success(), "{}", stderr_text(&out));
+    assert_eq!(stdout_text(&out), "8");
+    let out = run(&add, &["5", "-1"]);
+    assert_eq!(out.status.code(), Some(3));
+
+    let count = compile_source(
+        &temp,
+        "count",
+        "entry proc count(n: Integer) -> Integer\n\
+             require n >= 0\n\
+             decreases n\n\
+             ensure result == 0\n\
+         {\n\
+             if n == 0 {\n\
+                 return 0;\n\
+             } else {\n\
+                 let r: Integer = call count(n - 1);\n\
+                 return r;\n\
+             }\n\
+         }\n",
+        &z3,
+    );
+    let out = run(&count, &["5"]);
+    assert!(out.status.success(), "{}", stderr_text(&out));
+    assert_eq!(stdout_text(&out), "0");
+
+    let out = check_source(
+        &temp,
+        "unbounded_ok",
+        "entry proc p(x: Integer) -> Integer\n\
+             ensure forall y: Integer :: y + 0 == y\n\
+             ensure result == x\n\
+         {\n\
+             return x;\n\
+         }\n",
+        &z3,
+    );
+    assert!(out.status.success(), "{}", stderr_text(&out));
+}
+
+#[test]
+fn native_break_continue_and_array_element_ranges() {
+    let Some(z3) = z3() else {
+        return;
+    };
+    let temp = Temp::new();
+    let find = compile_source(
+        &temp,
+        "find",
+        "entry proc find_first(a: Array<Integer>, key: Integer) -> Integer\n\
+             ensure result == -1 or (0 <= result and result < length(a) and a[result] == key)\n\
+             ensure result == -1 ==> forall i in 0..length(a) - 1 :: a[i] != key\n\
+             reads a\n\
+         {\n\
+             var i: Integer := 0;\n\
+             var found: Integer := -1;\n\
+             while i < length(a)\n\
+                 invariant 0 <= i and i <= length(a)\n\
+                 invariant found == -1 or (0 <= found and found < length(a) and a[found] == key)\n\
+                 invariant found == -1 ==> forall j in 0..i - 1 :: a[j] != key\n\
+                 decreases length(a) - i\n\
+             {\n\
+                 if a[i] == key {\n\
+                     found := i;\n\
+                     break;\n\
+                 }\n\
+                 i := i + 1;\n\
+             }\n\
+             return found;\n\
+         }\n",
+        &z3,
+    );
+    let out = run(&find, &["[1,2,3]", "2"]);
+    assert!(out.status.success(), "{}", stderr_text(&out));
+    assert_eq!(stdout_text(&out), "1");
+    let out = run(&find, &["[1,2,3]", "9"]);
+    assert!(out.status.success(), "{}", stderr_text(&out));
+    assert_eq!(stdout_text(&out), "-1");
+
+    let skip = compile_source(
+        &temp,
+        "skip",
+        "entry proc skip_loop(a: Array<Integer>) -> Integer\n\
+             ensure result == 0\n\
+             reads a\n\
+         {\n\
+             var i: Integer := 0;\n\
+             while i < length(a)\n\
+                 invariant 0 <= i and i <= length(a)\n\
+                 decreases length(a) - i\n\
+             {\n\
+                 i := i + 1;\n\
+                 if i < length(a) {\n\
+                     continue;\n\
+                 }\n\
+             }\n\
+             return 0;\n\
+         }\n",
+        &z3,
+    );
+    let out = run(&skip, &["[1,2,3]"]);
+    assert!(out.status.success(), "{}", stderr_text(&out));
+    assert_eq!(stdout_text(&out), "0");
+
+    let set = compile_source(
+        &temp,
+        "set_positive",
+        "entry proc set_positive(a: Array<Integer[1..10]>, i: Integer, v: Integer) -> Integer\n\
+             require 0 <= i and i < length(a)\n\
+             require 1 <= v and v <= 10\n\
+             ensure result == v\n\
+             ensure a[i] == v\n\
+             modifies a\n\
+         {\n\
+             a[i] := v;\n\
+             return v;\n\
+         }\n",
+        &z3,
+    );
+    let out = run(&set, &["[1,2,3]", "1", "5"]);
+    assert!(out.status.success(), "{}", stderr_text(&out));
+    assert_eq!(stdout_text(&out), "5");
+    let out = run(&set, &["[0,2]", "1", "5"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(stderr_text(&out).contains("below 1"));
+    let out = run(&set, &["[1,2]", "1", "11"]);
+    assert_eq!(out.status.code(), Some(3));
+}
+
+#[test]
+fn rejects_bad_recursion_quantifiers_break_and_ranges() {
+    let Some(z3) = z3() else {
+        return;
+    };
+    let temp = Temp::new();
+    let cases = [
+        (
+            "rec_no_decreases",
+            "fn bad(n: Integer) -> Integer\n\
+                 ensure result == 0\n\
+                 body if n == 0 then 0 else bad(n - 1)\n\
+             entry proc dummy() -> Integer\n\
+                 ensure result == 0\n\
+             {\n\
+                 return 0;\n\
+             }\n",
+            "recursive call requires decreases",
+        ),
+        (
+            "rec_not_decreasing",
+            "entry fn bad(n: Integer) -> Integer\n\
+                 require n >= 0\n\
+                 ensure result == 0\n\
+                 decreases n\n\
+                 body if n == 0 then 0 else bad(n)\n",
+            "counterexample",
+        ),
+        (
+            "proc_rec_no_decreases",
+            "entry proc bad(n: Integer) -> Integer\n\
+                 ensure result == 0\n\
+             {\n\
+                 let r: Integer = call bad(n - 1);\n\
+                 return r;\n\
+             }\n",
+            "recursive call requires decreases",
+        ),
+        (
+            "unbounded_false",
+            "entry proc p(x: Integer) -> Integer\n\
+                 ensure forall y: Integer :: y >= 0\n\
+                 ensure result == x\n\
+             {\n\
+                 return x;\n\
+             }\n",
+            "counterexample",
+        ),
+        (
+            "unbounded_in_body",
+            "entry proc p(x: Integer) -> Integer\n\
+                 ensure result == x\n\
+             {\n\
+                 var b: Bool := forall y: Integer :: y == y;\n\
+                 return x;\n\
+             }\n",
+            "unbounded quantifiers are only allowed in specifications",
+        ),
+        (
+            "break_outside",
+            "entry proc p() -> Integer\n\
+                 ensure result == 0\n\
+             {\n\
+                 break;\n\
+                 return 0;\n\
+             }\n",
+            "break/continue outside loop",
+        ),
+        (
+            "array_range_write",
+            "entry proc bad(a: Array<Integer[1..10]>, i: Integer, v: Integer) -> Integer\n\
+                 require 0 <= i and i < length(a)\n\
+                 ensure result == v\n\
+                 modifies a\n\
+             {\n\
+                 a[i] := v;\n\
+                 return v;\n\
+             }\n",
+            "counterexample",
+        ),
+        (
+            "array_range_call",
+            "proc need(a: Array<Integer[1..10]>) -> Integer\n\
+                 ensure result == 0\n\
+                 reads a\n\
+             {\n\
+                 return 0;\n\
+             }\n\
+             entry proc bad(a: Array<Integer>) -> Integer\n\
+                 ensure result == 0\n\
+                 reads a\n\
+             {\n\
+                 let r: Integer = call need(a);\n\
+                 return r;\n\
+             }\n",
+            "counterexample",
+        ),
+    ];
+    for (name, source, needle) in cases {
+        let out = check_source(&temp, name, source, &z3);
+        assert!(!out.status.success(), "{name}: unexpectedly accepted");
+        let err = stderr_text(&out);
+        assert!(err.contains(needle), "{name}: {err}");
+    }
 }
 
 #[test]

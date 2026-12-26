@@ -49,6 +49,8 @@ impl std::fmt::Display for E {
             "index" => write!(f, "({}[{}])", a[0], a[1]),
             "forall_b" => write!(f, "(forall {} in {}..{} :: {})", a[0], a[1], a[2], a[3]),
             "exists_b" => write!(f, "(exists {} in {}..{} :: {})", a[0], a[1], a[2], a[3]),
+            "forall_u" => write!(f, "(forall {}: Integer :: {})", a[0], a[1]),
+            "exists_u" => write!(f, "(exists {}: Integer :: {})", a[0], a[1]),
             s if s.starts_with('@') => write!(
                 f,
                 "{}({})",
@@ -72,6 +74,7 @@ struct Fun {
     out: Ty,
     p: E,
     q: E,
+    decreases: Option<E>,
     body: Option<E>,
     entry: bool,
 }
@@ -106,6 +109,8 @@ enum Stmt {
     Assert(E),
     Return(Option<E>),
     Block(Vec<Stmt>),
+    Break,
+    Continue,
     Call {
         proc: String,
         args: Vec<E>,
@@ -125,6 +130,7 @@ struct Proc {
     out: Option<Ty>,
     p: E,
     q: E,
+    decreases: Option<E>,
     reads: Vec<String>,
     modifies: Vec<String>,
     body: Vec<Stmt>,
@@ -170,7 +176,7 @@ impl Parser {
     }
     fn name(&mut self) -> R<String> {
         let s = self.pop()?;
-        if !ident(&s)||"fn proc type entry Array Integer Bool true false if then else not and or in result require requires ensure ensures body var let while invariant decreases assert return reads modifies forall exists old length call".split_whitespace().any(|w|w==s){return Err(format!("invalid name {s}").into())}
+        if !ident(&s)||"fn proc type entry Array Integer Bool true false if then else not and or in result require requires ensure ensures body var let while invariant decreases assert return reads modifies forall exists old length call break continue".split_whitespace().any(|w|w==s){return Err(format!("invalid name {s}").into())}
         Ok(s)
     }
     fn bound(&mut self) -> R<N> {
@@ -206,7 +212,7 @@ impl Parser {
                 self.need("<")?;
                 let inner = self.ty()?;
                 self.need(">")?;
-                if !matches!(inner, Ty::Bool | Ty::Int(None, None)) {
+                if !matches!(inner, Ty::Bool | Ty::Int(..)) {
                     return Err("array element must be Bool or Integer".into());
                 }
                 Ok(Ty::Array(Box::new(inner)))
@@ -229,6 +235,40 @@ impl Parser {
         }
         result
     }
+    fn parse_quantifier(&mut self, s: &str) -> R<E> {
+        let var = self.name()?;
+        if self.take("in") {
+            let lo = self.expr(0)?;
+            self.need("..")?;
+            let hi = self.expr(0)?;
+            self.need("::")?;
+            let body = self.expr(0)?;
+            Ok(e(
+                if s == "forall" {
+                    "forall_b"
+                } else {
+                    "exists_b"
+                },
+                vec![leaf(&var), lo, hi, body],
+            ))
+        } else {
+            self.need(":")?;
+            let ty = self.ty()?;
+            if !matches!(ty, Ty::Int(None, None)) {
+                return Err("unbounded quantifier variable must be Integer".into());
+            }
+            self.need("::")?;
+            let body = self.expr(0)?;
+            Ok(e(
+                if s == "forall" {
+                    "forall_u"
+                } else {
+                    "exists_u"
+                },
+                vec![leaf(&var), body],
+            ))
+        }
+    }
     fn expr_inner(&mut self, min: u8) -> R<E> {
         let s = self.pop()?;
         let mut x = match s.as_str() {
@@ -244,23 +284,7 @@ impl Parser {
                 self.need("else")?;
                 e("if", vec![c, a, self.expr(0)?])
             }
-            "forall" | "exists" => {
-                let var = self.name()?;
-                self.need("in")?;
-                let lo = self.expr(0)?;
-                self.need("..")?;
-                let hi = self.expr(0)?;
-                self.need("::")?;
-                let body = self.expr(0)?;
-                e(
-                    if s == "forall" {
-                        "forall_b"
-                    } else {
-                        "exists_b"
-                    },
-                    vec![leaf(&var), lo, hi, body],
-                )
-            }
+            "forall" | "exists" => self.parse_quantifier(&s)?,
             "-" | "not" => e(if s == "-" { "neg" } else { "not" }, vec![self.expr(6)?]),
             _ if ident(&s) && self.take("(") => {
                 let mut a = vec![];
@@ -449,6 +473,14 @@ impl Parser {
             self.need(";")?;
             return Ok(Stmt::Return(Some(value)));
         }
+        if self.take("break") {
+            self.need(";")?;
+            return Ok(Stmt::Break);
+        }
+        if self.take("continue") {
+            self.need(";")?;
+            return Ok(Stmt::Continue);
+        }
         if self.peek() == "{" {
             return Ok(Stmt::Block(self.parse_block()?));
         }
@@ -555,6 +587,7 @@ impl Parser {
                 let mut p = leaf("true");
                 let mut q = leaf("true");
                 let mut q_seen = false;
+                let mut decreases = None;
                 let mut reads = vec![];
                 let mut modifies = vec![];
                 loop {
@@ -564,6 +597,8 @@ impl Parser {
                         let e = self.expr(0)?;
                         q = if q_seen { both(q, e) } else { e };
                         q_seen = true;
+                    } else if self.take("decreases") {
+                        decreases = Some(self.expr(0)?);
                     } else if self.take("reads") {
                         self.parse_names(&mut reads)?;
                     } else if self.take("modifies") {
@@ -584,6 +619,7 @@ impl Parser {
                     out,
                     p,
                     q,
+                    decreases,
                     reads,
                     modifies,
                     body,
@@ -604,6 +640,11 @@ impl Parser {
             while self.take("ensure") || self.take("ensures") {
                 q = both(q, self.expr(0)?)
             }
+            let decreases = if self.take("decreases") {
+                Some(self.expr(0)?)
+            } else {
+                None
+            };
             budget::charge(&p)?;
             budget::charge(&q)?;
             let body = if self.take("body") {
@@ -617,6 +658,7 @@ impl Parser {
                 out,
                 p,
                 q,
+                decreases,
                 body,
                 entry: is_entry,
             });

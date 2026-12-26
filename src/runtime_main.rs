@@ -557,16 +557,36 @@ pub extern "C" fn axiom_fail() -> u64 {
     fault("assertion failed");
 }
 
-fn parse_array_int(text: &str) -> Result<u64, (i32, String)> {
+fn parse_array_int(text: &str, min: &str, max: &str) -> Result<u64, (i32, String)> {
     let inner = text
         .strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
         .ok_or_else(|| (2, format!("array must look like [a,b,...], got {text}")))?;
+    let lower = if min.is_empty() {
+        None
+    } else {
+        Some(Big::parse(min).map_err(|e| (2, format!("invalid array bound {min}: {e}")))?)
+    };
+    let upper = if max.is_empty() {
+        None
+    } else {
+        Some(Big::parse(max).map_err(|e| (2, format!("invalid array bound {max}: {e}")))?)
+    };
     let mut values = vec![];
     if !inner.is_empty() {
         for part in inner.split(',') {
             let value = Big::parse(part)
                 .map_err(|e| (2, format!("invalid integer {part:?} in array: {e}")))?;
+            if let Some(lower) = &lower
+                && value.cmp(lower) == Ordering::Less
+            {
+                return Err((2, format!("array element {part} is below {min}")));
+            }
+            if let Some(upper) = &upper
+                && value.cmp(upper) == Ordering::Greater
+            {
+                return Err((2, format!("array element {part} is above {max}")));
+            }
             values.push(encode_big(value));
         }
     }
@@ -607,14 +627,18 @@ fn run() -> Result<(), (i32, String)> {
         ));
     }
     let mut values = Vec::with_capacity(args.len());
-    for (text, kind) in args.iter().zip(PARAM_KINDS.iter()) {
+    for ((text, kind), (min, max)) in args
+        .iter()
+        .zip(PARAM_KINDS.iter())
+        .zip(PARAM_BOUNDS.iter())
+    {
         match *kind {
             1 => match text.as_str() {
                 "true" => values.push(1u64),
                 "false" => values.push(0u64),
                 _ => return Err((2, format!("expected true or false, got {text}"))),
             },
-            2 => values.push(parse_array_int(text)?),
+            2 => values.push(parse_array_int(text, min, max)?),
             3 => values.push(parse_array_bool(text)?),
             _ => {
                 let value =

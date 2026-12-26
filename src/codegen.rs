@@ -8,7 +8,7 @@ use cranelift_codegen::Context;
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::types::I64;
 use cranelift_codegen::ir::{
-    AbiParam, Function, InstBuilder, MemFlagsData, TrapCode, UserFuncName, Value,
+    AbiParam, Block, Function, InstBuilder, MemFlagsData, TrapCode, UserFuncName, Value,
 };
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_module::{FuncId, Linkage, Module as _, default_libcall_names};
@@ -559,6 +559,7 @@ fn emit_proc_stmts(
     stmts: &[Stmt],
     vars: &mut Map<String, Variable>,
     types: &Map<String, bool>,
+    loops: &mut Vec<(Block, Block)>,
 ) -> R<bool> {
     let mut terminated = false;
     for stmt in stmts {
@@ -631,13 +632,13 @@ fn emit_proc_stmts(
                 b.ins().brif(cond, then_block, &[], else_block, &[]);
                 b.switch_to_block(then_block);
                 let mut then_vars = vars.clone();
-                let then_term = emit_proc_stmts(b, cg, then_body, &mut then_vars, types)?;
+                let then_term = emit_proc_stmts(b, cg, then_body, &mut then_vars, types, loops)?;
                 if !then_term {
                     b.ins().jump(merge_block, &[]);
                 }
                 b.switch_to_block(else_block);
                 let mut else_vars = vars.clone();
-                let else_term = emit_proc_stmts(b, cg, else_body, &mut else_vars, types)?;
+                let else_term = emit_proc_stmts(b, cg, else_body, &mut else_vars, types, loops)?;
                 if !else_term {
                     b.ins().jump(merge_block, &[]);
                 }
@@ -659,7 +660,9 @@ fn emit_proc_stmts(
                 b.ins().brif(cond, body_block, &[], exit, &[]);
                 b.switch_to_block(body_block);
                 let mut body_vars = vars.clone();
-                let body_term = emit_proc_stmts(b, cg, body, &mut body_vars, types)?;
+                loops.push((header, exit));
+                let body_term = emit_proc_stmts(b, cg, body, &mut body_vars, types, loops)?;
+                loops.pop();
                 if !body_term {
                     b.ins().jump(header, &[]);
                 }
@@ -667,10 +670,20 @@ fn emit_proc_stmts(
             }
             Stmt::Block(body) => {
                 let mut block_vars = vars.clone();
-                let block_term = emit_proc_stmts(b, cg, body, &mut block_vars, types)?;
+                let block_term = emit_proc_stmts(b, cg, body, &mut block_vars, types, loops)?;
                 if block_term {
                     terminated = true;
                 }
+            }
+            Stmt::Break => {
+                let (_, exit) = *loops.last().ok_or("codegen: break outside loop")?;
+                b.ins().jump(exit, &[]);
+                terminated = true;
+            }
+            Stmt::Continue => {
+                let (header, _) = *loops.last().ok_or("codegen: continue outside loop")?;
+                b.ins().jump(header, &[]);
+                terminated = true;
             }
             Stmt::Call { proc, args, mode } => {
                 let vals = snapshot(b, vars);
@@ -742,7 +755,8 @@ fn define_proc_function(
                 func_bool,
                 array_bool: &array_bool,
             };
-            emit_proc_stmts(&mut b, &mut cg, &p.body, &mut vars, &types)?
+            let mut loops = vec![];
+            emit_proc_stmts(&mut b, &mut cg, &p.body, &mut vars, &types, &mut loops)?
         };
         if !terminated {
             let zero = b.ins().iconst(I64, 0);
@@ -872,6 +886,7 @@ fn define_proc_entry(
 
 struct EntryMeta {
     param_kinds: Vec<u8>,
+    param_bounds: Vec<(String, String)>,
     result_kind: u8,
 }
 
@@ -991,6 +1006,20 @@ fn emit_object(module_src: &Module, entry: EntryTarget<'_>) -> R<(Vec<u8>, Entry
     }
     let meta = EntryMeta {
         param_kinds: entry.args().iter().map(|(_, ty)| param_kind(ty)).collect(),
+        param_bounds: entry
+            .args()
+            .iter()
+            .map(|(_, ty)| match ty {
+                Ty::Array(elem) => match elem.as_ref() {
+                    Ty::Int(l, h) => (
+                        l.as_ref().map(ToString::to_string).unwrap_or_default(),
+                        h.as_ref().map(ToString::to_string).unwrap_or_default(),
+                    ),
+                    _ => (String::new(), String::new()),
+                },
+                _ => (String::new(), String::new()),
+            })
+            .collect(),
         result_kind: result_kind(entry.out()),
     };
     let product = module.finish();
@@ -1041,8 +1070,14 @@ pub(super) fn compile(module: &Module, out: &str) -> R<String> {
             .map(u8::to_string)
             .collect::<Vec<_>>()
             .join(", ");
+        let bounds = meta
+            .param_bounds
+            .iter()
+            .map(|(l, h)| format!("({l:?}, {h:?})"))
+            .collect::<Vec<_>>()
+            .join(", ");
         let source = format!(
-            "const PARAM_KINDS: &[u8] = &[{kinds}];\nconst RESULT_KIND: u8 = {};\n{}",
+            "const PARAM_KINDS: &[u8] = &[{kinds}];\nconst PARAM_BOUNDS: &[(&str, &str)] = &[{bounds}];\nconst RESULT_KIND: u8 = {};\n{}",
             meta.result_kind,
             include_str!("runtime_main.rs")
         );
