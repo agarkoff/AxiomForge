@@ -193,7 +193,7 @@ fn scaling_report() {
 
         let (r, s) = bounded(
             &format!(
-                "fn f({args})->Integer ensure result == (if x0*x0 >= 0 then x0 else x1) body if x0*x0 >= 0 then x0 else x1"
+                "fn f({args})->Integer ensure result == x0 body if x0*x0 >= 0 then x0 else x1"
             ),
             budget::Limits {
                 steps: 4000,
