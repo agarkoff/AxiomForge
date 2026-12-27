@@ -56,6 +56,26 @@ fn stdout_text(out: &Output) -> String {
 fn run(path: &Path, args: &[&str]) -> Output {
     Command::new(path).args(args).output().unwrap()
 }
+fn run_with_stdin_env(path: &Path, args: &[&str], input: &str, env: &[(&str, &str)]) -> Output {
+    let mut command = Command::new(path);
+    command
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (key, value) in env {
+        command.env(key, value);
+    }
+    let mut child = command.spawn().unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    child.wait_with_output().unwrap()
+}
+
 fn run_with_stdin(path: &Path, args: &[&str], input: &str) -> Output {
     let mut child = Command::new(path)
         .args(args)
@@ -495,6 +515,115 @@ fn rejects_bad_slices_generic_constructors_and_updates() {
         let err = stderr_text(&out);
         assert!(err.contains(needle), "{name}: {err}");
     }
+}
+
+fn arena_peak(stderr: &str) -> usize {
+    stderr
+        .lines()
+        .find_map(|line| {
+            line.split_whitespace()
+                .find_map(|part| part.strip_prefix("peak_live="))
+        })
+        .and_then(|v| v.parse().ok())
+        .unwrap_or_else(|| panic!("missing arena stats in {stderr:?}"))
+}
+
+#[test]
+fn long_streaming_input_keeps_arena_bounded() {
+    let Some(z3) = z3() else {
+        return;
+    };
+    let temp = Temp::new();
+    let exe = temp.file("stream_commands.exe");
+    let out = axiom(&[
+        "compile",
+        "examples/stream_commands.ax",
+        "--z3",
+        &z3,
+        "--time-ms",
+        "20000",
+        "--out",
+        exe.to_str().unwrap(),
+    ]);
+    assert!(out.status.success(), "{}", stderr_text(&out));
+    let small_input = "add 1\nshow\n";
+    let large_input = format!("{}show\n", "add 1\n".repeat(4000));
+    let small = run_with_stdin_env(&exe, &[], small_input, &[("AXIOM_ARENA_STATS", "1")]);
+    let large = run_with_stdin_env(&exe, &[], &large_input, &[("AXIOM_ARENA_STATS", "1")]);
+    assert!(small.status.success(), "{}", stderr_text(&small));
+    assert!(large.status.success(), "{}", stderr_text(&large));
+    let small_peak = arena_peak(&stderr_text(&small));
+    let large_peak = arena_peak(&stderr_text(&large));
+    assert!(
+        large_peak <= small_peak + 8,
+        "arena grew on long input: small={small_peak}, large={large_peak}"
+    );
+    assert!(large_peak < 64, "unexpected peak_live={large_peak}");
+    let large_stdout = stdout_text(&large);
+    assert!(
+        large_stdout.ends_with("counter=4000\nBYE"),
+        "{large_stdout}"
+    );
+}
+
+#[test]
+fn loop_arena_copies_array_bigints_and_nested_text() {
+    let Some(z3) = z3() else {
+        return;
+    };
+    let temp = Temp::new();
+    let bump = "\
+entry proc bump(a: Array<Integer>, n: Integer) -> Integer
+    require n >= 1 and n <= length(a)
+    ensure result == a[0]
+    modifies a
+{
+    var i: Integer := 0;
+    while i < n
+        invariant 0 <= i and i <= n
+        decreases n - i
+    {
+        a[i] := a[i] + 1000000000000000000000000000000;
+        i := i + 1;
+    }
+    return a[0];
+}
+";
+    let bump_exe = compile_source(&temp, "bump", bump, &z3);
+    let out = run(&bump_exe, &["[1,2,3]", "3"]);
+    assert!(out.status.success(), "{}", stderr_text(&out));
+    assert_eq!(stdout_text(&out), "1000000000000000000000000000001");
+
+    let nested = "\
+entry proc build(n: Integer) -> Text
+    require n >= 0
+    ensure true
+{
+    var i: Integer := 0;
+    var s: Text := \"x\";
+    while i < n
+        invariant 0 <= i and i <= n
+        decreases n - i
+    {
+        var j: Integer := 0;
+        while j < n
+            invariant 0 <= j and j <= n
+            decreases n - j
+        {
+            s := s + \"a\";
+            j := j + 1;
+            if j == 2 { continue; }
+        }
+        i := i + 1;
+        if i == 2 { continue; }
+    }
+    return s;
+}
+";
+    let nested_exe = compile_source(&temp, "nested", nested, &z3);
+    let out = run(&nested_exe, &["3"]);
+    assert!(out.status.success(), "{}", stderr_text(&out));
+    assert_eq!(stdout_text(&out), "xaaaaaaaaa");
 }
 
 #[test]

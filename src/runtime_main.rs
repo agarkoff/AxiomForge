@@ -1,6 +1,7 @@
 // Runtime linked into native Axiom programs. Compiled together with a small
 // generated wrapper by rustc; native functions are emitted separately by
 // Cranelift and linked from an object file.
+use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::io::{BufRead, Write};
 
@@ -8,6 +9,147 @@ const BASE: u64 = 1_000_000_000;
 const MAX_LIMBS: usize = 2192;
 const SMALL_MIN: i64 = -(1 << 62);
 const SMALL_MAX: i64 = (1 << 62) - 1;
+
+struct RawAlloc {
+    ptr: *mut u64,
+    words: usize,
+}
+struct ArrayAlloc {
+    header: *mut AxiomArray,
+    data: *mut u64,
+    len: usize,
+}
+#[derive(Default)]
+struct Arena {
+    bigs: Vec<*mut Big>,
+    texts: Vec<*mut String>,
+    arrays: Vec<ArrayAlloc>,
+    raws: Vec<RawAlloc>,
+}
+impl Arena {
+    fn clear(&mut self) {
+        for ptr in self.bigs.drain(..) {
+            unsafe {
+                drop(Box::from_raw(ptr));
+            }
+        }
+        for ptr in self.texts.drain(..) {
+            unsafe {
+                drop(Box::from_raw(ptr));
+            }
+        }
+        for alloc in self.arrays.drain(..) {
+            unsafe {
+                drop(Box::from_raw(alloc.header));
+                drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(
+                    alloc.data, alloc.len,
+                )));
+            }
+        }
+        for alloc in self.raws.drain(..) {
+            unsafe {
+                drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(
+                    alloc.ptr,
+                    alloc.words,
+                )));
+            }
+        }
+    }
+    fn live(&self) -> usize {
+        self.bigs.len() + self.texts.len() + self.arrays.len() + self.raws.len()
+    }
+}
+#[derive(Clone, Copy)]
+struct LoopFrame {
+    a: usize,
+    b: usize,
+    active: usize,
+    parent: usize,
+}
+struct ArenaManager {
+    arenas: Vec<Arena>,
+    frames: Vec<LoopFrame>,
+    override_target: Option<usize>,
+    peak_live: usize,
+    allocations: u64,
+    resets: u64,
+}
+impl ArenaManager {
+    fn new() -> Self {
+        Self {
+            arenas: vec![Arena::default()],
+            frames: vec![],
+            override_target: None,
+            peak_live: 0,
+            allocations: 0,
+            resets: 0,
+        }
+    }
+    fn target(&self) -> usize {
+        self.override_target
+            .unwrap_or_else(|| self.frames.last().map_or(0, |f| f.active))
+    }
+    fn note_alloc(&mut self) {
+        self.allocations += 1;
+        let live: usize = self.arenas.iter().map(Arena::live).sum();
+        if live > self.peak_live {
+            self.peak_live = live;
+        }
+    }
+    fn clear_arena(&mut self, id: usize) {
+        self.arenas[id].clear();
+        self.resets += 1;
+    }
+}
+thread_local! {
+    static ARENA: RefCell<ArenaManager> = RefCell::new(ArenaManager::new());
+}
+fn with_arena<T>(f: impl FnOnce(&mut ArenaManager) -> T) -> T {
+    ARENA.with(|cell| f(&mut cell.borrow_mut()))
+}
+fn alloc_big_box(value: Big) -> u64 {
+    let ptr = Box::into_raw(Box::new(value));
+    with_arena(|m| {
+        let id = m.target();
+        m.arenas[id].bigs.push(ptr);
+        m.note_alloc();
+    });
+    ptr as u64
+}
+fn alloc_text_box(value: String) -> u64 {
+    let ptr = Box::into_raw(Box::new(value));
+    with_arena(|m| {
+        let id = m.target();
+        m.arenas[id].texts.push(ptr);
+        m.note_alloc();
+    });
+    ptr as u64
+}
+fn alloc_raw_words(words: usize) -> *mut u64 {
+    let boxed = vec![0u64; words].into_boxed_slice();
+    let ptr = Box::into_raw(boxed) as *mut u64;
+    with_arena(|m| {
+        let id = m.target();
+        m.arenas[id].raws.push(RawAlloc { ptr, words });
+        m.note_alloc();
+    });
+    ptr
+}
+fn alloc_array_values(values: Vec<u64>) -> u64 {
+    let len = values.len();
+    let boxed = values.into_boxed_slice();
+    let data = Box::into_raw(boxed) as *mut u64;
+    let header = Box::into_raw(Box::new(AxiomArray {
+        len: len as u64,
+        data,
+    }));
+    with_arena(|m| {
+        let id = m.target();
+        m.arenas[id].arrays.push(ArrayAlloc { header, data, len });
+        m.note_alloc();
+    });
+    header as u64
+}
 
 fn fault(message: &str) -> ! {
     eprintln!("runtime error: {message}");
@@ -345,7 +487,7 @@ fn encode_big(value: Big) -> u64 {
     if value.limbs.is_empty() {
         return encode_small(0);
     }
-    Box::into_raw(Box::new(value)) as u64
+    alloc_big_box(value)
 }
 fn to_big(value: u64) -> Big {
     if is_small(value) {
@@ -501,11 +643,7 @@ struct AxiomArray {
 }
 
 fn make_array(values: Vec<u64>) -> u64 {
-    let len = values.len() as u64;
-    let boxed = values.into_boxed_slice();
-    let data = Box::into_raw(boxed) as *mut u64;
-    let header = Box::into_raw(Box::new(AxiomArray { len, data }));
-    header as u64
+    alloc_array_values(values)
 }
 fn array_ref(ptr: u64) -> &'static AxiomArray {
     if ptr == 0 {
@@ -563,14 +701,11 @@ pub extern "C" fn axiom_alloc(bytes: u64) -> u64 {
         fault("invalid allocation size");
     }
     let words = (bytes / 8) as usize;
-    let mut storage = vec![0u64; words];
-    let ptr = storage.as_mut_ptr();
-    std::mem::forget(storage);
-    ptr as u64
+    alloc_raw_words(words) as u64
 }
 
 fn make_text(text: String) -> u64 {
-    Box::into_raw(Box::new(text)) as u64
+    alloc_text_box(text)
 }
 fn text_ref(ptr: u64) -> &'static str {
     if ptr == 0 {
@@ -587,9 +722,11 @@ fn encode_count(n: usize) -> u64 {
     }
 }
 fn make_tagged(tag: u64, payload: u64) -> u64 {
-    let mut words = vec![tag, payload];
-    let ptr = words.as_mut_ptr();
-    std::mem::forget(words);
+    let ptr = alloc_raw_words(2);
+    unsafe {
+        *ptr = tag;
+        *ptr.add(1) = payload;
+    }
     ptr as u64
 }
 fn int_text(value: u64) -> String {
@@ -771,6 +908,253 @@ pub extern "C" fn axiom_make_err(value: u64) -> u64 {
     make_tagged(1, value)
 }
 
+struct AxiomDesc {
+    kind: u8,
+    a: u32,
+    b: u32,
+    fields: &'static [u32],
+    variants: &'static [&'static [u32]],
+}
+
+fn desc_of(id: u32) -> &'static AxiomDesc {
+    AXIOM_DESCS
+        .get(id as usize)
+        .unwrap_or_else(|| fault("invalid type descriptor"))
+}
+
+fn deep_copy(desc_id: u32, value: u64) -> u64 {
+    let d = desc_of(desc_id);
+    match d.kind {
+        0 => value,
+        1 => {
+            if is_small(value) || value == 0 {
+                value
+            } else {
+                encode_big(decode(value))
+            }
+        }
+        2 => alloc_text_box(text_ref(value).to_string()),
+        3 => {
+            let arr = array_ref(value);
+            let len = arr.len as usize;
+            let mut values = Vec::with_capacity(len);
+            for i in 0..len {
+                let v = unsafe { *arr.data.add(i) };
+                values.push(deep_copy(d.a, v));
+            }
+            alloc_array_values(values)
+        }
+        4 => {
+            let src = value as *const u64;
+            if value == 0 {
+                fault("invalid record value");
+            }
+            let dst = alloc_raw_words(d.fields.len());
+            for (i, &field_desc) in d.fields.iter().enumerate() {
+                let v = unsafe { *src.add(i) };
+                let copy = deep_copy(field_desc, v);
+                unsafe {
+                    *dst.add(i) = copy;
+                }
+            }
+            dst as u64
+        }
+        5 => {
+            if value == 0 {
+                fault("invalid enum value");
+            }
+            let src = value as *const u64;
+            let tag = unsafe { *src } as usize;
+            let variant = d
+                .variants
+                .get(tag)
+                .copied()
+                .unwrap_or_else(|| fault("invalid enum tag"));
+            let max_len = d.variants.iter().map(|v| v.len()).max().unwrap_or(0);
+            let dst = alloc_raw_words(1 + max_len);
+            unsafe {
+                *dst = tag as u64;
+            }
+            for (i, &payload_desc) in variant.iter().enumerate() {
+                let v = unsafe { *src.add(1 + i) };
+                let copy = deep_copy(payload_desc, v);
+                unsafe {
+                    *dst.add(1 + i) = copy;
+                }
+            }
+            dst as u64
+        }
+        6 => {
+            if value == 0 {
+                fault("invalid option value");
+            }
+            let src = value as *const u64;
+            let tag = unsafe { *src };
+            let dst = alloc_raw_words(2);
+            unsafe {
+                *dst = tag;
+                *dst.add(1) = 0;
+            }
+            if tag == 1 {
+                let v = unsafe { *src.add(1) };
+                let copy = deep_copy(d.a, v);
+                unsafe {
+                    *dst.add(1) = copy;
+                }
+            }
+            dst as u64
+        }
+        7 => {
+            if value == 0 {
+                fault("invalid result value");
+            }
+            let src = value as *const u64;
+            let tag = unsafe { *src };
+            let inner = if tag == 0 { d.a } else { d.b };
+            let dst = alloc_raw_words(2);
+            let v = unsafe { *src.add(1) };
+            let copy = deep_copy(inner, v);
+            unsafe {
+                *dst = tag;
+                *dst.add(1) = copy;
+            }
+            dst as u64
+        }
+        _ => fault("invalid type descriptor kind"),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_deep_copy(desc_id: u64, value: u64) -> u64 {
+    deep_copy(desc_id as u32, value)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_array_relocate(ptr: u64, elem_desc: u64) -> u64 {
+    let arr = array_ref(ptr);
+    let len = arr.len as usize;
+    for i in 0..len {
+        let old = unsafe { *arr.data.add(i) };
+        let copy = deep_copy(elem_desc as u32, old);
+        unsafe {
+            *arr.data.add(i) = copy;
+        }
+    }
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_loop_enter() -> u64 {
+    with_arena(|m| {
+        let parent = m.target();
+        let a = m.arenas.len();
+        m.arenas.push(Arena::default());
+        let b = m.arenas.len();
+        m.arenas.push(Arena::default());
+        m.frames.push(LoopFrame {
+            a,
+            b,
+            active: a,
+            parent,
+        });
+    });
+    0
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_loop_iter_begin() -> u64 {
+    with_arena(|m| {
+        let frame = m.frames.last().copied().unwrap_or_else(|| fault("loop stack underflow"));
+        let next = if frame.active == frame.a {
+            frame.b
+        } else {
+            frame.a
+        };
+        m.arenas[next].clear();
+        m.resets += 1;
+        if let Some(frame) = m.frames.last_mut() {
+            frame.active = next;
+        }
+    });
+    0
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_loop_iter_commit() -> u64 {
+    with_arena(|m| {
+        let frame = m.frames.last().copied().unwrap_or_else(|| fault("loop stack underflow"));
+        let old = if frame.active == frame.a {
+            frame.b
+        } else {
+            frame.a
+        };
+        m.clear_arena(old);
+    });
+    0
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_loop_exit_begin() -> u64 {
+    with_arena(|m| {
+        let parent = m
+            .frames
+            .last()
+            .map(|f| f.parent)
+            .unwrap_or_else(|| fault("loop stack underflow"));
+        m.override_target = Some(parent);
+    });
+    0
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_loop_exit_commit() -> u64 {
+    with_arena(|m| {
+        let frame = m.frames.pop().unwrap_or_else(|| fault("loop stack underflow"));
+        m.override_target = None;
+        m.clear_arena(frame.a);
+        m.clear_arena(frame.b);
+    });
+    0
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_return_escape(desc_id: u64, value: u64, depth: u64) -> u64 {
+    let depth = depth as usize;
+    if depth == 0 {
+        return value;
+    }
+    let parent = with_arena(|m| {
+        if depth > m.frames.len() {
+            fault("loop stack underflow");
+        }
+        let parent = m.frames[m.frames.len() - depth].parent;
+        m.override_target = Some(parent);
+        parent
+    });
+    let _ = parent;
+    let copy = if desc_id == u64::MAX {
+        value
+    } else {
+        deep_copy(desc_id as u32, value)
+    };
+    with_arena(|m| {
+        m.override_target = None;
+        for _ in 0..depth {
+            let frame = m.frames.pop().unwrap_or_else(|| fault("loop stack underflow"));
+            m.clear_arena(frame.a);
+            m.clear_arena(frame.b);
+        }
+    });
+    copy
+}
+
+fn print_arena_stats() {
+    if std::env::var_os("AXIOM_ARENA_STATS").is_some() {
+        with_arena(|m| {
+            let live: usize = m.arenas.iter().map(Arena::live).sum();
+            eprintln!(
+                "arena: allocations={} resets={} peak_live={} live={}",
+                m.allocations, m.resets, m.peak_live, live
+            );
+        });
+    }
+}
+
 fn parse_array_int(text: &str, min: &str, max: &str) -> Result<u64, (i32, String)> {
     let inner = text
         .strip_prefix('[')
@@ -885,6 +1269,7 @@ fn run() -> Result<(), (i32, String)> {
             println!("{}", value.text());
         }
     }
+    print_arena_stats();
     Ok(())
 }
 

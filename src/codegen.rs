@@ -13,7 +13,7 @@ use cranelift_codegen::ir::{
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_module::{FuncId, Linkage, Module as _, default_libcall_names};
 use cranelift_object::{ObjectBuilder, ObjectModule};
-use std::collections::BTreeMap as Map;
+use std::collections::{BTreeMap as Map, BTreeSet};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
@@ -69,6 +69,14 @@ struct Runtime {
     make_none: FuncId,
     make_ok: FuncId,
     make_err: FuncId,
+    loop_enter: FuncId,
+    loop_iter_begin: FuncId,
+    loop_iter_commit: FuncId,
+    loop_exit_begin: FuncId,
+    loop_exit_commit: FuncId,
+    deep_copy: FuncId,
+    array_relocate: FuncId,
+    return_escape: FuncId,
 }
 
 fn declare_runtime(module: &mut ObjectModule) -> R<Runtime> {
@@ -115,9 +123,33 @@ fn declare_runtime(module: &mut ObjectModule) -> R<Runtime> {
         "axiom_text_concat",
         "axiom_text_starts_with",
         "axiom_write_file",
+        "axiom_deep_copy",
+        "axiom_array_relocate",
     ];
-    let ternary = ["axiom_array_set", "axiom_array_slice", "axiom_text_slice"];
+    let ternary = [
+        "axiom_array_set",
+        "axiom_array_slice",
+        "axiom_text_slice",
+        "axiom_return_escape",
+    ];
+    let zeroarg = [
+        "axiom_loop_enter",
+        "axiom_loop_iter_begin",
+        "axiom_loop_iter_commit",
+        "axiom_loop_exit_begin",
+        "axiom_loop_exit_commit",
+    ];
     let mut ids: Map<String, FuncId> = Map::new();
+    for name in zeroarg {
+        let mut sig = module.make_signature();
+        sig.returns.push(AbiParam::new(I64));
+        ids.insert(
+            name.into(),
+            module
+                .declare_function(name, Linkage::Import, &sig)
+                .map_err(|e| format!("codegen: {e}"))?,
+        );
+    }
     for name in unary {
         let mut sig = module.make_signature();
         sig.params.push(AbiParam::new(I64));
@@ -204,6 +236,14 @@ fn declare_runtime(module: &mut ObjectModule) -> R<Runtime> {
         make_none: ids["axiom_make_none"],
         make_ok: ids["axiom_make_ok"],
         make_err: ids["axiom_make_err"],
+        loop_enter: ids["axiom_loop_enter"],
+        loop_iter_begin: ids["axiom_loop_iter_begin"],
+        loop_iter_commit: ids["axiom_loop_iter_commit"],
+        loop_exit_begin: ids["axiom_loop_exit_begin"],
+        loop_exit_commit: ids["axiom_loop_exit_commit"],
+        deep_copy: ids["axiom_deep_copy"],
+        array_relocate: ids["axiom_array_relocate"],
+        return_escape: ids["axiom_return_escape"],
     })
 }
 
@@ -212,13 +252,230 @@ fn truthy(b: &mut FunctionBuilder, value: Value) -> Value {
     b.ins().icmp(IntCC::NotEqual, value, zero)
 }
 
+#[derive(Clone)]
+struct DescDef {
+    kind: u8,
+    a: u32,
+    b: u32,
+    fields: Vec<u32>,
+    variants: Vec<Vec<u32>>,
+}
+struct DescTable {
+    by_key: Map<String, u32>,
+    defs: Vec<DescDef>,
+}
+impl DescTable {
+    fn build(module: &Module) -> R<Self> {
+        let mut table = Self {
+            by_key: Map::new(),
+            defs: vec![],
+        };
+        for rec in &module.records {
+            for (_, ty) in &rec.fields {
+                table.intern(ty, module)?;
+            }
+        }
+        for decl in &module.enums {
+            for (_, payload) in &decl.variants {
+                for ty in payload {
+                    table.intern(ty, module)?;
+                }
+            }
+        }
+        for f in &module.funs {
+            for (_, ty) in &f.args {
+                table.intern(ty, module)?;
+            }
+            table.intern(&f.out, module)?;
+        }
+        for p in &module.procs {
+            for (_, ty) in &p.args {
+                table.intern(ty, module)?;
+            }
+            if let Some(ty) = &p.out {
+                table.intern(ty, module)?;
+            }
+            table.intern_stmts(&p.body, module)?;
+        }
+        Ok(table)
+    }
+    fn intern_stmts(&mut self, stmts: &[Stmt], module: &Module) -> R<()> {
+        for stmt in stmts {
+            match stmt {
+                Stmt::Let { ty, .. } => {
+                    self.intern(ty, module)?;
+                }
+                Stmt::Call {
+                    proc,
+                    mode: CallMode::Bind { ty, .. },
+                    ..
+                } => {
+                    let _ = proc;
+                    self.intern(ty, module)?;
+                }
+                Stmt::If {
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    self.intern_stmts(then_body, module)?;
+                    self.intern_stmts(else_body, module)?;
+                }
+                Stmt::While { body, .. } | Stmt::Block(body) => {
+                    self.intern_stmts(body, module)?;
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+    fn intern(&mut self, ty: &Ty, module: &Module) -> R<u32> {
+        let key = format!("{ty:?}");
+        if let Some(id) = self.by_key.get(&key) {
+            return Ok(*id);
+        }
+        let id = self.defs.len() as u32;
+        self.by_key.insert(key, id);
+        self.defs.push(DescDef {
+            kind: 0,
+            a: 0,
+            b: 0,
+            fields: vec![],
+            variants: vec![],
+        });
+        let def = match ty {
+            Ty::Bool => DescDef {
+                kind: 0,
+                a: 0,
+                b: 0,
+                fields: vec![],
+                variants: vec![],
+            },
+            Ty::Int(..) => DescDef {
+                kind: 1,
+                a: 0,
+                b: 0,
+                fields: vec![],
+                variants: vec![],
+            },
+            Ty::Text => DescDef {
+                kind: 2,
+                a: 0,
+                b: 0,
+                fields: vec![],
+                variants: vec![],
+            },
+            Ty::Array(elem) | Ty::Slice(elem) => DescDef {
+                kind: 3,
+                a: self.intern(elem, module)?,
+                b: 0,
+                fields: vec![],
+                variants: vec![],
+            },
+            Ty::Record(name) => {
+                let rec = module
+                    .records
+                    .iter()
+                    .find(|r| &r.name == name)
+                    .ok_or_else(|| format!("codegen: unknown record {name}"))?;
+                let mut fields = vec![];
+                for (_, fty) in &rec.fields {
+                    fields.push(self.intern(fty, module)?);
+                }
+                DescDef {
+                    kind: 4,
+                    a: 0,
+                    b: 0,
+                    fields,
+                    variants: vec![],
+                }
+            }
+            Ty::Enum(name) => {
+                let decl = module
+                    .enums
+                    .iter()
+                    .find(|e| &e.name == name)
+                    .ok_or_else(|| format!("codegen: unknown enum {name}"))?;
+                let mut variants: Vec<Vec<u32>> = vec![];
+                for (_, payload) in &decl.variants {
+                    let mut ids = vec![];
+                    for pty in payload {
+                        ids.push(self.intern(pty, module)?);
+                    }
+                    variants.push(ids);
+                }
+                DescDef {
+                    kind: 5,
+                    a: 0,
+                    b: 0,
+                    fields: vec![],
+                    variants,
+                }
+            }
+            Ty::Option(inner) => DescDef {
+                kind: 6,
+                a: self.intern(inner, module)?,
+                b: 0,
+                fields: vec![],
+                variants: vec![],
+            },
+            Ty::Result(ok, err) => DescDef {
+                kind: 7,
+                a: self.intern(ok, module)?,
+                b: self.intern(err, module)?,
+                fields: vec![],
+                variants: vec![],
+            },
+        };
+        self.defs[id as usize] = def;
+        Ok(id)
+    }
+    fn id(&self, ty: &Ty) -> R<u32> {
+        let key = format!("{ty:?}");
+        self.by_key
+            .get(&key)
+            .copied()
+            .ok_or_else(|| format!("codegen: missing type descriptor for {key}").into())
+    }
+    fn source(&self) -> String {
+        let mut out = String::from("const AXIOM_DESCS: &[AxiomDesc] = &[\n");
+        for def in &self.defs {
+            let fields = def
+                .fields
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            let variants = def
+                .variants
+                .iter()
+                .map(|v| {
+                    format!(
+                        "&[{}]",
+                        v.iter().map(u32::to_string).collect::<Vec<_>>().join(", ")
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            out.push_str(&format!(
+                "    AxiomDesc {{ kind: {}, a: {}, b: {}, fields: &[{fields}], variants: &[{variants}] }},\n",
+                def.kind, def.a, def.b
+            ));
+        }
+        out.push_str("];\n");
+        out
+    }
+}
+
 struct Layout {
     field_index: Map<String, usize>,
     record_fields: Map<String, Vec<(String, Ty)>>,
     enum_variants: Map<String, Vec<(String, Vec<Ty>)>>,
+    proc_modifies: Map<String, Vec<usize>>,
+    descs: DescTable,
 }
 
-fn build_layout(module: &Module) -> Layout {
+fn build_layout(module: &Module) -> R<Layout> {
     let mut field_index = Map::new();
     let mut record_fields = Map::new();
     for rec in &module.records {
@@ -231,11 +488,23 @@ fn build_layout(module: &Module) -> Layout {
     for decl in &module.enums {
         enum_variants.insert(decl.name.clone(), decl.variants.clone());
     }
-    Layout {
+    let mut proc_modifies = Map::new();
+    for p in &module.procs {
+        let indices = p
+            .modifies
+            .iter()
+            .filter_map(|name| p.args.iter().position(|(n, _)| n == name))
+            .collect::<Vec<_>>();
+        proc_modifies.insert(p.name.clone(), indices);
+    }
+    let descs = DescTable::build(module)?;
+    Ok(Layout {
         field_index,
         record_fields,
         enum_variants,
-    }
+        proc_modifies,
+        descs,
+    })
 }
 
 struct Cg<'a> {
@@ -1098,13 +1367,102 @@ fn is_builtin_proc(name: &str) -> bool {
     )
 }
 
+#[derive(Clone)]
+struct LoopCtx {
+    exit_cleanup: Block,
+    next_block: Block,
+}
+
+fn collect_loop_modified(
+    stmts: &[Stmt],
+    types: &Map<String, Ty>,
+    layout: &Layout,
+    vars: &mut BTreeSet<String>,
+    arrays: &mut BTreeSet<String>,
+) {
+    for stmt in stmts {
+        match stmt {
+            Stmt::Assign { name, .. } => {
+                if types.contains_key(name) {
+                    vars.insert(name.clone());
+                }
+            }
+            Stmt::Call { proc, args, mode } => {
+                if let CallMode::Assign { name } = mode
+                    && types.contains_key(name)
+                {
+                    vars.insert(name.clone());
+                }
+                if let Some(indices) = layout.proc_modifies.get(proc) {
+                    for idx in indices {
+                        if let Some(arg) = args.get(*idx)
+                            && arg.1.is_empty()
+                            && types.get(&arg.0).is_some_and(Ty::array)
+                        {
+                            arrays.insert(arg.0.clone());
+                        }
+                    }
+                }
+            }
+            Stmt::IndexAssign { array, .. } => {
+                if types.get(array).is_some_and(Ty::array) {
+                    arrays.insert(array.clone());
+                }
+            }
+            Stmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                collect_loop_modified(then_body, types, layout, vars, arrays);
+                collect_loop_modified(else_body, types, layout, vars, arrays);
+            }
+            Stmt::While { body, .. } | Stmt::Block(body) => {
+                collect_loop_modified(body, types, layout, vars, arrays);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn emit_copy_cycle(
+    b: &mut FunctionBuilder,
+    cg: &mut Cg,
+    vars: &Map<String, Variable>,
+    carried: &[(String, Ty)],
+    arrays: &[(String, Ty)],
+) -> R<()> {
+    for (name, ty) in carried {
+        let Some(var) = vars.get(name) else {
+            continue;
+        };
+        let old = b.use_var(*var);
+        let desc = cg.layout.descs.id(ty)?;
+        let desc_val = b.ins().iconst(I64, desc as i64);
+        let copy = cg.call_rt(b, cg.rt.deep_copy, &[desc_val, old]);
+        b.def_var(*var, copy);
+    }
+    for (name, elem_ty) in arrays {
+        let Some(var) = vars.get(name) else {
+            continue;
+        };
+        let ptr = b.use_var(*var);
+        let desc = cg.layout.descs.id(elem_ty)?;
+        let desc_val = b.ins().iconst(I64, desc as i64);
+        let _ = cg.call_rt(b, cg.rt.array_relocate, &[ptr, desc_val]);
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn emit_proc_stmts(
     b: &mut FunctionBuilder,
     cg: &mut Cg,
     stmts: &[Stmt],
     vars: &mut Map<String, Variable>,
     types: &mut Map<String, Ty>,
-    loops: &mut Vec<(Block, Block)>,
+    loops: &mut Vec<LoopCtx>,
+    ret_desc: Option<u32>,
 ) -> R<bool> {
     let mut terminated = false;
     for stmt in stmts {
@@ -1161,7 +1519,15 @@ fn emit_proc_stmts(
                 } else {
                     b.ins().iconst(I64, 0)
                 };
-                b.ins().return_(&[result]);
+                let desc = if value.is_some() {
+                    ret_desc.map_or(u64::MAX, u64::from)
+                } else {
+                    u64::MAX
+                };
+                let desc_val = b.ins().iconst(I64, desc as i64);
+                let depth = b.ins().iconst(I64, loops.len() as i64);
+                let escaped = cg.call_rt(b, cg.rt.return_escape, &[desc_val, result, depth]);
+                b.ins().return_(&[escaped]);
                 terminated = true;
             }
             Stmt::If {
@@ -1179,16 +1545,30 @@ fn emit_proc_stmts(
                 b.switch_to_block(then_block);
                 let mut then_vars = vars.clone();
                 let mut then_types = types.clone();
-                let then_term =
-                    emit_proc_stmts(b, cg, then_body, &mut then_vars, &mut then_types, loops)?;
+                let then_term = emit_proc_stmts(
+                    b,
+                    cg,
+                    then_body,
+                    &mut then_vars,
+                    &mut then_types,
+                    loops,
+                    ret_desc,
+                )?;
                 if !then_term {
                     b.ins().jump(merge_block, &[]);
                 }
                 b.switch_to_block(else_block);
                 let mut else_vars = vars.clone();
                 let mut else_types = types.clone();
-                let else_term =
-                    emit_proc_stmts(b, cg, else_body, &mut else_vars, &mut else_types, loops)?;
+                let else_term = emit_proc_stmts(
+                    b,
+                    cg,
+                    else_body,
+                    &mut else_vars,
+                    &mut else_types,
+                    loops,
+                    ret_desc,
+                )?;
                 if !else_term {
                     b.ins().jump(merge_block, &[]);
                 }
@@ -1201,42 +1581,97 @@ fn emit_proc_stmts(
             Stmt::While { cond, body, .. } => {
                 let header = b.create_block();
                 let body_block = b.create_block();
+                let next_block = b.create_block();
+                let exit_cleanup = b.create_block();
                 let exit = b.create_block();
+                let _ = cg.call_rt(b, cg.rt.loop_enter, &[]);
                 b.ins().jump(header, &[]);
                 b.switch_to_block(header);
                 let vals = snapshot(b, vars);
                 let c = cg.emit(b, cond, &vals, types)?;
                 let cond = truthy(b, c);
-                b.ins().brif(cond, body_block, &[], exit, &[]);
+                b.ins().brif(cond, body_block, &[], exit_cleanup, &[]);
+                let mut modified_vars = BTreeSet::new();
+                let mut modified_arrays = BTreeSet::new();
+                collect_loop_modified(
+                    body,
+                    types,
+                    cg.layout,
+                    &mut modified_vars,
+                    &mut modified_arrays,
+                );
+                let mut carried: Vec<(String, Ty)> = modified_vars
+                    .into_iter()
+                    .filter_map(|name| types.get(&name).cloned().map(|ty| (name, ty)))
+                    .collect();
+                carried.sort_by(|a, b| a.0.cmp(&b.0));
+                let mut arrays: Vec<(String, Ty)> = modified_arrays
+                    .into_iter()
+                    .filter_map(|name| match types.get(&name) {
+                        Some(Ty::Array(elem)) => Some((name, (**elem).clone())),
+                        _ => None,
+                    })
+                    .collect();
+                arrays.sort_by(|a, b| a.0.cmp(&b.0));
                 b.switch_to_block(body_block);
                 let mut body_vars = vars.clone();
                 let mut body_types = types.clone();
-                loops.push((header, exit));
-                let body_term =
-                    emit_proc_stmts(b, cg, body, &mut body_vars, &mut body_types, loops)?;
+                loops.push(LoopCtx {
+                    exit_cleanup,
+                    next_block,
+                });
+                let body_term = emit_proc_stmts(
+                    b,
+                    cg,
+                    body,
+                    &mut body_vars,
+                    &mut body_types,
+                    loops,
+                    ret_desc,
+                )?;
                 loops.pop();
                 if !body_term {
-                    b.ins().jump(header, &[]);
+                    b.ins().jump(next_block, &[]);
                 }
+                b.switch_to_block(next_block);
+                let _ = cg.call_rt(b, cg.rt.loop_iter_begin, &[]);
+                emit_copy_cycle(b, cg, vars, &carried, &arrays)?;
+                let _ = cg.call_rt(b, cg.rt.loop_iter_commit, &[]);
+                b.ins().jump(header, &[]);
+                b.switch_to_block(exit_cleanup);
+                let _ = cg.call_rt(b, cg.rt.loop_exit_begin, &[]);
+                emit_copy_cycle(b, cg, vars, &carried, &arrays)?;
+                let _ = cg.call_rt(b, cg.rt.loop_exit_commit, &[]);
+                b.ins().jump(exit, &[]);
                 b.switch_to_block(exit);
             }
             Stmt::Block(body) => {
                 let mut block_vars = vars.clone();
                 let mut block_types = types.clone();
-                let block_term =
-                    emit_proc_stmts(b, cg, body, &mut block_vars, &mut block_types, loops)?;
+                let block_term = emit_proc_stmts(
+                    b,
+                    cg,
+                    body,
+                    &mut block_vars,
+                    &mut block_types,
+                    loops,
+                    ret_desc,
+                )?;
                 if block_term {
                     terminated = true;
                 }
             }
             Stmt::Break => {
-                let (_, exit) = *loops.last().ok_or("codegen: break outside loop")?;
-                b.ins().jump(exit, &[]);
+                let ctx = loops.last().cloned().ok_or("codegen: break outside loop")?;
+                b.ins().jump(ctx.exit_cleanup, &[]);
                 terminated = true;
             }
             Stmt::Continue => {
-                let (header, _) = *loops.last().ok_or("codegen: continue outside loop")?;
-                b.ins().jump(header, &[]);
+                let ctx = loops
+                    .last()
+                    .cloned()
+                    .ok_or("codegen: continue outside loop")?;
+                b.ins().jump(ctx.next_block, &[]);
                 terminated = true;
             }
             Stmt::Call { proc, args, mode } => {
@@ -1321,6 +1756,7 @@ fn define_proc_function(
             vars.insert(name.clone(), var);
             types.insert(name.clone(), ty.clone());
         }
+        let ret_desc = p.out.as_ref().map(|ty| layout.descs.id(ty)).transpose()?;
         let terminated = {
             let mut cg = Cg {
                 module,
@@ -1330,8 +1766,10 @@ fn define_proc_function(
                 literals,
                 layout,
             };
-            let mut loops = vec![];
-            emit_proc_stmts(&mut b, &mut cg, &p.body, &mut vars, &mut types, &mut loops)?
+            let mut loops: Vec<LoopCtx> = vec![];
+            emit_proc_stmts(
+                &mut b, &mut cg, &p.body, &mut vars, &mut types, &mut loops, ret_desc,
+            )?
         };
         if !terminated {
             let zero = b.ins().iconst(I64, 0);
@@ -1477,6 +1915,7 @@ struct EntryMeta {
     param_bounds: Vec<(String, String)>,
     result_kind: u8,
     text_literals: Vec<String>,
+    desc_source: String,
 }
 
 fn collect_text_literals_expr(x: &E, out: &mut Vec<String>) {
@@ -1645,7 +2084,7 @@ fn emit_object(module_src: &Module, entry: EntryTarget<'_>) -> R<(Vec<u8>, Entry
     let entry_id = module
         .declare_function("axiom_entry", Linkage::Export, &entry_sig)
         .map_err(|e| format!("codegen: {e}"))?;
-    let layout = build_layout(module_src);
+    let layout = build_layout(module_src)?;
     for f in &module_src.funs {
         define_function(
             &mut module,
@@ -1712,6 +2151,7 @@ fn emit_object(module_src: &Module, entry: EntryTarget<'_>) -> R<(Vec<u8>, Entry
             .collect(),
         result_kind: result_kind(entry.out()),
         text_literals,
+        desc_source: layout.descs.source(),
     };
     let product = module.finish();
     let bytes = product
@@ -1774,8 +2214,9 @@ pub(super) fn compile(module: &Module, out: &str) -> R<String> {
             .collect::<Vec<_>>()
             .join(", ");
         let source = format!(
-            "const PARAM_KINDS: &[u8] = &[{kinds}];\nconst PARAM_BOUNDS: &[(&str, &str)] = &[{bounds}];\nconst RESULT_KIND: u8 = {};\nconst TEXT_LITERALS: &[&str] = &[{literals}];\n{}",
+            "const PARAM_KINDS: &[u8] = &[{kinds}];\nconst PARAM_BOUNDS: &[(&str, &str)] = &[{bounds}];\nconst RESULT_KIND: u8 = {};\nconst TEXT_LITERALS: &[&str] = &[{literals}];\n{}\n{}",
             meta.result_kind,
+            meta.desc_source,
             include_str!("runtime_main.rs")
         );
         std::fs::write(&source_path, source)
