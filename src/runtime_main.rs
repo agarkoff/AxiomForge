@@ -2,6 +2,7 @@
 // generated wrapper by rustc; native functions are emitted separately by
 // Cranelift and linked from an object file.
 use std::cmp::Ordering;
+use std::io::{BufRead, Write};
 
 const BASE: u64 = 1_000_000_000;
 const MAX_LIMBS: usize = 2192;
@@ -568,6 +569,208 @@ pub extern "C" fn axiom_alloc(bytes: u64) -> u64 {
     ptr as u64
 }
 
+fn make_text(text: String) -> u64 {
+    Box::into_raw(Box::new(text)) as u64
+}
+fn text_ref(ptr: u64) -> &'static str {
+    if ptr == 0 {
+        fault("invalid text value");
+    }
+    unsafe { (*(ptr as *const String)).as_str() }
+}
+fn encode_count(n: usize) -> u64 {
+    if n <= SMALL_MAX as usize {
+        encode_small(n as i64)
+    } else {
+        let big = Big::parse(&n.to_string()).unwrap_or_else(|_| fault("text length too large"));
+        encode_big(big)
+    }
+}
+fn make_tagged(tag: u64, payload: u64) -> u64 {
+    let mut words = vec![tag, payload];
+    let ptr = words.as_mut_ptr();
+    std::mem::forget(words);
+    ptr as u64
+}
+fn int_text(value: u64) -> String {
+    if is_small(value) {
+        decode_small(value).to_string()
+    } else if value == 0 {
+        "0".into()
+    } else {
+        decode(value).text()
+    }
+}
+fn write_stdout(bytes: &[u8]) {
+    let mut out = std::io::stdout().lock();
+    if out.write_all(bytes).is_err() || out.flush().is_err() {
+        fault("stdout write failed");
+    }
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_text_literal(id: u64) -> u64 {
+    let text = TEXT_LITERALS
+        .get(id as usize)
+        .copied()
+        .unwrap_or_else(|| fault("invalid text literal id"));
+    make_text(text.to_string())
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_text_len(ptr: u64) -> u64 {
+    encode_count(text_ref(ptr).chars().count())
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_text_slice(ptr: u64, lo: u64, hi: u64) -> u64 {
+    let lower = decode_index(lo);
+    let upper = decode_index(hi);
+    let chars: Vec<char> = text_ref(ptr).chars().collect();
+    if lower > upper || upper > chars.len() {
+        fault("text slice out of bounds");
+    }
+    make_text(chars[lower..upper].iter().collect())
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_text_eq(a: u64, b: u64) -> u64 {
+    bool_value(text_ref(a) == text_ref(b))
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_text_ne(a: u64, b: u64) -> u64 {
+    bool_value(text_ref(a) != text_ref(b))
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_text_lt(a: u64, b: u64) -> u64 {
+    bool_value(text_ref(a) < text_ref(b))
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_text_le(a: u64, b: u64) -> u64 {
+    bool_value(text_ref(a) <= text_ref(b))
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_text_gt(a: u64, b: u64) -> u64 {
+    bool_value(text_ref(a) > text_ref(b))
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_text_ge(a: u64, b: u64) -> u64 {
+    bool_value(text_ref(a) >= text_ref(b))
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_text_concat(a: u64, b: u64) -> u64 {
+    make_text(format!("{}{}", text_ref(a), text_ref(b)))
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_text_starts_with(a: u64, b: u64) -> u64 {
+    bool_value(text_ref(a).starts_with(text_ref(b)))
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_text_trim(ptr: u64) -> u64 {
+    make_text(text_ref(ptr).trim().to_string())
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_parse_int(ptr: u64) -> u64 {
+    match Big::parse(text_ref(ptr)) {
+        Ok(value) => make_tagged(0, encode_big(value)),
+        Err(message) => make_tagged(1, make_text(message.to_string())),
+    }
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_parse_bool(ptr: u64) -> u64 {
+    match text_ref(ptr) {
+        "true" => make_tagged(0, 1),
+        "false" => make_tagged(0, 0),
+        _ => make_tagged(1, make_text("expected true or false".into())),
+    }
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_int_to_text(value: u64) -> u64 {
+    make_text(int_text(value))
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_read_line(_unused: u64) -> u64 {
+    let stdin = std::io::stdin();
+    let mut lock = stdin.lock();
+    let mut line = String::new();
+    match lock.read_line(&mut line) {
+        Ok(0) => axiom_make_none(0),
+        Ok(_) => {
+            if let Some(stripped) = line.strip_suffix('\n') {
+                line = stripped.to_string();
+            }
+            if let Some(stripped) = line.strip_suffix('\r') {
+                line = stripped.to_string();
+            }
+            axiom_make_some(make_text(line))
+        }
+        Err(_) => fault("stdin read failed"),
+    }
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_print_text(ptr: u64) -> u64 {
+    write_stdout(text_ref(ptr).as_bytes());
+    0
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_println_text(ptr: u64) -> u64 {
+    let mut bytes = text_ref(ptr).as_bytes().to_vec();
+    bytes.push(b'\n');
+    write_stdout(&bytes);
+    0
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_println_int(value: u64) -> u64 {
+    let mut bytes = int_text(value).into_bytes();
+    bytes.push(b'\n');
+    write_stdout(&bytes);
+    0
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_println_bool(value: u64) -> u64 {
+    write_stdout(if value == 0 { b"false\n" } else { b"true\n" });
+    0
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_read_file(path: u64) -> u64 {
+    match std::fs::read_to_string(text_ref(path)) {
+        Ok(text) => make_text(text),
+        Err(_) => fault("cannot read file"),
+    }
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_write_file(path: u64, content: u64) -> u64 {
+    if std::fs::write(text_ref(path), text_ref(content).as_bytes()).is_err() {
+        fault("cannot write file");
+    }
+    0
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_array_slice(ptr: u64, lo: u64, hi: u64) -> u64 {
+    let arr = array_ref(ptr);
+    let lower = decode_index(lo);
+    let upper = decode_index(hi);
+    if lower > upper || upper > arr.len as usize {
+        fault("array slice out of bounds");
+    }
+    let values = unsafe {
+        std::slice::from_raw_parts(arr.data, arr.len as usize)[lower..upper].to_vec()
+    };
+    make_array(values)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_make_some(value: u64) -> u64 {
+    make_tagged(1, value)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_make_none(_unused: u64) -> u64 {
+    make_tagged(0, 0)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_make_ok(value: u64) -> u64 {
+    make_tagged(0, value)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_make_err(value: u64) -> u64 {
+    make_tagged(1, value)
+}
+
 fn parse_array_int(text: &str, min: &str, max: &str) -> Result<u64, (i32, String)> {
     let inner = text
         .strip_prefix('[')
@@ -651,6 +854,7 @@ fn run() -> Result<(), (i32, String)> {
             },
             2 => values.push(parse_array_int(text, min, max)?),
             3 => values.push(parse_array_bool(text)?),
+            4 => values.push(make_text(text.clone())),
             _ => {
                 let value =
                     Big::parse(text).map_err(|e| (2, format!("invalid integer {text:?}: {e}")))?;
@@ -673,6 +877,7 @@ fn run() -> Result<(), (i32, String)> {
             1 => println!("true"),
             _ => return Err((4, "invalid boolean result".into())),
         },
+        4 => println!("{}", text_ref(out)),
         _ if is_small(out) => println!("{}", decode_small(out)),
         _ if out == 0 => return Err((4, "invalid integer result".into())),
         _ => {

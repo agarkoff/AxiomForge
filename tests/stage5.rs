@@ -530,16 +530,6 @@ entry proc test_case(x: Integer) -> Integer
             "record invariant must be Bool",
         ),
         (
-            "field_bool",
-            "record A { flag: Bool }\nentry fn f() -> Integer\n    ensure result == 0\n    body 0\n",
-            "field flag must be Integer in this slice",
-        ),
-        (
-            "payload_bool",
-            "enum E { Flag(Bool) }\nentry fn f() -> Integer\n    ensure result == 0\n    body 0\n",
-            "payload of Flag must be Integer in this slice",
-        ),
-        (
             "duplicate_field_across_records",
             "record A { value: Integer }\nrecord B { value: Integer }\nentry fn f() -> Integer\n    ensure result == 0\n    body 0\n",
             "duplicate field name value across records",

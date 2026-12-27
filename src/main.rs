@@ -10,9 +10,13 @@ mod derive;
 enum Ty {
     Bool,
     Int(Option<N>, Option<N>),
+    Text,
     Array(Box<Ty>),
+    Slice(Box<Ty>),
     Record(String),
     Enum(String),
+    Option(Box<Ty>),
+    Result(Box<Ty>, Box<Ty>),
 }
 impl Ty {
     fn range(&self) -> (Option<N>, Option<N>) {
@@ -60,6 +64,20 @@ impl std::fmt::Display for E {
             "forall_u" => write!(f, "(forall {}: Integer :: {})", a[0], a[1]),
             "exists_u" => write!(f, "(exists {}: Integer :: {})", a[0], a[1]),
             "field" => write!(f, "({}.{})", a[0], a[1]),
+            "text_lit" => write!(f, "{:?}", a[0].0),
+            "option_none" => write!(f, "None"),
+            "some" => write!(f, "Some({})", a[0]),
+            "ok" => write!(f, "Ok({})", a[0]),
+            "err" => write!(f, "Err({})", a[0]),
+            "record_update" => {
+                let base = &a[0];
+                let fields = a[1..]
+                    .chunks(2)
+                    .map(|pair| format!("{}: {}", pair[0], pair[1]))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                write!(f, "({base} {{ {fields} }})")
+            }
             s if s.starts_with("record_new:") => {
                 let name = &s["record_new:".len()..];
                 let fields = a
@@ -185,6 +203,7 @@ struct Proc {
     decreases: Option<E>,
     reads: Vec<String>,
     modifies: Vec<String>,
+    effects: Vec<String>,
     body: Vec<Stmt>,
     entry: bool,
 }
@@ -241,7 +260,7 @@ impl Parser {
     }
     fn name(&mut self) -> R<String> {
         let s = self.pop()?;
-        if !ident(&s)||"fn proc type entry Array Integer Bool true false if then else not and or in result require requires ensure ensures body var let while invariant decreases assert return reads modifies forall exists old length call break continue record enum match".split_whitespace().any(|w|w==s){return Err(format!("invalid name {s}").into())}
+        if !ident(&s)||"fn proc type entry Array Integer Bool Text String Slice Option Result true false if then else not and or in result require requires ensure ensures body var let while invariant decreases assert return reads modifies effects forall exists old length call break continue record enum match".split_whitespace().any(|w|w==s){return Err(format!("invalid name {s}").into())}
         Ok(s)
     }
     fn bound(&mut self) -> R<N> {
@@ -273,14 +292,38 @@ impl Parser {
                 Ok(Ty::Int(l, h))
             }
             "Integer" => Ok(Ty::Int(None, None)),
+            "Text" | "String" => Ok(Ty::Text),
             "Array" => {
                 self.need("<")?;
                 let inner = self.ty()?;
                 self.need(">")?;
-                if !matches!(inner, Ty::Bool | Ty::Int(..)) {
-                    return Err("array element must be Bool or Integer".into());
+                if matches!(inner, Ty::Slice(_)) {
+                    return Err("array element cannot be a Slice".into());
                 }
                 Ok(Ty::Array(Box::new(inner)))
+            }
+            "Slice" => {
+                self.need("<")?;
+                let inner = self.ty()?;
+                self.need(">")?;
+                if matches!(inner, Ty::Slice(_)) {
+                    return Err("slice element cannot be a Slice".into());
+                }
+                Ok(Ty::Slice(Box::new(inner)))
+            }
+            "Option" => {
+                self.need("<")?;
+                let inner = self.ty()?;
+                self.need(">")?;
+                Ok(Ty::Option(Box::new(inner)))
+            }
+            "Result" => {
+                self.need("<")?;
+                let ok = self.ty()?;
+                self.need(",")?;
+                let err = self.ty()?;
+                self.need(">")?;
+                Ok(Ty::Result(Box::new(ok), Box::new(err)))
             }
             _ => self
                 .types
@@ -340,6 +383,37 @@ impl Parser {
         }
         let next = self.t.get(self.i + 1).map(String::as_str).unwrap_or("");
         self.t.get(self.i + 2).map(String::as_str) == Some(":") || next == "}"
+    }
+    fn record_update_ahead(&self) -> bool {
+        if self.peek() != "{" {
+            return false;
+        }
+        let next = self.t.get(self.i + 1).map(String::as_str).unwrap_or("");
+        ident(next) && self.t.get(self.i + 2).map(String::as_str) == Some(":")
+    }
+    fn is_record_type(&self, name: &str) -> bool {
+        matches!(self.types.get(name), Some(Ty::Record(_)))
+    }
+    fn parse_record_update(&mut self, base: E) -> R<E> {
+        self.need("{")?;
+        let mut args = vec![base];
+        if !self.take("}") {
+            loop {
+                let field = self.name()?;
+                self.need(":")?;
+                let value = self.expr(0)?;
+                args.push(leaf(&field));
+                args.push(value);
+                if self.take("}") {
+                    break;
+                }
+                self.need(",")?;
+                if self.take("}") {
+                    break;
+                }
+            }
+        }
+        Ok(e("record_update", args))
     }
     fn parse_expr_list(&mut self) -> R<Vec<E>> {
         self.need("(")?;
@@ -428,34 +502,69 @@ impl Parser {
         }
         Ok(e(&format!("@{name}"), a))
     }
-    fn expr_inner(&mut self, min: u8) -> R<E> {
-        let s = self.pop()?;
-        let mut x = match s.as_str() {
+    fn parse_if_expr(&mut self) -> R<E> {
+        let c = self.expr(0)?;
+        self.need("then")?;
+        let a = self.expr(0)?;
+        self.need("else")?;
+        Ok(e("if", vec![c, a, self.expr(0)?]))
+    }
+    fn parse_builtin_constructor(&mut self, s: &str) -> R<E> {
+        let mut args = vec![];
+        if !self.take(")") {
+            loop {
+                args.push(self.expr(0)?);
+                if self.take(")") {
+                    break;
+                }
+                self.need(",")?;
+            }
+        }
+        if args.len() != 1 {
+            return Err(format!("{s} expects one argument").into());
+        }
+        Ok(e(
+            match s {
+                "Some" => "some",
+                "Ok" => "ok",
+                _ => "err",
+            },
+            args,
+        ))
+    }
+    fn parse_primary(&mut self, s: &str) -> R<E> {
+        if let Some(text) = s.strip_prefix('\u{1}') {
+            return Ok(e("text_lit", vec![leaf(text)]));
+        }
+        match s {
             "(" => {
                 let v = self.expr(0)?;
                 self.need(")")?;
-                v
+                Ok(v)
             }
-            "if" => {
-                let c = self.expr(0)?;
-                self.need("then")?;
-                let a = self.expr(0)?;
-                self.need("else")?;
-                e("if", vec![c, a, self.expr(0)?])
+            "if" => self.parse_if_expr(),
+            "forall" | "exists" => self.parse_quantifier(s),
+            "match" => self.parse_match_expr(),
+            "None" => Ok(e("option_none", vec![])),
+            "Some" | "Ok" | "Err" if self.take("(") => self.parse_builtin_constructor(s),
+            "-" | "not" => Ok(e(if s == "-" { "neg" } else { "not" }, vec![self.expr(6)?])),
+            _ if s == "Some" || s == "Ok" || s == "Err" => {
+                Err(format!("{s} expects one argument").into())
             }
-            "forall" | "exists" => self.parse_quantifier(&s)?,
-            "match" => self.parse_match_expr()?,
-            "-" | "not" => e(if s == "-" { "neg" } else { "not" }, vec![self.expr(6)?]),
-            _ if ident(&s) && self.peek() == "::" => self.parse_enum_new(&s)?,
-            _ if ident(&s) && self.record_literal_ahead() => self.parse_record_new(&s)?,
-            _ if ident(&s) && self.take("(") => self.parse_call_expr(&s)?,
-            _ if ident(&s) => leaf(&s),
+            _ if ident(s) && self.peek() == "::" => self.parse_enum_new(s),
+            _ if ident(s) && self.is_record_type(s) && self.record_literal_ahead() => {
+                self.parse_record_new(s)
+            }
+            _ if ident(s) && self.take("(") => self.parse_call_expr(s),
+            _ if ident(s) => Ok(leaf(s)),
             _ if s.parse::<N>().is_ok() => {
                 budget::integer(&s.parse::<N>().unwrap())?;
-                leaf(&s)
+                Ok(leaf(s))
             }
-            _ => return Err(format!("bad expression {s}").into()),
-        };
+            _ => Err(format!("bad expression {s}").into()),
+        }
+    }
+    fn parse_postfix(&mut self, mut x: E) -> R<E> {
         loop {
             if self.take("[") {
                 let idx = self.expr(0)?;
@@ -466,10 +575,16 @@ impl Parser {
                 let field = self.name()?;
                 budget::charge(&x)?;
                 x = e("field", vec![x, leaf(&field)]);
+            } else if self.record_update_ahead() {
+                budget::charge(&x)?;
+                x = self.parse_record_update(x)?;
             } else {
                 break;
             }
         }
+        Ok(x)
+    }
+    fn parse_binary(&mut self, mut x: E, min: u8) -> R<E> {
         loop {
             let prec = match self.peek() {
                 "==>" => 0,
@@ -502,6 +617,12 @@ impl Parser {
             }
         }
         Ok(x)
+    }
+    fn expr_inner(&mut self, min: u8) -> R<E> {
+        let s = self.pop()?;
+        let x = self.parse_primary(&s)?;
+        let x = self.parse_postfix(x)?;
+        self.parse_binary(x, min)
     }
     fn parse_names(&mut self, out: &mut Vec<String>) -> R<()> {
         loop {
@@ -699,6 +820,7 @@ impl Parser {
                 {
                     return Err(format!("duplicate {name}").into());
                 }
+                self.types.insert(name.clone(), Ty::Record(name.clone()));
                 self.need("{")?;
                 let mut fields: Vec<(String, Ty)> = vec![];
                 let mut invariants = vec![];
@@ -833,6 +955,7 @@ impl Parser {
                 let mut decreases = None;
                 let mut reads = vec![];
                 let mut modifies = vec![];
+                let mut effects = vec![];
                 loop {
                     if self.take("require") || self.take("requires") {
                         p = both(p, self.expr(0)?);
@@ -846,6 +969,8 @@ impl Parser {
                         self.parse_names(&mut reads)?;
                     } else if self.take("modifies") {
                         self.parse_names(&mut modifies)?;
+                    } else if self.take("effects") {
+                        self.parse_names(&mut effects)?;
                     } else {
                         break;
                     }
@@ -865,6 +990,7 @@ impl Parser {
                     decreases,
                     reads,
                     modifies,
+                    effects,
                     body,
                     entry: is_entry,
                 });
@@ -918,29 +1044,78 @@ fn ident(s: &str) -> bool {
 fn parse_module(src: &str) -> R<Module> {
     budget::source(src.len())?;
     let mut t = vec![];
-    for line in src.lines() {
-        let mut s = line.split("//").next().unwrap().trim();
-        while !s.is_empty() {
-            budget::tick()?;
-            let n = if ident(s) {
-                s.bytes()
-                    .take_while(|c| c.is_ascii_alphanumeric() || *c == b'_')
-                    .count()
-            } else if s.as_bytes()[0].is_ascii_digit() {
-                s.bytes().take_while(u8::is_ascii_digit).count()
-            } else if let Some(op) = ["==>", "=>", "->", "..", "==", "!=", "<=", ">=", ":=", "::"]
-                .iter()
-                .find(|p| s.starts_with(**p))
-            {
-                op.len()
-            } else if "()[]{},:=<>+-*/%;.".contains(s.chars().next().unwrap()) {
-                1
-            } else {
-                return Err(format!("unexpected token {s}").into());
-            };
-            t.push(s[..n].to_string());
-            s = s[n..].trim_start()
+    let mut i = 0usize;
+    while i < src.len() {
+        let rest = &src[i..];
+        let c = rest.chars().next().ok_or("unexpected token")?;
+        if c.is_whitespace() {
+            i += c.len_utf8();
+            continue;
         }
+        if rest.starts_with("//") {
+            match rest.find('\n') {
+                Some(pos) => i += pos + 1,
+                None => break,
+            }
+            continue;
+        }
+        if c == '"' {
+            let mut j = 1usize;
+            let mut text = String::new();
+            let mut closed = false;
+            while j < rest.len() {
+                let ch = rest[j..].chars().next().ok_or("unterminated string")?;
+                j += ch.len_utf8();
+                if ch == '"' {
+                    closed = true;
+                    break;
+                }
+                if ch == '\\' {
+                    let esc = rest[j..]
+                        .chars()
+                        .next()
+                        .ok_or("unterminated string escape")?;
+                    j += esc.len_utf8();
+                    text.push(match esc {
+                        'n' => '\n',
+                        'r' => '\r',
+                        't' => '\t',
+                        '"' => '"',
+                        '\\' => '\\',
+                        '0' => '\0',
+                        other => return Err(format!("unknown escape \\{other}").into()),
+                    });
+                } else {
+                    text.push(ch);
+                }
+            }
+            if !closed {
+                return Err("unterminated string literal".into());
+            }
+            budget::tick()?;
+            t.push(format!("\u{1}{text}"));
+            i += j;
+            continue;
+        }
+        budget::tick()?;
+        let n = if ident(rest) {
+            rest.bytes()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == b'_')
+                .count()
+        } else if c.is_ascii_digit() {
+            rest.bytes().take_while(u8::is_ascii_digit).count()
+        } else if let Some(op) = ["==>", "=>", "->", "..", "==", "!=", "<=", ">=", ":=", "::"]
+            .iter()
+            .find(|p| rest.starts_with(**p))
+        {
+            op.len()
+        } else if "()[]{},:=<>+-*/%;.".contains(c) {
+            c.len_utf8()
+        } else {
+            return Err(format!("unexpected token {rest}").into());
+        };
+        t.push(rest[..n].to_string());
+        i += n;
     }
     let mut p = Parser {
         t,
@@ -1667,24 +1842,32 @@ fn compile_from_artifact(options: &Options, artifact: &str) -> R<()> {
     let source = read_source(&options.path, source_limit)?;
     budget::source(source.len())?;
     let mut module = parse_module(&source)?;
-    let mut bodies: Map<String, String> = Map::new();
-    for line in artifact.lines() {
-        if line.is_empty() {
-            continue;
+    if imp::is_legacy_module(&module) {
+        let mut bodies: Map<String, String> = Map::new();
+        for line in artifact.lines() {
+            if line.is_empty() {
+                continue;
+            }
+            let (name, expr) = line.split_once('\t').ok_or("invalid verified artifact")?;
+            if bodies.insert(name.to_string(), expr.to_string()).is_some() {
+                return Err("duplicate verified body".into());
+            }
         }
-        let (name, expr) = line.split_once('\t').ok_or("invalid verified artifact")?;
-        if bodies.insert(name.to_string(), expr.to_string()).is_some() {
-            return Err("duplicate verified body".into());
+        for f in &mut module.funs {
+            let expr = bodies
+                .remove(&f.name)
+                .ok_or_else(|| format!("missing verified body for {}", f.name))?;
+            f.body = Some(parse_body_text(&expr)?);
         }
-    }
-    for f in &mut module.funs {
-        let expr = bodies
-            .remove(&f.name)
-            .ok_or_else(|| format!("missing verified body for {}", f.name))?;
-        f.body = Some(parse_body_text(&expr)?);
-    }
-    if !bodies.is_empty() {
-        return Err("unexpected verified artifact entries".into());
+        if !bodies.is_empty() {
+            return Err("unexpected verified artifact entries".into());
+        }
+    } else {
+        for f in &module.funs {
+            if f.body.is_none() {
+                return Err(format!("missing body for {}", f.name).into());
+            }
+        }
     }
     let out = options
         .out

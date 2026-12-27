@@ -7,13 +7,34 @@ use std::io::Write;
 use std::process::{Command, Stdio};
 
 fn is_legacy_ty(t: &Ty) -> bool {
-    !t.array() && !matches!(t, Ty::Record(_) | Ty::Enum(_))
+    matches!(t, Ty::Bool | Ty::Int(..))
 }
 
 fn has_new_ops(x: &E) -> bool {
     matches!(
         x.0.as_str(),
-        "index" | "forall_b" | "exists_b" | "@old" | "@length" | "field" | "match"
+        "index"
+            | "forall_b"
+            | "exists_b"
+            | "forall_u"
+            | "exists_u"
+            | "@old"
+            | "@length"
+            | "@slice"
+            | "@starts_with"
+            | "@parse_int"
+            | "@parse_bool"
+            | "@int_to_text"
+            | "@trim"
+            | "@concat"
+            | "field"
+            | "match"
+            | "text_lit"
+            | "option_none"
+            | "some"
+            | "ok"
+            | "err"
+            | "record_update"
     ) || x.0.starts_with("record_new:")
         || x.0.starts_with("enum_new:")
         || x.1.iter().any(has_new_ops)
@@ -37,15 +58,73 @@ fn kind_compatible(actual: &Ty, expected: &Ty) -> bool {
     match (actual, expected) {
         (Ty::Bool, Ty::Bool) => true,
         (Ty::Int(..), Ty::Int(..)) => true,
+        (Ty::Text, Ty::Text) => true,
         (Ty::Array(a), Ty::Array(b)) => kind_compatible(a, b),
+        (Ty::Slice(a), Ty::Slice(b)) => kind_compatible(a, b),
         (Ty::Record(a), Ty::Record(b)) => a == b,
         (Ty::Enum(a), Ty::Enum(b)) => a == b,
+        (Ty::Option(a), Ty::Option(b)) => kind_compatible(a, b),
+        (Ty::Result(a, b), Ty::Result(c, d)) => kind_compatible(a, c) && kind_compatible(b, d),
         _ => false,
+    }
+}
+
+fn join_types(a: &Ty, b: &Ty) -> Option<Ty> {
+    match (a, b) {
+        (Ty::Bool, Ty::Bool) => Some(Ty::Bool),
+        (Ty::Int(..), Ty::Int(..)) => Some(int_ty()),
+        (Ty::Text, Ty::Text) => Some(Ty::Text),
+        (Ty::Array(x), Ty::Array(y)) => join_types(x, y).map(|t| Ty::Array(Box::new(t))),
+        (Ty::Slice(x), Ty::Slice(y)) => join_types(x, y).map(|t| Ty::Slice(Box::new(t))),
+        (Ty::Record(x), Ty::Record(y)) if x == y => Some(Ty::Record(x.clone())),
+        (Ty::Enum(x), Ty::Enum(y)) if x == y => Some(Ty::Enum(x.clone())),
+        (Ty::Option(x), Ty::Option(y)) => join_types(x, y).map(|t| Ty::Option(Box::new(t))),
+        (Ty::Result(a, b), Ty::Result(c, d)) => Some(Ty::Result(
+            Box::new(join_types(a, c)?),
+            Box::new(join_types(b, d)?),
+        )),
+        _ => None,
     }
 }
 
 fn int_ty() -> Ty {
     Ty::Int(None, None)
+}
+
+fn builtin_proc(name: &str) -> Option<(Vec<Ty>, Option<Ty>, Option<&'static str>)> {
+    let int = int_ty();
+    match name {
+        "read_line" => Some((
+            vec![],
+            Some(Ty::Option(Box::new(Ty::Text))),
+            Some("console"),
+        )),
+        "print" | "println" => Some((vec![Ty::Text], None, Some("console"))),
+        "println_int" => Some((vec![int], None, Some("console"))),
+        "println_bool" => Some((vec![Ty::Bool], None, Some("console"))),
+        "read_file" => Some((vec![Ty::Text], Some(Ty::Text), Some("file"))),
+        "write_file" => Some((vec![Ty::Text, Ty::Text], None, Some("file"))),
+        _ => None,
+    }
+}
+
+fn enum_variants(ty: &Ty, ctx: &TypeCtx) -> R<Vec<(String, Vec<Ty>)>> {
+    match ty {
+        Ty::Enum(name) => ctx
+            .enums
+            .get(name)
+            .map(|d| d.variants.clone())
+            .ok_or_else(|| format!("unknown enum {name}").into()),
+        Ty::Option(inner) => Ok(vec![
+            ("Some".into(), vec![(**inner).clone()]),
+            ("None".into(), vec![]),
+        ]),
+        Ty::Result(ok, err) => Ok(vec![
+            ("Ok".into(), vec![(**ok).clone()]),
+            ("Err".into(), vec![(**err).clone()]),
+        ]),
+        _ => Err("match expects an enum value".into()),
+    }
 }
 
 struct TypeCtx<'a> {
@@ -61,9 +140,68 @@ fn check_expr(
     bound: &Map<String, Ty>,
     allow_old: bool,
     allow_unbounded: bool,
+    expected: Option<&Ty>,
 ) -> R<Ty> {
     budget::tick()?;
     let op = x.0.as_str();
+    if op == "text_lit" {
+        if x.1.len() != 1 || !x.1[0].1.is_empty() {
+            return Err("malformed text literal".into());
+        }
+        return Ok(Ty::Text);
+    }
+    if op == "option_none" {
+        if x.1.is_empty()
+            && let Some(Ty::Option(_)) = expected
+        {
+            return Ok(expected.cloned().ok_or("missing Option type")?);
+        }
+        return Err("Option type annotation required for None".into());
+    }
+    if op == "some" && x.1.len() == 1 {
+        if x.1.len() != 1 {
+            return Err("Some expects one argument".into());
+        }
+        if let Some(Ty::Option(inner)) = expected {
+            let actual = check_expr(
+                &x.1[0],
+                env,
+                ctx,
+                bound,
+                allow_old,
+                allow_unbounded,
+                Some(inner),
+            )?;
+            if !kind_compatible(&actual, inner) {
+                return Err("type mismatch in Some".into());
+            }
+            return Ok(Ty::Option(inner.clone()));
+        }
+        let actual = check_expr(&x.1[0], env, ctx, bound, allow_old, allow_unbounded, None)?;
+        return Ok(Ty::Option(Box::new(actual)));
+    }
+    if (op == "ok" || op == "err") && x.1.len() == 1 {
+        let Some(Ty::Result(ok_ty, err_ty)) = expected else {
+            return Err(format!("{op} requires Result type context").into());
+        };
+        if x.1.len() != 1 {
+            return Err(format!("{op} expects one argument").into());
+        }
+        let param = if op == "ok" { ok_ty } else { err_ty };
+        let actual = check_expr(
+            &x.1[0],
+            env,
+            ctx,
+            bound,
+            allow_old,
+            allow_unbounded,
+            Some(param),
+        )?;
+        if !kind_compatible(&actual, param) {
+            return Err(format!("type mismatch in {op}").into());
+        }
+        return Ok(expected.cloned().ok_or("missing Result type")?);
+    }
     if x.1.is_empty() && !op.starts_with("record_new:") && !op.starts_with("enum_new:") {
         if matches!(op, "true" | "false") {
             return Ok(Ty::Bool);
@@ -79,8 +217,10 @@ fn check_expr(
         }
         return Err(format!("unknown name {op}").into());
     }
-    let arg =
-        |i: usize| -> R<Ty> { check_expr(&x.1[i], env, ctx, bound, allow_old, allow_unbounded) };
+    let check_arg = |i: usize, exp: Option<&Ty>| -> R<Ty> {
+        check_expr(&x.1[i], env, ctx, bound, allow_old, allow_unbounded, exp)
+    };
+    let arg = |i: usize| -> R<Ty> { check_arg(i, None) };
     match op {
         "neg" => {
             if kind_compatible(&arg(0)?, &int_ty()) {
@@ -96,7 +236,21 @@ fn check_expr(
                 Err("not expects Bool".into())
             }
         }
-        "+" | "-" | "*" | "/" | "%" => {
+        "+" => {
+            if x.1.len() != 2 {
+                return Err("arithmetic expects two arguments".into());
+            }
+            let a = arg(0)?;
+            let b = arg(1)?;
+            if kind_compatible(&a, &int_ty()) && kind_compatible(&b, &int_ty()) {
+                Ok(int_ty())
+            } else if a == Ty::Text && b == Ty::Text {
+                Ok(Ty::Text)
+            } else {
+                Err("arithmetic expects Integer or Text".into())
+            }
+        }
+        "-" | "*" | "/" | "%" => {
             if kind_compatible(&arg(0)?, &int_ty()) && kind_compatible(&arg(1)?, &int_ty()) {
                 Ok(int_ty())
             } else {
@@ -113,34 +267,56 @@ fn check_expr(
         "==" | "!=" => {
             let a = arg(0)?;
             let b = arg(1)?;
-            if kind_compatible(&a, &b) && !a.array() && !matches!(a, Ty::Record(_) | Ty::Enum(_)) {
+            if kind_compatible(&a, &b) && matches!(a, Ty::Bool | Ty::Int(..) | Ty::Text) {
                 Ok(Ty::Bool)
             } else {
                 Err("equality expects matching scalar types".into())
             }
         }
         "<" | "<=" | ">" | ">=" => {
-            if kind_compatible(&arg(0)?, &int_ty()) && kind_compatible(&arg(1)?, &int_ty()) {
+            let a = arg(0)?;
+            let b = arg(1)?;
+            let ints = kind_compatible(&a, &int_ty()) && kind_compatible(&b, &int_ty());
+            let texts = a == Ty::Text && b == Ty::Text;
+            if ints || texts {
                 Ok(Ty::Bool)
             } else {
-                Err("comparison expects Integer".into())
+                Err("comparison expects Integer or Text".into())
             }
         }
         "if" => {
-            if arg(0)? != Ty::Bool {
+            if check_arg(0, Some(&Ty::Bool))? != Ty::Bool {
                 return Err("if condition must be Bool".into());
             }
-            let a = arg(1)?;
-            let b = arg(2)?;
-            if a == Ty::Bool && b == Ty::Bool {
-                Ok(Ty::Bool)
-            } else if kind_compatible(&a, &int_ty()) && kind_compatible(&b, &int_ty()) {
-                Ok(int_ty())
-            } else if matches!(a, Ty::Record(_) | Ty::Enum(_)) && a == b {
-                Ok(a)
-            } else {
-                Err("if branches must have matching types".into())
+            if let Some(exp) = expected {
+                let a = check_arg(1, Some(exp))?;
+                if !kind_compatible(&a, exp) {
+                    return Err("if branches must have matching types".into());
+                }
+                let b = check_arg(2, Some(exp))?;
+                if !kind_compatible(&b, exp) {
+                    return Err("if branches must have matching types".into());
+                }
+                return Ok(exp.clone());
             }
+            let (first, second) = if matches!(x.1[1].0.as_str(), "option_none" | "ok" | "err")
+                && x.1[1].1.len() <= 1
+            {
+                (&x.1[2], &x.1[1])
+            } else {
+                (&x.1[1], &x.1[2])
+            };
+            let a = check_expr(first, env, ctx, bound, allow_old, allow_unbounded, None)?;
+            let b = check_expr(
+                second,
+                env,
+                ctx,
+                bound,
+                allow_old,
+                allow_unbounded,
+                Some(&a),
+            )?;
+            join_types(&a, &b).ok_or_else(|| "if branches must have matching types".into())
         }
         "index" => {
             if x.1.len() != 2 {
@@ -148,13 +324,14 @@ fn check_expr(
             }
             let a = arg(0)?;
             let i = arg(1)?;
-            let Ty::Array(elem) = a else {
-                return Err("indexing expects an array".into());
+            let elem = match a {
+                Ty::Array(elem) | Ty::Slice(elem) => *elem,
+                _ => return Err("indexing expects an array".into()),
             };
             if !kind_compatible(&i, &int_ty()) {
                 return Err("array index must be Integer".into());
             }
-            Ok(*elem)
+            Ok(elem)
         }
         "forall_b" | "exists_b" => {
             if x.1.len() != 4 || !x.1[0].1.is_empty() {
@@ -169,7 +346,16 @@ fn check_expr(
             }
             let mut b = bound.clone();
             b.insert(var, int_ty());
-            if check_expr(&x.1[3], env, ctx, &b, allow_old, allow_unbounded)? != Ty::Bool {
+            if check_expr(
+                &x.1[3],
+                env,
+                ctx,
+                &b,
+                allow_old,
+                allow_unbounded,
+                Some(&Ty::Bool),
+            )? != Ty::Bool
+            {
                 return Err("quantifier body must be Bool".into());
             }
             Ok(Ty::Bool)
@@ -187,7 +373,7 @@ fn check_expr(
             }
             let mut b = bound.clone();
             b.insert(var, int_ty());
-            if check_expr(&x.1[1], env, ctx, &b, allow_old, true)? != Ty::Bool {
+            if check_expr(&x.1[1], env, ctx, &b, allow_old, true, Some(&Ty::Bool))? != Ty::Bool {
                 return Err("quantifier body must be Bool".into());
             }
             Ok(Ty::Bool)
@@ -199,16 +385,74 @@ fn check_expr(
             if x.1.len() != 1 {
                 return Err("old expects one argument".into());
             }
-            check_expr(&x.1[0], env, ctx, bound, false, allow_unbounded)
+            check_expr(&x.1[0], env, ctx, bound, false, allow_unbounded, expected)
         }
         "@length" => {
             if x.1.len() != 1 {
                 return Err("length expects one argument".into());
             }
-            if !arg(0)?.array() {
-                return Err("length expects an array".into());
+            match arg(0)? {
+                Ty::Array(_) | Ty::Slice(_) | Ty::Text => Ok(int_ty()),
+                _ => Err("length expects an array, slice or Text".into()),
             }
-            Ok(int_ty())
+        }
+        "@slice" => {
+            if x.1.len() != 3 {
+                return Err("slice expects value and two indices".into());
+            }
+            let base = arg(0)?;
+            if !kind_compatible(&arg(1)?, &int_ty()) || !kind_compatible(&arg(2)?, &int_ty()) {
+                return Err("slice indices must be Integer".into());
+            }
+            match base {
+                Ty::Text => Ok(Ty::Text),
+                Ty::Array(elem) | Ty::Slice(elem) => Ok(Ty::Slice(elem)),
+                _ => Err("slice expects Text or an array".into()),
+            }
+        }
+        "@starts_with" => {
+            if x.1.len() != 2 {
+                return Err("starts_with expects two texts".into());
+            }
+            if arg(0)? == Ty::Text && arg(1)? == Ty::Text {
+                Ok(Ty::Bool)
+            } else {
+                Err("starts_with expects Text".into())
+            }
+        }
+        "@concat" => {
+            if x.1.len() != 2 {
+                return Err("concat expects two texts".into());
+            }
+            if arg(0)? == Ty::Text && arg(1)? == Ty::Text {
+                Ok(Ty::Text)
+            } else {
+                Err("concat expects Text".into())
+            }
+        }
+        "@trim" => {
+            if x.1.len() != 1 || arg(0)? != Ty::Text {
+                return Err("trim expects Text".into());
+            }
+            Ok(Ty::Text)
+        }
+        "@int_to_text" => {
+            if x.1.len() != 1 || !kind_compatible(&arg(0)?, &int_ty()) {
+                return Err("int_to_text expects Integer".into());
+            }
+            Ok(Ty::Text)
+        }
+        "@parse_int" => {
+            if x.1.len() != 1 || arg(0)? != Ty::Text {
+                return Err("parse_int expects Text".into());
+            }
+            Ok(Ty::Result(Box::new(int_ty()), Box::new(Ty::Text)))
+        }
+        "@parse_bool" => {
+            if x.1.len() != 1 || arg(0)? != Ty::Text {
+                return Err("parse_bool expects Text".into());
+            }
+            Ok(Ty::Result(Box::new(Ty::Bool), Box::new(Ty::Text)))
         }
         "field" => {
             if x.1.len() != 2 || !x.1[1].1.is_empty() {
@@ -229,6 +473,56 @@ fn check_expr(
                 .find(|(n, _)| n == field)
                 .ok_or_else(|| format!("unknown field {field} in {name}"))?;
             Ok(ty.clone())
+        }
+        "record_update" => {
+            if x.1.is_empty() || !(x.1.len() - 1).is_multiple_of(2) {
+                return Err("malformed record update".into());
+            }
+            let base = arg(0)?;
+            let Ty::Record(name) = base.clone() else {
+                return Err("record update expects a record".into());
+            };
+            let rec = ctx
+                .records
+                .get(&name)
+                .ok_or_else(|| format!("unknown record {name}"))?;
+            let mut seen = BTreeSet::new();
+            for pair in x.1[1..].chunks(2) {
+                if !pair[0].1.is_empty() {
+                    return Err("record field name expected".into());
+                }
+                let field = &pair[0].0;
+                let (_, fty) = rec
+                    .fields
+                    .iter()
+                    .find(|(n, _)| n == field)
+                    .ok_or_else(|| format!("unknown field {field} in {name}"))?;
+                if !seen.insert(field.clone()) {
+                    return Err(format!("duplicate field {field} in record update {name}").into());
+                }
+                let actual = check_expr(
+                    &pair[1],
+                    env,
+                    ctx,
+                    bound,
+                    allow_old,
+                    allow_unbounded,
+                    Some(fty),
+                )?;
+                if !kind_compatible(&actual, fty) {
+                    return Err(format!("type mismatch for field {field} in {name}").into());
+                }
+            }
+            if seen.is_empty() {
+                return Err("record update must change at least one field".into());
+            }
+            let matched = x.1[1..]
+                .chunks(2)
+                .all(|pair| rec.fields.iter().any(|(n, _)| n == &pair[0].0));
+            if !matched {
+                return Err("malformed record update".into());
+            }
+            Ok(base)
         }
         _ if op.starts_with("record_new:") => {
             let name = &op["record_new:".len()..];
@@ -253,7 +547,15 @@ fn check_expr(
                 if !seen.insert(field.clone()) {
                     return Err(format!("duplicate field {field} in {name}").into());
                 }
-                let actual = check_expr(&pair[1], env, ctx, bound, allow_old, allow_unbounded)?;
+                let actual = check_expr(
+                    &pair[1],
+                    env,
+                    ctx,
+                    bound,
+                    allow_old,
+                    allow_unbounded,
+                    Some(fty),
+                )?;
                 if !kind_compatible(&actual, fty) {
                     return Err(format!("type mismatch for field {field} in {name}").into());
                 }
@@ -278,9 +580,17 @@ fn check_expr(
             if x.1.len() != payload.len() {
                 return Err(format!("wrong payload arity for {name}::{variant}").into());
             }
-            for (argument, expected) in x.1.iter().zip(payload) {
-                let actual = check_expr(argument, env, ctx, bound, allow_old, allow_unbounded)?;
-                if !kind_compatible(&actual, expected) {
+            for (argument, pty) in x.1.iter().zip(payload) {
+                let actual = check_expr(
+                    argument,
+                    env,
+                    ctx,
+                    bound,
+                    allow_old,
+                    allow_unbounded,
+                    Some(pty),
+                )?;
+                if !kind_compatible(&actual, pty) {
                     return Err(format!("type mismatch in {name}::{variant}").into());
                 }
             }
@@ -291,26 +601,25 @@ fn check_expr(
                 return Err("match expects a scrutinee and arms".into());
             }
             let scrut_ty = arg(0)?;
-            let Ty::Enum(enum_name) = scrut_ty else {
-                return Err("match expects an enum value".into());
-            };
-            let decl = ctx
-                .enums
-                .get(&enum_name)
-                .ok_or_else(|| format!("unknown enum {enum_name}"))?;
+            let variants = enum_variants(&scrut_ty, ctx)?;
             let mut covered = BTreeSet::new();
-            let mut result_ty: Option<Ty> = None;
+            let mut result_ty: Option<Ty> = expected.cloned();
             for arm in &x.1[1..] {
                 let rest = arm.0.strip_prefix("arm:").ok_or("malformed match arm")?;
                 let (variant, pats_text) = rest.split_once(':').ok_or("malformed match arm")?;
                 if !covered.insert(variant.to_string()) {
                     return Err(format!("duplicate match arm {variant}").into());
                 }
-                let (_, payload) = decl
-                    .variants
-                    .iter()
-                    .find(|(v, _)| v == variant)
-                    .ok_or_else(|| format!("variant {variant} does not belong to {enum_name}"))?;
+                let (_, payload) =
+                    variants
+                        .iter()
+                        .find(|(v, _)| v == variant)
+                        .ok_or_else(|| match &scrut_ty {
+                            Ty::Enum(name) => {
+                                format!("variant {variant} does not belong to {name}")
+                            }
+                            _ => format!("variant {variant} does not belong to match scrutinee"),
+                        })?;
                 let pats: Vec<&str> = if pats_text.is_empty() {
                     vec![]
                 } else {
@@ -326,26 +635,30 @@ fn check_expr(
                     }
                     b.insert((*pat).into(), pty.clone());
                 }
-                let body_ty = check_expr(&arm.1[0], env, ctx, &b, allow_old, allow_unbounded)?;
-                result_ty = match result_ty {
-                    None => Some(body_ty),
+                let body_ty = check_expr(
+                    &arm.1[0],
+                    env,
+                    ctx,
+                    &b,
+                    allow_old,
+                    allow_unbounded,
+                    result_ty.as_ref(),
+                )?;
+                match &result_ty {
+                    None => result_ty = Some(body_ty),
                     Some(prev) => {
-                        if prev == Ty::Bool && body_ty == Ty::Bool {
-                            Some(Ty::Bool)
-                        } else if kind_compatible(&prev, &int_ty())
-                            && kind_compatible(&body_ty, &int_ty())
-                        {
-                            Some(int_ty())
-                        } else if prev == body_ty {
-                            Some(prev)
-                        } else {
+                        if !kind_compatible(&body_ty, prev) {
                             return Err("match arms have different types".into());
                         }
                     }
-                };
+                }
             }
-            if covered.len() != decl.variants.len() {
-                return Err(format!("match on {enum_name} is not exhaustive").into());
+            if covered.len() != variants.len() {
+                let label = match &scrut_ty {
+                    Ty::Enum(name) => format!("match on {name} is not exhaustive"),
+                    _ => "match is not exhaustive".into(),
+                };
+                return Err(label.into());
             }
             Ok(result_ty.ok_or("empty match")?)
         }
@@ -359,7 +672,15 @@ fn check_expr(
                 return Err(format!("wrong arity for {name}").into());
             }
             for ((_, param), argument) in f.args.iter().zip(&x.1) {
-                let actual = check_expr(argument, env, ctx, bound, allow_old, allow_unbounded)?;
+                let actual = check_expr(
+                    argument,
+                    env,
+                    ctx,
+                    bound,
+                    allow_old,
+                    allow_unbounded,
+                    Some(param),
+                )?;
                 if !kind_compatible(&actual, param) {
                     return Err(format!("type error in call to {name}").into());
                 }
@@ -396,6 +717,7 @@ fn check_stmts(
     ctx: &TypeCtx,
     procs: &Map<String, Proc>,
     used_arrays: &mut BTreeSet<String>,
+    used_effects: &mut BTreeSet<String>,
     out: Option<&Ty>,
     loop_depth: usize,
 ) -> R<()> {
@@ -417,7 +739,7 @@ fn check_stmts(
                     return Err(format!("duplicate local {name}").into());
                 }
                 let env = env_of(vars);
-                let actual = check_expr(init, &env, ctx, &Map::new(), false, false)?;
+                let actual = check_expr(init, &env, ctx, &Map::new(), false, false, Some(ty))?;
                 if !kind_compatible(&actual, ty) || actual.array() {
                     return Err(format!("type mismatch in initializer of {name}").into());
                 }
@@ -433,7 +755,15 @@ fn check_stmts(
                 if !mutable {
                     return Err(format!("cannot assign to immutable {name}").into());
                 }
-                let actual = check_expr(value, &env, ctx, &Map::new(), false, false)?;
+                let actual = check_expr(
+                    value,
+                    &env,
+                    ctx,
+                    &Map::new(),
+                    false,
+                    false,
+                    Some(&target_ty),
+                )?;
                 if !kind_compatible(&actual, &target_ty) || actual.array() {
                     return Err(format!("type mismatch in assignment to {name}").into());
                 }
@@ -456,11 +786,11 @@ fn check_stmts(
                 {
                     return Err(format!("modifying array {array} requires modifies {array}").into());
                 }
-                let idx = check_expr(index, &env, ctx, &Map::new(), false, false)?;
+                let idx = check_expr(index, &env, ctx, &Map::new(), false, false, None)?;
                 if !kind_compatible(&idx, &int_ty()) {
                     return Err("array index must be Integer".into());
                 }
-                let val = check_expr(value, &env, ctx, &Map::new(), false, false)?;
+                let val = check_expr(value, &env, ctx, &Map::new(), false, false, Some(&elem))?;
                 if !kind_compatible(&val, &elem) {
                     return Err(format!("type mismatch storing into {array}").into());
                 }
@@ -474,7 +804,9 @@ fn check_stmts(
                 else_body,
             } => {
                 let env = env_of(vars);
-                if check_expr(cond, &env, ctx, &Map::new(), false, false)? != Ty::Bool {
+                if check_expr(cond, &env, ctx, &Map::new(), false, false, Some(&Ty::Bool))?
+                    != Ty::Bool
+                {
                     return Err("if condition must be Bool".into());
                 }
                 collect_array_names(cond, &env, used_arrays);
@@ -488,6 +820,7 @@ fn check_stmts(
                         ctx,
                         procs,
                         used_arrays,
+                        used_effects,
                         out,
                         loop_depth,
                     )?;
@@ -500,19 +833,23 @@ fn check_stmts(
                 body,
             } => {
                 let env = env_of(vars);
-                if check_expr(cond, &env, ctx, &Map::new(), false, false)? != Ty::Bool {
+                if check_expr(cond, &env, ctx, &Map::new(), false, false, Some(&Ty::Bool))?
+                    != Ty::Bool
+                {
                     return Err("while condition must be Bool".into());
                 }
                 collect_array_names(cond, &env, used_arrays);
                 for inv in invariants {
-                    if check_expr(inv, &env, ctx, &Map::new(), false, false)? != Ty::Bool {
+                    if check_expr(inv, &env, ctx, &Map::new(), false, false, Some(&Ty::Bool))?
+                        != Ty::Bool
+                    {
                         return Err("loop invariant must be Bool".into());
                     }
                     collect_array_names(inv, &env, used_arrays);
                 }
                 for dec in decreases {
                     if !kind_compatible(
-                        &check_expr(dec, &env, ctx, &Map::new(), false, false)?,
+                        &check_expr(dec, &env, ctx, &Map::new(), false, false, None)?,
                         &int_ty(),
                     ) {
                         return Err("loop decreases must be Integer".into());
@@ -528,13 +865,16 @@ fn check_stmts(
                     ctx,
                     procs,
                     used_arrays,
+                    used_effects,
                     out,
                     loop_depth + 1,
                 )?;
             }
             Stmt::Assert(cond) => {
                 let env = env_of(vars);
-                if check_expr(cond, &env, ctx, &Map::new(), false, false)? != Ty::Bool {
+                if check_expr(cond, &env, ctx, &Map::new(), false, false, Some(&Ty::Bool))?
+                    != Ty::Bool
+                {
                     return Err("assert condition must be Bool".into());
                 }
                 collect_array_names(cond, &env, used_arrays);
@@ -543,8 +883,9 @@ fn check_stmts(
                 let env = env_of(vars);
                 match (out, value) {
                     (Some(ty), Some(value)) => {
-                        let actual = check_expr(value, &env, ctx, &Map::new(), false, false)?;
-                        if !kind_compatible(&actual, ty) || actual.array() {
+                        let actual =
+                            check_expr(value, &env, ctx, &Map::new(), false, false, Some(ty))?;
+                        if !kind_compatible(&actual, ty) {
                             return Err("return type mismatch".into());
                         }
                         collect_array_names(value, &env, used_arrays);
@@ -563,6 +904,7 @@ fn check_stmts(
                     ctx,
                     procs,
                     used_arrays,
+                    used_effects,
                     out,
                     loop_depth,
                 )?;
@@ -573,12 +915,71 @@ fn check_stmts(
                 }
             }
             Stmt::Call { proc, args, mode } => {
+                if let Some((arg_types, out_ty, effect)) = builtin_proc(proc) {
+                    let env = env_of(vars);
+                    if args.len() != arg_types.len() {
+                        return Err(format!("wrong arity in call to {proc}").into());
+                    }
+                    for (arg, pty) in args.iter().zip(&arg_types) {
+                        let actual =
+                            check_expr(arg, &env, ctx, &Map::new(), false, false, Some(pty))?;
+                        if !kind_compatible(&actual, pty) || actual.array() {
+                            return Err(format!("type error in call to {proc}").into());
+                        }
+                        collect_array_names(arg, &env, used_arrays);
+                    }
+                    if let Some(effect) = effect {
+                        used_effects.insert(effect.to_string());
+                    }
+                    match mode {
+                        CallMode::Discard => {
+                            if out_ty.is_some() {
+                                return Err(
+                                    format!("call to {proc} returns a value; bind it").into()
+                                );
+                            }
+                        }
+                        CallMode::Bind { name, ty, mutable } => {
+                            let out = out_ty
+                                .as_ref()
+                                .ok_or_else(|| format!("procedure {proc} has no result"))?;
+                            if !kind_compatible(out, ty) || ty.array() {
+                                return Err(
+                                    format!("type mismatch binding result of {proc}").into()
+                                );
+                            }
+                            if vars.contains_key(name) {
+                                return Err(format!("duplicate local {name}").into());
+                            }
+                            vars.insert(name.clone(), (ty.clone(), *mutable));
+                        }
+                        CallMode::Assign { name } => {
+                            let out = out_ty
+                                .as_ref()
+                                .ok_or_else(|| format!("procedure {proc} has no result"))?;
+                            let (target_ty, mutable) = vars
+                                .get(name)
+                                .cloned()
+                                .ok_or_else(|| format!("unknown variable {name}"))?;
+                            if !mutable {
+                                return Err(format!("cannot assign to immutable {name}").into());
+                            }
+                            if !kind_compatible(out, &target_ty) || target_ty.array() {
+                                return Err(
+                                    format!("type mismatch assigning result of {proc}").into()
+                                );
+                            }
+                        }
+                    }
+                    continue;
+                }
                 let callee = procs
                     .get(proc)
                     .ok_or_else(|| format!("unknown procedure {proc}"))?;
                 if args.len() != callee.args.len() {
                     return Err(format!("wrong arity in call to {proc}").into());
                 }
+                used_effects.extend(callee.effects.iter().cloned());
                 let env = env_of(vars);
                 let mut array_args: Map<String, String> = Map::new();
                 for ((formal, pty), arg) in callee.args.iter().zip(args) {
@@ -589,7 +990,8 @@ fn check_stmts(
                             )
                             .into());
                         }
-                        let actual = check_expr(arg, &env, ctx, &Map::new(), false, false)?;
+                        let actual =
+                            check_expr(arg, &env, ctx, &Map::new(), false, false, Some(pty))?;
                         if !kind_compatible(&actual, pty) {
                             return Err(format!("type error in call to {proc}").into());
                         }
@@ -609,7 +1011,8 @@ fn check_stmts(
                         used_arrays.insert(arg.0.clone());
                         array_args.insert(formal.clone(), arg.0.clone());
                     } else {
-                        let actual = check_expr(arg, &env, ctx, &Map::new(), false, false)?;
+                        let actual =
+                            check_expr(arg, &env, ctx, &Map::new(), false, false, Some(pty))?;
                         if !kind_compatible(&actual, pty) || actual.array() {
                             return Err(format!("type error in call to {proc}").into());
                         }
@@ -684,14 +1087,9 @@ fn typecheck_module(module: &Module) -> R<()> {
         if rec.fields.is_empty() {
             return Err(format!("{}: record must have at least one field", rec.name).into());
         }
-        for (fname, fty) in &rec.fields {
+        for (fname, _fty) in &rec.fields {
             if !field_names.insert(fname.clone()) {
                 return Err(format!("duplicate field name {fname} across records").into());
-            }
-            if !matches!(fty, Ty::Int(..)) {
-                return Err(
-                    format!("{}: field {fname} must be Integer in this slice", rec.name).into(),
-                );
             }
         }
     }
@@ -700,18 +1098,16 @@ fn typecheck_module(module: &Module) -> R<()> {
         if decl.variants.is_empty() {
             return Err(format!("{}: enum must have at least one variant", decl.name).into());
         }
-        for (vname, payload) in &decl.variants {
+        for (vname, _payload) in &decl.variants {
             if !variant_names.insert(vname.clone()) {
                 return Err(format!("duplicate variant name {vname} across enums").into());
             }
-            for pty in payload {
-                if !matches!(pty, Ty::Int(..)) {
-                    return Err(format!(
-                        "{}: payload of {vname} must be Integer in this slice",
-                        decl.name
-                    )
-                    .into());
-                }
+        }
+    }
+    for p in &module.procs {
+        for effect in &p.effects {
+            if !["console", "file", "clock", "random", "network"].contains(&effect.as_str()) {
+                return Err(format!("{}: unknown effect {effect}", p.name).into());
             }
         }
     }
@@ -723,17 +1119,20 @@ fn typecheck_module(module: &Module) -> R<()> {
     for rec in &module.records {
         let env: Map<String, Ty> = rec.fields.iter().cloned().collect();
         for inv in &rec.invariants {
-            if check_expr(inv, &env, &ctx, &Map::new(), false, true)? != Ty::Bool {
+            if check_expr(inv, &env, &ctx, &Map::new(), false, true, Some(&Ty::Bool))? != Ty::Bool {
                 return Err(format!("{}: record invariant must be Bool", rec.name).into());
             }
         }
     }
+    fn unsupported_entry_ty(t: &Ty) -> bool {
+        matches!(
+            t,
+            Ty::Record(_) | Ty::Enum(_) | Ty::Option(_) | Ty::Result(..) | Ty::Slice(_)
+        )
+    }
     for f in &module.funs {
         if f.entry
-            && (matches!(f.out, Ty::Record(_) | Ty::Enum(_))
-                || f.args
-                    .iter()
-                    .any(|(_, t)| matches!(t, Ty::Record(_) | Ty::Enum(_))))
+            && (unsupported_entry_ty(&f.out) || f.args.iter().any(|(_, t)| unsupported_entry_ty(t)))
         {
             return Err(format!(
                 "{}: record/enum entry parameters and results are not supported in this slice",
@@ -742,25 +1141,25 @@ fn typecheck_module(module: &Module) -> R<()> {
             .into());
         }
         let env: Map<String, Ty> = f.args.iter().cloned().collect();
-        if check_expr(&f.p, &env, &ctx, &Map::new(), false, false)? != Ty::Bool {
+        if check_expr(&f.p, &env, &ctx, &Map::new(), false, false, Some(&Ty::Bool))? != Ty::Bool {
             return Err(format!("{}: require must be Bool", f.name).into());
         }
         let mut qenv = env.clone();
         qenv.insert("result".into(), f.out.clone());
-        if check_expr(&f.q, &qenv, &ctx, &Map::new(), false, true)? != Ty::Bool {
+        if check_expr(&f.q, &qenv, &ctx, &Map::new(), false, true, Some(&Ty::Bool))? != Ty::Bool {
             return Err(format!("{}: ensure must be Bool", f.name).into());
         }
         let body = f
             .body
             .as_ref()
             .ok_or_else(|| format!("{}: explicit body required in stage 4", f.name))?;
-        let actual = check_expr(body, &env, &ctx, &Map::new(), false, false)?;
+        let actual = check_expr(body, &env, &ctx, &Map::new(), false, false, Some(&f.out))?;
         if !kind_compatible(&actual, &f.out) {
             return Err(format!("{}: body type mismatch", f.name).into());
         }
         if let Some(dec) = &f.decreases
             && !kind_compatible(
-                &check_expr(dec, &env, &ctx, &Map::new(), false, false)?,
+                &check_expr(dec, &env, &ctx, &Map::new(), false, false, None)?,
                 &int_ty(),
             )
         {
@@ -769,10 +1168,8 @@ fn typecheck_module(module: &Module) -> R<()> {
     }
     for p in &module.procs {
         if p.entry
-            && (matches!(p.out, Some(Ty::Record(_) | Ty::Enum(_)))
-                || p.args
-                    .iter()
-                    .any(|(_, t)| matches!(t, Ty::Record(_) | Ty::Enum(_))))
+            && (p.out.as_ref().is_some_and(unsupported_entry_ty)
+                || p.args.iter().any(|(_, t)| unsupported_entry_ty(t)))
         {
             return Err(format!(
                 "{}: record/enum entry parameters and results are not supported in this slice",
@@ -802,19 +1199,19 @@ fn typecheck_module(module: &Module) -> R<()> {
         {
             return Err(format!("{}: array results are not supported in stage 4", p.name).into());
         }
-        if check_expr(&p.p, &env, &ctx, &Map::new(), false, false)? != Ty::Bool {
+        if check_expr(&p.p, &env, &ctx, &Map::new(), false, false, Some(&Ty::Bool))? != Ty::Bool {
             return Err(format!("{}: require must be Bool", p.name).into());
         }
         let mut qenv = env.clone();
         if let Some(t) = &p.out {
             qenv.insert("result".into(), t.clone());
         }
-        if check_expr(&p.q, &qenv, &ctx, &Map::new(), true, true)? != Ty::Bool {
+        if check_expr(&p.q, &qenv, &ctx, &Map::new(), true, true, Some(&Ty::Bool))? != Ty::Bool {
             return Err(format!("{}: ensure must be Bool", p.name).into());
         }
         if let Some(dec) = &p.decreases
             && !kind_compatible(
-                &check_expr(dec, &env, &ctx, &Map::new(), false, false)?,
+                &check_expr(dec, &env, &ctx, &Map::new(), false, false, None)?,
                 &int_ty(),
             )
         {
@@ -834,6 +1231,7 @@ fn typecheck_module(module: &Module) -> R<()> {
         if let Some(dec) = &p.decreases {
             collect_array_names(dec, &env, &mut used_arrays);
         }
+        let mut used_effects = BTreeSet::new();
         check_stmts(
             &p.body,
             &mut vars,
@@ -842,6 +1240,7 @@ fn typecheck_module(module: &Module) -> R<()> {
             &ctx,
             &procs,
             &mut used_arrays,
+            &mut used_effects,
             p.out.as_ref(),
             0,
         )?;
@@ -852,6 +1251,15 @@ fn typecheck_module(module: &Module) -> R<()> {
             {
                 return Err(format!(
                     "{}: array {name} must be listed in reads or modifies",
+                    p.name
+                )
+                .into());
+            }
+        }
+        for effect in used_effects {
+            if !p.effects.contains(&effect) {
+                return Err(format!(
+                    "{}: effect {effect} is used but not declared; add effects {effect}",
                     p.name
                 )
                 .into());
@@ -881,7 +1289,18 @@ fn typecheck_module(module: &Module) -> R<()> {
     }
     fn collect_expr_calls(x: &E, out: &mut BTreeSet<String>) {
         if let Some(name) = x.0.strip_prefix('@')
-            && !matches!(name, "old" | "length")
+            && !matches!(
+                name,
+                "old"
+                    | "length"
+                    | "slice"
+                    | "starts_with"
+                    | "concat"
+                    | "trim"
+                    | "int_to_text"
+                    | "parse_int"
+                    | "parse_bool"
+            )
         {
             out.insert(name.to_string());
         }
@@ -979,7 +1398,6 @@ fn not_s(a: &str) -> String {
 
 fn domain_smt(ty: &Ty, term: &str) -> String {
     match ty {
-        Ty::Bool | Ty::Array(_) | Ty::Record(_) | Ty::Enum(_) => "true".into(),
         Ty::Int(l, h) => {
             let mut out = "true".to_string();
             if let Some(l) = l {
@@ -990,17 +1408,72 @@ fn domain_smt(ty: &Ty, term: &str) -> String {
             }
             out
         }
+        _ => "true".into(),
     }
+}
+
+fn ty_key(ty: &Ty) -> String {
+    match ty {
+        Ty::Bool => "b".into(),
+        Ty::Int(..) => "i".into(),
+        Ty::Text => "s".into(),
+        Ty::Array(elem) | Ty::Slice(elem) => format!("a_{}", ty_key(elem)),
+        Ty::Record(name) => format!("r_{name}"),
+        Ty::Enum(name) => format!("e_{name}"),
+        Ty::Option(inner) => format!("o_{}", ty_key(inner)),
+        Ty::Result(ok, err) => format!("q_{}_{}", ty_key(ok), ty_key(err)),
+    }
+}
+
+fn opt_key(inner: &Ty) -> String {
+    ty_key(inner)
+}
+fn opt_tag(prefix: &str, inner: &Ty) -> String {
+    format!("{prefix}_{}", opt_key(inner))
+}
+fn opt_sel(prefix: &str, inner: &Ty) -> String {
+    format!("ax_{prefix}_{}", opt_key(inner))
+}
+fn res_key(ok: &Ty, err: &Ty) -> String {
+    format!("{}_{}", ty_key(ok), ty_key(err))
+}
+fn res_tag(prefix: &str, ok: &Ty, err: &Ty) -> String {
+    format!("{prefix}_{}", res_key(ok, err))
+}
+fn res_sel(prefix: &str, ok: &Ty, err: &Ty) -> String {
+    format!("ax_{prefix}_{}", res_key(ok, err))
+}
+fn arr_key(elem: &Ty) -> String {
+    ty_key(elem)
 }
 
 fn sort_of(ty: &Ty) -> R<String> {
     match ty {
         Ty::Bool => Ok("Bool".into()),
         Ty::Int(..) => Ok("Int".into()),
+        Ty::Text => Ok("String".into()),
         Ty::Record(name) => Ok(format!("R_{name}")),
         Ty::Enum(name) => Ok(format!("E_{name}")),
-        Ty::Array(_) => Err("array has no scalar SMT sort".into()),
+        Ty::Array(elem) | Ty::Slice(elem) => Ok(format!("Arr_{}", arr_key(elem))),
+        Ty::Option(inner) => Ok(format!("Opt_{}", opt_key(inner))),
+        Ty::Result(ok, err) => Ok(format!("Res_{}", res_key(ok, err))),
     }
+}
+
+fn smt_string(text: &str) -> String {
+    let mut out = String::from("\"");
+    for ch in text.chars() {
+        match ch {
+            '"' => out.push_str("\"\""),
+            '\\' => out.push_str("\\u{5c}"),
+            c if (c as u32) < 0x20 || (c as u32) > 0x7e => {
+                out.push_str(&format!("\\u{{{:x}}}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 fn array_sort(elem: &Ty) -> R<String> {
@@ -1113,8 +1586,13 @@ impl Vc<'_> {
         let mut def = "true".to_string();
         for inv in &decl.invariants {
             let (t, d) = self.encode(inv, field_state, None, &Map::new(), None)?;
+            let guarded = if term == "true" {
+                d
+            } else {
+                format!("(=> {term} {d})")
+            };
+            def = and_s(def, guarded);
             term = and_s(term, t);
-            def = and_s(def, d);
         }
         self.invariant_stack.pop();
         Ok((term, def))
@@ -1122,8 +1600,23 @@ impl Vc<'_> {
 
     fn domain(&mut self, ty: &Ty, term: &str) -> R<String> {
         match ty {
-            Ty::Bool | Ty::Array(_) => Ok("true".into()),
+            Ty::Bool | Ty::Text => Ok("true".into()),
             Ty::Int(..) => Ok(domain_smt(ty, term)),
+            Ty::Array(elem) | Ty::Slice(elem) => {
+                let key = arr_key(elem);
+                let alen = format!("(ax_alen_{key} {term})");
+                let adata = format!("(ax_adata_{key} {term})");
+                let mut out = format!("(>= {alen} 0)");
+                let q = self.smt.fresh_bound("q");
+                let dom = self.domain(elem, &format!("(select {adata} {q})"))?;
+                if dom != "true" {
+                    out = and_s(
+                        out,
+                        format!("(forall (({q} Int)) (=> (and (<= 0 {q}) (< {q} {alen})) {dom}))"),
+                    );
+                }
+                Ok(out)
+            }
             Ty::Enum(name) => {
                 let decl = self
                     .enums
@@ -1135,7 +1628,7 @@ impl Vc<'_> {
                     let mut body = "true".to_string();
                     for (i, pty) in payload.iter().enumerate() {
                         let sel = format!("(s_{variant}_{i} {term})");
-                        let dom = domain_smt(pty, &sel);
+                        let dom = self.domain(pty, &sel)?;
                         body = and_s(body, dom);
                     }
                     if body != "true" {
@@ -1155,7 +1648,8 @@ impl Vc<'_> {
                 let mut field_state = State::default();
                 for (field, fty) in &decl.fields {
                     let sel = format!("(f_{field} {term})");
-                    out = and_s(out, domain_smt(fty, &sel));
+                    let dom = self.domain(fty, &sel)?;
+                    out = and_s(out, dom);
                     field_state.vars.insert(
                         field.clone(),
                         SVal {
@@ -1168,6 +1662,206 @@ impl Vc<'_> {
                 out = and_s(out, t);
                 Ok(out)
             }
+            Ty::Option(inner) => {
+                let key = opt_key(inner);
+                let tester = format!("((_ is {}) {term})", opt_tag("some", inner));
+                let sel = format!("({} {term})", opt_sel("some", inner));
+                let dom = self.domain(inner, &sel)?;
+                let _ = key;
+                if dom == "true" {
+                    Ok("true".into())
+                } else {
+                    Ok(format!("(=> {tester} {dom})"))
+                }
+            }
+            Ty::Result(ok, err) => {
+                let ok_tester = format!("((_ is {}) {term})", res_tag("ok", ok, err));
+                let ok_sel = format!("({} {term})", res_sel("ok", ok, err));
+                let err_tester = format!("((_ is {}) {term})", res_tag("err", ok, err));
+                let err_sel = format!("({} {term})", res_sel("err", ok, err));
+                let ok_dom = self.domain(ok, &ok_sel)?;
+                let err_dom = self.domain(err, &err_sel)?;
+                let mut out = "true".to_string();
+                if ok_dom != "true" {
+                    out = and_s(out, format!("(=> {ok_tester} {ok_dom})"));
+                }
+                if err_dom != "true" {
+                    out = and_s(out, format!("(=> {err_tester} {err_dom})"));
+                }
+                Ok(out)
+            }
+        }
+    }
+
+    fn variants_of(&self, ty: &Ty) -> R<Vec<(String, Vec<Ty>)>> {
+        match ty {
+            Ty::Enum(name) => self
+                .enums
+                .get(name)
+                .map(|d| d.variants.clone())
+                .ok_or_else(|| format!("unknown enum {name}").into()),
+            Ty::Option(inner) => Ok(vec![
+                ("Some".into(), vec![(**inner).clone()]),
+                ("None".into(), vec![]),
+            ]),
+            Ty::Result(ok, err) => Ok(vec![
+                ("Ok".into(), vec![(**ok).clone()]),
+                ("Err".into(), vec![(**err).clone()]),
+            ]),
+            _ => Err("match expects an enum value".into()),
+        }
+    }
+
+    fn infer_ty(
+        &self,
+        x: &E,
+        state: &State,
+        bound: &Map<String, SVal>,
+        result: Option<&SVal>,
+    ) -> R<Ty> {
+        budget::tick()?;
+        let op = x.0.as_str();
+        if op == "text_lit" {
+            return Ok(Ty::Text);
+        }
+        if x.1.is_empty() && !op.starts_with("record_new:") && !op.starts_with("enum_new:") {
+            if matches!(op, "true" | "false") {
+                return Ok(Ty::Bool);
+            }
+            if op.parse::<N>().is_ok() {
+                return Ok(int_ty());
+            }
+            if op == "result" {
+                return Ok(result
+                    .ok_or("result is not available in this context")?
+                    .ty
+                    .clone());
+            }
+            if let Some(v) = bound.get(op) {
+                return Ok(v.ty.clone());
+            }
+            if let Some(v) = state.vars.get(op) {
+                return Ok(v.ty.clone());
+            }
+            if let Some(arr) = state.arrays.get(op) {
+                return Ok(Ty::Array(Box::new(arr.elem.clone())));
+            }
+            return Err(format!("unknown name {op}").into());
+        }
+        match op {
+            "neg" => Ok(int_ty()),
+            "not" | "and" | "or" | "==" | "!=" | "<" | "<=" | ">" | ">=" | "forall_b"
+            | "exists_b" | "forall_u" | "exists_u" | "@starts_with" => Ok(Ty::Bool),
+            "@length" => Ok(int_ty()),
+            "@int_to_text" | "@trim" | "@concat" | "@slice" => {
+                if op == "@slice" {
+                    let base = self.infer_ty(&x.1[0], state, bound, result)?;
+                    match base {
+                        Ty::Text => Ok(Ty::Text),
+                        Ty::Array(elem) | Ty::Slice(elem) => Ok(Ty::Slice(elem)),
+                        _ => Err("slice expects Text or an array".into()),
+                    }
+                } else {
+                    Ok(Ty::Text)
+                }
+            }
+            "@parse_int" => Ok(Ty::Result(Box::new(int_ty()), Box::new(Ty::Text))),
+            "@parse_bool" => Ok(Ty::Result(Box::new(Ty::Bool), Box::new(Ty::Text))),
+            "+" => {
+                let a = self.infer_ty(&x.1[0], state, bound, result)?;
+                if a == Ty::Text {
+                    Ok(Ty::Text)
+                } else {
+                    Ok(int_ty())
+                }
+            }
+            "-" | "*" | "/" | "%" => Ok(int_ty()),
+            "@old" => {
+                if x.1.len() == 1 {
+                    self.infer_ty(&x.1[0], state, bound, result)
+                } else {
+                    Err("old expects one argument".into())
+                }
+            }
+            "if" => match self.infer_ty(&x.1[1], state, bound, result) {
+                Ok(t) => Ok(t),
+                Err(_) => self.infer_ty(&x.1[2], state, bound, result),
+            },
+            "match" => {
+                let scrut_ty = self.infer_ty(&x.1[0], state, bound, result)?;
+                let variants = self.variants_of(&scrut_ty)?;
+                for arm in &x.1[1..] {
+                    let rest = arm.0.strip_prefix("arm:").ok_or("malformed match arm")?;
+                    let (variant, pats_text) = rest.split_once(':').ok_or("malformed match arm")?;
+                    if let Some((_, payload)) = variants.iter().find(|(v, _)| v == variant) {
+                        let pats: Vec<&str> = if pats_text.is_empty() {
+                            vec![]
+                        } else {
+                            pats_text.split(',').collect()
+                        };
+                        if pats.len() == payload.len() {
+                            let mut b = bound.clone();
+                            for (pat, pty) in pats.iter().zip(payload) {
+                                b.insert(
+                                    (*pat).into(),
+                                    SVal {
+                                        term: String::new(),
+                                        ty: pty.clone(),
+                                    },
+                                );
+                            }
+                            return self.infer_ty(&arm.1[0], state, &b, result);
+                        }
+                    }
+                }
+                Err("cannot infer match type".into())
+            }
+            "index" => {
+                let base = self.infer_ty(&x.1[0], state, bound, result)?;
+                match base {
+                    Ty::Array(elem) | Ty::Slice(elem) => Ok(*elem),
+                    Ty::Text => Ok(Ty::Text),
+                    _ => Err("indexing expects an array".into()),
+                }
+            }
+            "field" => {
+                let base = self.infer_ty(&x.1[0], state, bound, result)?;
+                let Ty::Record(name) = base else {
+                    return Err("field access expects a record".into());
+                };
+                let field = &x.1[1].0;
+                let rec = self
+                    .records
+                    .get(&name)
+                    .ok_or_else(|| format!("unknown record {name}"))?;
+                let (_, ty) = rec
+                    .fields
+                    .iter()
+                    .find(|(n, _)| n == field)
+                    .ok_or_else(|| format!("unknown field {field} in {name}"))?;
+                Ok(ty.clone())
+            }
+            "record_update" => self.infer_ty(&x.1[0], state, bound, result),
+            "some" => {
+                let inner = self.infer_ty(&x.1[0], state, bound, result)?;
+                Ok(Ty::Option(Box::new(inner)))
+            }
+            "option_none" | "ok" | "err" => Err(format!("cannot infer type of {op} here").into()),
+            s if s.starts_with("record_new:") => Ok(Ty::Record(s["record_new:".len()..].into())),
+            s if s.starts_with("enum_new:") => {
+                let rest = &s["enum_new:".len()..];
+                let (name, _) = rest.split_once(':').ok_or("malformed enum constructor")?;
+                Ok(Ty::Enum(name.into()))
+            }
+            s if s.starts_with('@') => {
+                let name = &s[1..];
+                let f = self
+                    .funs
+                    .get(name)
+                    .ok_or_else(|| format!("unknown function {name}"))?;
+                Ok(f.out.clone())
+            }
+            _ => Err(format!("cannot infer type of expression {op}").into()),
         }
     }
 
@@ -1176,11 +1870,66 @@ impl Vc<'_> {
         x: &E,
         state: &State,
         old: Option<&State>,
-        bound: &Map<String, String>,
+        bound: &Map<String, SVal>,
         result: Option<&SVal>,
+    ) -> R<(String, String)> {
+        self.encode_typed(x, state, old, bound, result, None)
+    }
+
+    fn encode_typed(
+        &mut self,
+        x: &E,
+        state: &State,
+        old: Option<&State>,
+        bound: &Map<String, SVal>,
+        result: Option<&SVal>,
+        expected: Option<&Ty>,
     ) -> R<(String, String)> {
         budget::tick()?;
         let op = x.0.as_str();
+        if op == "text_lit" {
+            if x.1.len() != 1 || !x.1[0].1.is_empty() {
+                return Err("malformed text literal".into());
+            }
+            return Ok((smt_string(&x.1[0].0), "true".into()));
+        }
+        if op == "option_none" {
+            let Some(Ty::Option(inner)) = expected else {
+                return Err("Option type context required for None".into());
+            };
+            return Ok((opt_tag("none", inner), "true".into()));
+        }
+        if op == "some" && x.1.len() == 1 {
+            if x.1.len() != 1 {
+                return Err("Some expects one argument".into());
+            }
+            let inner = if let Some(Ty::Option(inner)) = expected {
+                (**inner).clone()
+            } else {
+                self.infer_ty(&x.1[0], state, bound, result)?
+            };
+            let (term, def) =
+                self.encode_typed(&x.1[0], state, old, bound, result, Some(&inner))?;
+            let dom = self.domain(&inner, &term)?;
+            let term = format!("({} {term})", opt_tag("some", &inner));
+            return Ok((term, and_s(def, dom)));
+        }
+        if (op == "ok" || op == "err") && x.1.len() == 1 {
+            let Some(Ty::Result(ok_ty, err_ty)) = expected else {
+                return Err(format!("Result type context required for {op}").into());
+            };
+            if x.1.len() != 1 {
+                return Err(format!("{op} expects one argument").into());
+            }
+            let (param, ctor) = if op == "ok" {
+                (&**ok_ty, res_tag("ok", ok_ty, err_ty))
+            } else {
+                (&**err_ty, res_tag("err", ok_ty, err_ty))
+            };
+            let (term, def) = self.encode_typed(&x.1[0], state, old, bound, result, Some(param))?;
+            let dom = self.domain(param, &term)?;
+            return Ok((format!("({ctor} {term})"), and_s(def, dom)));
+        }
         if x.1.is_empty() && !op.starts_with("record_new:") && !op.starts_with("enum_new:") {
             if matches!(op, "true" | "false") {
                 return Ok((op.into(), "true".into()));
@@ -1193,10 +1942,17 @@ impl Vc<'_> {
                 return Ok((r.term.clone(), "true".into()));
             }
             if let Some(q) = bound.get(op) {
-                return Ok((q.clone(), "true".into()));
+                return Ok((q.term.clone(), "true".into()));
             }
             if let Some(v) = state.vars.get(op) {
                 return Ok((v.term.clone(), "true".into()));
+            }
+            if let Some(arr) = state.arrays.get(op) {
+                let key = arr_key(&arr.elem);
+                return Ok((
+                    format!("(mkarr_{key} {} {})", arr.len, arr.elems),
+                    "true".into(),
+                ));
             }
             return Err(format!("unknown name {op}").into());
         }
@@ -1205,14 +1961,90 @@ impl Vc<'_> {
                 return Err("old expects one argument".into());
             }
             let old = old.ok_or("old is not available in this context")?;
-            return self.encode(&x.1[0], old, None, bound, result);
+            return self.encode_typed(&x.1[0], old, None, bound, result, expected);
         }
         if op == "@length" {
             if x.1.len() != 1 {
                 return Err("length expects one argument".into());
             }
-            let arr = self.array_val(&x.1[0], state, old, bound)?;
-            return Ok((arr.len, "true".into()));
+            let ty = self.infer_ty(&x.1[0], state, bound, result)?;
+            if ty == Ty::Text {
+                let (t, d) = self.encode(&x.1[0], state, old, bound, result)?;
+                return Ok((format!("(str.len {t})"), d));
+            }
+            let (arr, d) = self.array_val(&x.1[0], state, old, bound)?;
+            return Ok((arr.len, d));
+        }
+        if op == "@slice" {
+            if x.1.len() != 3 {
+                return Err("slice expects value and two indices".into());
+            }
+            let base_ty = self.infer_ty(&x.1[0], state, bound, result)?;
+            if base_ty == Ty::Text {
+                let (base, db) = self.encode(&x.1[0], state, old, bound, result)?;
+                let (lo, dlo) = self.encode(&x.1[1], state, old, bound, result)?;
+                let (hi, dhi) = self.encode(&x.1[2], state, old, bound, result)?;
+                let mut def = and_s(and_s(db, dlo), dhi);
+                let bounds = format!("(and (<= 0 {lo}) (<= {lo} {hi}) (<= {hi} (str.len {base})))");
+                def = and_s(def, bounds);
+                let term = format!("(str.substr {base} {lo} (- {hi} {lo}))");
+                return Ok((term, def));
+            }
+            let (arr, da) = self.array_val(&x.1[0], state, old, bound)?;
+            let (lo, dlo) = self.encode(&x.1[1], state, old, bound, result)?;
+            let (hi, dhi) = self.encode(&x.1[2], state, old, bound, result)?;
+            let mut def = and_s(and_s(da, dlo), dhi);
+            let bounds = format!("(and (<= 0 {lo}) (<= {lo} {hi}) (<= {hi} {}))", arr.len);
+            def = and_s(def, bounds);
+            let key = arr_key(&arr.elem);
+            let data_sort = array_sort(&arr.elem)?;
+            let data = self.smt.fresh_const("slice_data", &data_sort);
+            let term = format!("(mkarr_{key} (- {hi} {lo}) {data})");
+            return Ok((term, def));
+        }
+        if op == "@starts_with" {
+            if x.1.len() != 2 {
+                return Err("starts_with expects two texts".into());
+            }
+            let (a, da) = self.encode(&x.1[0], state, old, bound, result)?;
+            let (b, db) = self.encode(&x.1[1], state, old, bound, result)?;
+            return Ok((format!("(str.prefixof {b} {a})"), and_s(da, db)));
+        }
+        if op == "@concat" {
+            if x.1.len() != 2 {
+                return Err("concat expects two texts".into());
+            }
+            let (a, da) = self.encode(&x.1[0], state, old, bound, result)?;
+            let (b, db) = self.encode(&x.1[1], state, old, bound, result)?;
+            return Ok((format!("(str.++ {a} {b})"), and_s(da, db)));
+        }
+        if op == "@trim" {
+            if x.1.len() != 1 {
+                return Err("trim expects one argument".into());
+            }
+            let (a, da) = self.encode(&x.1[0], state, old, bound, result)?;
+            return Ok((format!("(ax_trim {a})"), da));
+        }
+        if op == "@int_to_text" {
+            if x.1.len() != 1 {
+                return Err("int_to_text expects one argument".into());
+            }
+            let (a, da) = self.encode(&x.1[0], state, old, bound, result)?;
+            return Ok((format!("(ax_int_to_text {a})"), da));
+        }
+        if op == "@parse_int" {
+            if x.1.len() != 1 {
+                return Err("parse_int expects one argument".into());
+            }
+            let (a, da) = self.encode(&x.1[0], state, old, bound, result)?;
+            return Ok((format!("(ax_parse_int {a})"), da));
+        }
+        if op == "@parse_bool" {
+            if x.1.len() != 1 {
+                return Err("parse_bool expects one argument".into());
+            }
+            let (a, da) = self.encode(&x.1[0], state, old, bound, result)?;
+            return Ok((format!("(ax_parse_bool {a})"), da));
         }
         if let Some(name) = op.strip_prefix('@') {
             let f = self
@@ -1224,14 +2056,16 @@ impl Vc<'_> {
             let mut callee_state = State::default();
             for ((param, pty), argument) in f.args.iter().zip(&x.1) {
                 if let Ty::Array(elem) = pty {
-                    let arr = self.array_val(argument, state, old, bound)?;
-                    let dom = array_elem_domain_formula(self, elem, &arr.len, &arr.elems);
+                    let (arr, def) = self.array_val(argument, state, old, bound)?;
+                    valid = and_s(valid, def);
+                    let dom = array_elem_domain_formula(self, elem, &arr.len, &arr.elems)?;
                     if dom != "true" {
                         valid = and_s(valid, dom);
                     }
                     callee_state.arrays.insert(param.clone(), arr);
                 } else {
-                    let (term, def) = self.encode(argument, state, old, bound, result)?;
+                    let (term, def) =
+                        self.encode_typed(argument, state, old, bound, result, Some(pty))?;
                     valid = and_s(valid, def);
                     let dom = self.domain(pty, &term)?;
                     if dom != "true" {
@@ -1281,9 +2115,12 @@ impl Vc<'_> {
                     .push(format!("(=> {valid} {consequent})"));
                 return Ok((fresh, valid));
             }
-            let rhs =
-                equality(&f).ok_or_else(|| format!("call {name} has no defining equality"))?;
-            let (value, vdef) = self.encode(&rhs, &callee_state, None, &Map::new(), None)?;
+            let body = f
+                .body
+                .as_ref()
+                .ok_or_else(|| format!("call {name} has no body"))?;
+            let (value, vdef) =
+                self.encode_typed(body, &callee_state, None, &Map::new(), None, Some(&f.out))?;
             return Ok((value, and_s(valid, vdef)));
         }
         let enc = |vc: &mut Self, e: &E| -> R<(String, String)> {
@@ -1302,9 +2139,12 @@ impl Vc<'_> {
                 if x.1.len() != 2 {
                     return Err("index expects two arguments".into());
                 }
-                let arr = self.array_val(&x.1[0], state, old, bound)?;
+                let (arr, da) = self.array_val(&x.1[0], state, old, bound)?;
                 let (idx, di) = enc(self, &x.1[1])?;
-                let def = and_s(di, format!("(and (<= 0 {idx}) (< {idx} {}))", arr.len));
+                let def = and_s(
+                    and_s(da, di),
+                    format!("(and (<= 0 {idx}) (< {idx} {}))", arr.len),
+                );
                 Ok((format!("(select {} {idx})", arr.elems), def))
             }
             "forall_b" | "exists_b" => {
@@ -1316,8 +2156,15 @@ impl Vc<'_> {
                 let (hi, dhi) = enc(self, &x.1[2])?;
                 let smt_var = self.smt.fresh_bound("q");
                 let mut b = bound.clone();
-                b.insert(var, smt_var.clone());
-                let (body, dbody) = self.encode(&x.1[3], state, old, &b, result)?;
+                b.insert(
+                    var,
+                    SVal {
+                        term: smt_var.clone(),
+                        ty: int_ty(),
+                    },
+                );
+                let (body, dbody) =
+                    self.encode_typed(&x.1[3], state, old, &b, result, Some(&Ty::Bool))?;
                 let range = format!("(and (<= {lo} {smt_var}) (<= {smt_var} {hi}))");
                 let q = if op == "forall_b" {
                     format!("(forall (({smt_var} Int)) (=> {range} {body}))")
@@ -1334,8 +2181,15 @@ impl Vc<'_> {
                 let var = x.1[0].0.clone();
                 let smt_var = self.smt.fresh_bound("q");
                 let mut b = bound.clone();
-                b.insert(var, smt_var.clone());
-                let (body, dbody) = self.encode(&x.1[1], state, old, &b, result)?;
+                b.insert(
+                    var,
+                    SVal {
+                        term: smt_var.clone(),
+                        ty: int_ty(),
+                    },
+                );
+                let (body, dbody) =
+                    self.encode_typed(&x.1[1], state, old, &b, result, Some(&Ty::Bool))?;
                 let q = if op == "forall_u" {
                     format!("(forall (({smt_var} Int)) {body})")
                 } else {
@@ -1346,8 +2200,15 @@ impl Vc<'_> {
             }
             "if" => {
                 let (c, dc) = enc(self, &x.1[0])?;
-                let (a, da) = enc(self, &x.1[1])?;
-                let (b, db) = enc(self, &x.1[2])?;
+                let branch_ty = expected.cloned().or_else(|| {
+                    self.infer_ty(&x.1[1], state, bound, result)
+                        .ok()
+                        .or_else(|| self.infer_ty(&x.1[2], state, bound, result).ok())
+                });
+                let (a, da) =
+                    self.encode_typed(&x.1[1], state, old, bound, result, branch_ty.as_ref())?;
+                let (b, db) =
+                    self.encode_typed(&x.1[2], state, old, bound, result, branch_ty.as_ref())?;
                 Ok((
                     format!("(ite {c} {a} {b})"),
                     and_s(dc, format!("(ite {c} {da} {db})")),
@@ -1369,7 +2230,18 @@ impl Vc<'_> {
                     and_s(da, format!("(=> (not {a}) {db})")),
                 ))
             }
-            "+" | "-" | "*" | "<" | "<=" | ">" | ">=" | "==" | "!=" => {
+            "+" => {
+                let lty = self.infer_ty(&x.1[0], state, bound, result)?;
+                if lty == Ty::Text {
+                    let (a, da) = enc(self, &x.1[0])?;
+                    let (b, db) = enc(self, &x.1[1])?;
+                    return Ok((format!("(str.++ {a} {b})"), and_s(da, db)));
+                }
+                let (a, da) = enc(self, &x.1[0])?;
+                let (b, db) = enc(self, &x.1[1])?;
+                Ok((format!("(+ {a} {b})"), and_s(da, db)))
+            }
+            "-" | "*" | "==" | "!=" => {
                 let (a, da) = enc(self, &x.1[0])?;
                 let (b, db) = enc(self, &x.1[1])?;
                 let s = match op {
@@ -1378,6 +2250,22 @@ impl Vc<'_> {
                     _ => op,
                 };
                 Ok((format!("({s} {a} {b})"), and_s(da, db)))
+            }
+            "<" | "<=" | ">" | ">=" => {
+                let lty = self.infer_ty(&x.1[0], state, bound, result)?;
+                let (a, da) = enc(self, &x.1[0])?;
+                let (b, db) = enc(self, &x.1[1])?;
+                let term = if lty == Ty::Text {
+                    match op {
+                        "<" => format!("(str.< {a} {b})"),
+                        "<=" => format!("(str.<= {a} {b})"),
+                        ">" => format!("(str.< {b} {a})"),
+                        _ => format!("(str.<= {b} {a})"),
+                    }
+                } else {
+                    format!("({op} {a} {b})")
+                };
+                Ok((term, and_s(da, db)))
             }
             "/" | "%" => {
                 let (a, da) = enc(self, &x.1[0])?;
@@ -1399,6 +2287,62 @@ impl Vc<'_> {
                 let (base, def) = enc(self, &x.1[0])?;
                 Ok((format!("(f_{} {base})", x.1[1].0), def))
             }
+            "record_update" => {
+                if x.1.is_empty() || !(x.1.len() - 1).is_multiple_of(2) {
+                    return Err("malformed record update".into());
+                }
+                let base_ty = self.infer_ty(&x.1[0], state, bound, result)?;
+                let Ty::Record(name) = base_ty else {
+                    return Err("record update expects a record".into());
+                };
+                let rec = self
+                    .records
+                    .get(&name)
+                    .cloned()
+                    .ok_or_else(|| format!("unknown record {name}"))?;
+                let (base, mut def) = self.encode(&x.1[0], state, old, bound, result)?;
+                let mut values: Map<String, E> = Map::new();
+                for pair in x.1[1..].chunks(2) {
+                    if pair.len() == 2 && pair[0].1.is_empty() {
+                        values.insert(pair[0].0.clone(), pair[1].clone());
+                    }
+                }
+                let mut field_terms = vec![];
+                let mut field_state = State::default();
+                for (field, fty) in &rec.fields {
+                    if let Some(value) = values.get(field) {
+                        let (term, d) =
+                            self.encode_typed(value, state, old, bound, result, Some(fty))?;
+                        def = and_s(def, d);
+                        let dom = self.domain(fty, &term)?;
+                        def = and_s(def, dom);
+                        field_state.vars.insert(
+                            field.clone(),
+                            SVal {
+                                term: term.clone(),
+                                ty: fty.clone(),
+                            },
+                        );
+                        field_terms.push(term);
+                    } else {
+                        let term = format!("(f_{field} {base})");
+                        field_state.vars.insert(
+                            field.clone(),
+                            SVal {
+                                term: term.clone(),
+                                ty: fty.clone(),
+                            },
+                        );
+                        field_terms.push(term);
+                    }
+                }
+                let (t, d) = self.record_invariants(&rec.name, &rec, &field_state)?;
+                def = and_s(def, d);
+                if t != "true" {
+                    def = and_s(def, t);
+                }
+                Ok((format!("(mk_{name} {})", field_terms.join(" ")), def))
+            }
             _ if op.starts_with("record_new:") => {
                 let name = &op["record_new:".len()..];
                 let rec = self
@@ -1419,12 +2363,11 @@ impl Vc<'_> {
                     let value = values
                         .get(field)
                         .ok_or_else(|| format!("missing field {field}"))?;
-                    let (term, d) = self.encode(value, state, old, bound, result)?;
+                    let (term, d) =
+                        self.encode_typed(value, state, old, bound, result, Some(fty))?;
                     def = and_s(def, d);
-                    let dom = domain_smt(fty, &term);
-                    if dom != "true" {
-                        def = and_s(def, dom);
-                    }
+                    let dom = self.domain(fty, &term)?;
+                    def = and_s(def, dom);
                     field_state.vars.insert(
                         field.clone(),
                         SVal {
@@ -1457,12 +2400,11 @@ impl Vc<'_> {
                 let mut terms = vec![];
                 let mut def = "true".to_string();
                 for (argument, pty) in x.1.iter().zip(payload) {
-                    let (t, d) = self.encode(argument, state, old, bound, result)?;
+                    let (t, d) =
+                        self.encode_typed(argument, state, old, bound, result, Some(pty))?;
                     def = and_s(def, d);
-                    let dom = domain_smt(pty, &t);
-                    if dom != "true" {
-                        def = and_s(def, dom);
-                    }
+                    let dom = self.domain(pty, &t)?;
+                    def = and_s(def, dom);
                     terms.push(t);
                 }
                 let term = if terms.is_empty() {
@@ -1476,6 +2418,8 @@ impl Vc<'_> {
                 if x.1.len() < 2 {
                     return Err("malformed match".into());
                 }
+                let scrut_ty = self.infer_ty(&x.1[0], state, bound, result)?;
+                let variants_decl = self.variants_of(&scrut_ty)?;
                 let (scrut, sdef) = enc(self, &x.1[0])?;
                 let mut variants = vec![];
                 let mut terms = vec![];
@@ -1483,24 +2427,67 @@ impl Vc<'_> {
                 for arm in &x.1[1..] {
                     let rest = arm.0.strip_prefix("arm:").ok_or("malformed match arm")?;
                     let (variant, pats_text) = rest.split_once(':').ok_or("malformed match arm")?;
+                    let (_, payload) = variants_decl
+                        .iter()
+                        .find(|(v, _)| v == variant)
+                        .ok_or_else(|| format!("unknown match variant {variant}"))?;
                     let pats: Vec<&str> = if pats_text.is_empty() {
                         vec![]
                     } else {
                         pats_text.split(',').collect()
                     };
                     let mut b = bound.clone();
-                    for (i, pat) in pats.iter().enumerate() {
-                        b.insert((*pat).into(), format!("(s_{variant}_{i} {scrut})"));
+                    for (i, (pat, pty)) in pats.iter().zip(payload).enumerate() {
+                        let selector = match &scrut_ty {
+                            Ty::Option(inner) if variant == "Some" => {
+                                format!("({} {scrut})", opt_sel("some", inner))
+                            }
+                            Ty::Result(ok, err) if variant == "Ok" => {
+                                format!("({} {scrut})", res_sel("ok", ok, err))
+                            }
+                            Ty::Result(ok, err) if variant == "Err" => {
+                                format!("({} {scrut})", res_sel("err", ok, err))
+                            }
+                            _ => format!("(s_{variant}_{i} {scrut})"),
+                        };
+                        b.insert(
+                            (*pat).into(),
+                            SVal {
+                                term: selector,
+                                ty: pty.clone(),
+                            },
+                        );
                     }
-                    let (t, d) = self.encode(&arm.1[0], state, old, &b, result)?;
+                    let (t, d) = self.encode_typed(&arm.1[0], state, old, &b, result, expected)?;
                     variants.push(variant.to_string());
                     terms.push(t);
                     defs.push(d);
                 }
                 let mut acc_term = terms.last().cloned().ok_or("empty match")?;
                 let mut acc_def = defs.last().cloned().ok_or("empty match")?;
+                let tester_for = |variant: &str| -> String {
+                    match &scrut_ty {
+                        Ty::Option(inner) => {
+                            let tag = if variant == "Some" {
+                                opt_tag("some", inner)
+                            } else {
+                                opt_tag("none", inner)
+                            };
+                            format!("((_ is {tag}) {scrut})")
+                        }
+                        Ty::Result(ok, err) => {
+                            let tag = if variant == "Ok" {
+                                res_tag("ok", ok, err)
+                            } else {
+                                res_tag("err", ok, err)
+                            };
+                            format!("((_ is {tag}) {scrut})")
+                        }
+                        _ => format!("((_ is v_{variant}) {scrut})"),
+                    }
+                };
                 for i in (0..terms.len() - 1).rev() {
-                    let tester = format!("((_ is v_{}) {scrut})", variants[i]);
+                    let tester = tester_for(&variants[i]);
                     acc_term = format!("(ite {tester} {} {acc_term})", terms[i]);
                     acc_def = format!("(ite {tester} {} {acc_def})", defs[i]);
                 }
@@ -1510,24 +2497,49 @@ impl Vc<'_> {
         }
     }
 
+    fn array_from_term(&self, elem: &Ty, term: &str) -> ArrVal {
+        let key = arr_key(elem);
+        ArrVal {
+            len: format!("(ax_alen_{key} {term})"),
+            elems: format!("(ax_adata_{key} {term})"),
+            elem: elem.clone(),
+        }
+    }
+
     fn array_val(
-        &self,
+        &mut self,
         x: &E,
         state: &State,
         old: Option<&State>,
-        bound: &Map<String, String>,
-    ) -> R<ArrVal> {
-        let _ = bound;
+        bound: &Map<String, SVal>,
+    ) -> R<(ArrVal, String)> {
         if x.0 == "@old" && x.1.len() == 1 {
             let old = old.ok_or("old is not available in this context")?;
             return self.array_val(&x.1[0], old, None, bound);
         }
-        if x.1.is_empty()
-            && let Some(a) = state.arrays.get(&x.0)
-        {
-            return Ok(a.clone());
+        if x.1.is_empty() {
+            if let Some(a) = state.arrays.get(&x.0) {
+                return Ok((a.clone(), "true".into()));
+            }
+            if let Some(v) = bound.get(&x.0)
+                && let Ty::Array(elem) | Ty::Slice(elem) = &v.ty
+            {
+                return Ok((self.array_from_term(elem, &v.term), "true".into()));
+            }
+            if let Some(v) = state.vars.get(&x.0)
+                && let Ty::Array(elem) | Ty::Slice(elem) = &v.ty
+            {
+                return Ok((self.array_from_term(elem, &v.term), "true".into()));
+            }
         }
-        Err("array expression must be a variable".into())
+        let ty = self.infer_ty(x, state, bound, None)?;
+        match ty {
+            Ty::Array(elem) | Ty::Slice(elem) => {
+                let (term, def) = self.encode(x, state, old, bound, None)?;
+                Ok((self.array_from_term(&elem, &term), def))
+            }
+            _ => Err("array expression must be an array or slice".into()),
+        }
     }
 }
 
@@ -1535,14 +2547,24 @@ fn encode_to_smt(vc: &mut Vc, x: &E, state: &State, old: Option<&State>) -> R<(S
     vc.encode(x, state, old, &Map::new(), None)
 }
 
-fn array_elem_domain_formula(vc: &mut Vc, elem: &Ty, len: &str, elems: &str) -> String {
+fn encode_expected(
+    vc: &mut Vc,
+    x: &E,
+    state: &State,
+    old: Option<&State>,
+    expected: Option<&Ty>,
+) -> R<(String, String)> {
+    vc.encode_typed(x, state, old, &Map::new(), None, expected)
+}
+
+fn array_elem_domain_formula(vc: &mut Vc, elem: &Ty, len: &str, elems: &str) -> R<String> {
     let q = vc.smt.fresh_bound("q");
-    let dom = domain_smt(elem, &format!("(select {elems} {q})"));
-    if dom == "true" {
+    let dom = vc.domain(elem, &format!("(select {elems} {q})"))?;
+    Ok(if dom == "true" {
         "true".into()
     } else {
         format!("(forall (({q} Int)) (=> (and (<= 0 {q}) (< {q} {len})) {dom}))")
-    }
+    })
 }
 
 fn check_defined(vc: &mut Vc, ctx: &[String], def: String, label: &str) {
@@ -1568,7 +2590,14 @@ fn make_initial_state(vc: &mut Vc, args: &[(String, Ty)]) -> R<(State, Vec<Strin
     let mut assumptions = vec![];
     for (name, ty) in args {
         match ty {
-            Ty::Bool | Ty::Int(..) | Ty::Record(_) | Ty::Enum(_) => {
+            Ty::Bool
+            | Ty::Int(..)
+            | Ty::Text
+            | Ty::Slice(_)
+            | Ty::Record(_)
+            | Ty::Enum(_)
+            | Ty::Option(_)
+            | Ty::Result(..) => {
                 let sort = sort_of(ty)?;
                 let sym = vc.smt.fresh_const(&format!("s_{name}"), &sort);
                 let dom = vc.domain(ty, &sym)?;
@@ -1618,7 +2647,7 @@ fn check_return(
     let ctx = add_ctx(base, &path.assume);
     match (&proc.out, value) {
         (Some(ty), Some(expr)) => {
-            let (term, def) = encode_to_smt(vc, expr, &path.state, None)?;
+            let (term, def) = encode_expected(vc, expr, &path.state, None, Some(ty))?;
             check_defined(vc, &ctx, def.clone(), "return value");
             let ctx2 = add_ctx(&ctx, &[def]);
             check_domain(vc, &ctx2, ty, &term, "return result domain")?;
@@ -1626,10 +2655,7 @@ fn check_return(
                 term,
                 ty: ty.clone(),
             };
-            let mut env = Map::new();
-            for (k, v) in &path.state.vars {
-                env.insert(k.clone(), v.term.clone());
-            }
+            let env = path.state.vars.clone();
             let (q, qd) = vc.encode(&proc.q, &path.state, Some(old), &env, Some(&res))?;
             check_defined(vc, &ctx2, qd, "postcondition");
             check_goal(vc, &ctx2, q, "postcondition at return");
@@ -1692,6 +2718,100 @@ fn collect_modified(
     }
 }
 
+fn exec_builtin_call(
+    vc: &mut Vc,
+    base: &[String],
+    path: &Path,
+    name: &str,
+    args: &[E],
+    mode: &CallMode,
+) -> R<Path> {
+    let (arg_types, out_ty, _effect) =
+        builtin_proc(name).ok_or_else(|| format!("unknown builtin {name}"))?;
+    let ctx = add_ctx(base, &path.assume);
+    let mut defs = vec![];
+    for (arg, pty) in args.iter().zip(&arg_types) {
+        let (term, def) = encode_expected(vc, arg, &path.state, None, Some(pty))?;
+        check_defined(vc, &ctx, def.clone(), "builtin argument definedness");
+        let ctx2 = add_ctx(
+            &ctx,
+            &defs
+                .iter()
+                .cloned()
+                .chain([def.clone()])
+                .collect::<Vec<_>>(),
+        );
+        check_domain(vc, &ctx2, pty, &term, "builtin argument domain")?;
+        defs.push(def);
+    }
+    let mut result_state = path.state.clone();
+    match (mode, out_ty) {
+        (CallMode::Discard, None) => {}
+        (CallMode::Discard, Some(_)) => {
+            return Err(format!("call to {name} returns a value; bind it").into());
+        }
+        (CallMode::Bind { name: var, ty, .. }, Some(src_ty)) => {
+            if !kind_compatible(&src_ty, ty) {
+                return Err(format!("type mismatch binding result of {name}").into());
+            }
+            let sort = sort_of(ty)?;
+            let fresh = vc.smt.fresh_const("io_res", &sort);
+            let dom = vc.domain(ty, &fresh)?;
+            let mut assume = path.assume.clone();
+            if dom != "true" {
+                assume.push(dom);
+            }
+            result_state.vars.insert(
+                var.clone(),
+                SVal {
+                    term: fresh,
+                    ty: ty.clone(),
+                },
+            );
+            return Ok(Path {
+                state: result_state,
+                assume,
+                control: Control::Normal,
+            });
+        }
+        (CallMode::Assign { name: var }, Some(src_ty)) => {
+            let target = result_state
+                .vars
+                .get(var)
+                .cloned()
+                .ok_or_else(|| format!("unknown variable {var}"))?;
+            if !kind_compatible(&src_ty, &target.ty) {
+                return Err(format!("type mismatch assigning result of {name}").into());
+            }
+            let sort = sort_of(&target.ty)?;
+            let fresh = vc.smt.fresh_const("io_res", &sort);
+            let dom = vc.domain(&target.ty, &fresh)?;
+            let mut assume = path.assume.clone();
+            if dom != "true" {
+                assume.push(dom);
+            }
+            result_state.vars.insert(
+                var.clone(),
+                SVal {
+                    term: fresh,
+                    ty: target.ty,
+                },
+            );
+            return Ok(Path {
+                state: result_state,
+                assume,
+                control: Control::Normal,
+            });
+        }
+        (_, None) => return Err(format!("procedure {name} has no result").into()),
+    }
+    Ok(Path {
+        state: result_state,
+        assume: path.assume.clone(),
+        control: Control::Normal,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn exec_call(
     vc: &mut Vc,
@@ -1709,7 +2829,7 @@ fn exec_call(
         if pty.array() {
             arg_terms.push(String::new());
         } else {
-            let (term, def) = encode_to_smt(vc, arg, &path.state, None)?;
+            let (term, def) = encode_expected(vc, arg, &path.state, None, Some(pty))?;
             check_defined(vc, &ctx, def.clone(), "call argument definedness");
             arg_terms.push(term);
             arg_defs.push(def);
@@ -1726,7 +2846,7 @@ fn exec_call(
                 .get(&arg.0)
                 .cloned()
                 .ok_or_else(|| format!("unknown array argument {}", arg.0))?;
-            let dom = array_elem_domain_formula(vc, elem, &arr.len, &arr.elems);
+            let dom = array_elem_domain_formula(vc, elem, &arr.len, &arr.elems)?;
             if dom != "true" {
                 check_goal(vc, &ctx2, dom, "call array element domain");
             }
@@ -2075,7 +3195,7 @@ fn exec_stmts(
             let ctx = add_ctx(base, &path.assume);
             match stmt {
                 Stmt::Let { name, ty, init, .. } => {
-                    let (term, def) = encode_to_smt(vc, init, &path.state, None)?;
+                    let (term, def) = encode_expected(vc, init, &path.state, None, Some(ty))?;
                     check_defined(vc, &ctx, def.clone(), "local initializer");
                     let ctx2 = add_ctx(&ctx, &[def]);
                     check_domain(vc, &ctx2, ty, &term, "local initializer domain")?;
@@ -2105,7 +3225,8 @@ fn exec_stmts(
                         .get(name)
                         .cloned()
                         .ok_or_else(|| format!("unknown variable {name}"))?;
-                    let (term, def) = encode_to_smt(vc, value, &path.state, None)?;
+                    let (term, def) =
+                        encode_expected(vc, value, &path.state, None, Some(&target.ty))?;
                     check_defined(vc, &ctx, def.clone(), "assignment definedness");
                     let ctx2 = add_ctx(&ctx, &[def]);
                     check_domain(vc, &ctx2, &target.ty, &term, "assignment domain")?;
@@ -2140,7 +3261,7 @@ fn exec_stmts(
                         .cloned()
                         .ok_or_else(|| format!("unknown array {array}"))?;
                     let (idx, di) = encode_to_smt(vc, index, &path.state, None)?;
-                    let (val, dv) = encode_to_smt(vc, value, &path.state, None)?;
+                    let (val, dv) = encode_expected(vc, value, &path.state, None, Some(&arr.elem))?;
                     check_defined(vc, &ctx, di.clone(), "array index definedness");
                     check_defined(vc, &ctx, dv.clone(), "array value definedness");
                     let ctx2 = add_ctx(&ctx, &[di, dv]);
@@ -2231,13 +3352,18 @@ fn exec_stmts(
                     args,
                     mode,
                 } => {
-                    let callee = vc
-                        .procs
-                        .get(callee_name)
-                        .cloned()
-                        .ok_or_else(|| format!("unknown procedure {callee_name}"))?;
-                    let out = exec_call(vc, proc, base, &path, &callee, args, mode)?;
-                    next.push(out);
+                    if builtin_proc(callee_name).is_some() {
+                        let out = exec_builtin_call(vc, base, &path, callee_name, args, mode)?;
+                        next.push(out);
+                    } else {
+                        let callee = vc
+                            .procs
+                            .get(callee_name)
+                            .cloned()
+                            .ok_or_else(|| format!("unknown procedure {callee_name}"))?;
+                        let out = exec_call(vc, proc, base, &path, &callee, args, mode)?;
+                        next.push(out);
+                    }
                 }
                 Stmt::Break => {
                     let mut p = path;
@@ -2284,7 +3410,7 @@ fn verify_pure_function(vc: &mut Vc, f: &Fun) -> R<()> {
         .body
         .as_ref()
         .ok_or_else(|| format!("{}: explicit body required", f.name))?;
-    let (bt, bd) = encode_to_smt(vc, body, &state, None)?;
+    let (bt, bd) = encode_expected(vc, body, &state, None, Some(&f.out))?;
     check_defined(vc, &base, bd.clone(), "body definedness");
     let mut base2 = add_ctx(&base, &[bd]);
     base2.extend(vc.rec_assumptions.clone());
@@ -2293,10 +3419,7 @@ fn verify_pure_function(vc: &mut Vc, f: &Fun) -> R<()> {
         term: bt,
         ty: f.out.clone(),
     };
-    let mut env = Map::new();
-    for (k, v) in &state.vars {
-        env.insert(k.clone(), v.term.clone());
-    }
+    let env = state.vars.clone();
     let (q, qd) = vc.encode(&f.q, &state, None, &env, Some(&result))?;
     check_defined(vc, &base2, qd.clone(), "postcondition");
     check_goal(vc, &add_ctx(&base2, &[qd]), q, "postcondition");
@@ -2364,10 +3487,7 @@ fn verify_proc(vc: &mut Vc, proc: &Proc) -> R<()> {
         base = ctx;
     }
     // Postcondition definedness for every accepted result.
-    let mut env = Map::new();
-    for (k, v) in &state.vars {
-        env.insert(k.clone(), v.term.clone());
-    }
+    let env = state.vars.clone();
     if let Some(out) = &proc.out {
         let mut assumptions = base.clone();
         let generic = vc.smt.fresh_const("res", &sort_of(out)?);
@@ -2498,61 +3618,217 @@ fn run_solver(smt: &SmtBuilder, z3: &str) -> R<()> {
     Ok(())
 }
 
-fn datatype_declarations(
+fn collect_type_deps(ty: &Ty, out: &mut Vec<Ty>) {
+    out.push(ty.clone());
+    match ty {
+        Ty::Array(elem) | Ty::Slice(elem) | Ty::Option(elem) => collect_type_deps(elem, out),
+        Ty::Result(ok, err) => {
+            collect_type_deps(ok, out);
+            collect_type_deps(err, out);
+        }
+        _ => {}
+    }
+}
+
+fn collect_stmt_type_deps(stmts: &[Stmt], out: &mut Vec<Ty>) {
+    for stmt in stmts {
+        match stmt {
+            Stmt::Let { ty, .. } => collect_type_deps(ty, out),
+            Stmt::Call {
+                mode: CallMode::Bind { ty, .. },
+                ..
+            } => collect_type_deps(ty, out),
+            Stmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                collect_stmt_type_deps(then_body, out);
+                collect_stmt_type_deps(else_body, out);
+            }
+            Stmt::While { body, .. } | Stmt::Block(body) => collect_stmt_type_deps(body, out),
+            _ => {}
+        }
+    }
+}
+
+fn emit_datatype(
+    ty: &Ty,
     records: &Map<String, RecordDecl>,
     enums: &Map<String, EnumDecl>,
-) -> String {
-    let mut out = String::new();
-    for rec in records.values() {
-        let ctor = if rec.fields.is_empty() {
-            format!("mk_{}", rec.name)
-        } else {
+    emitted: &mut BTreeSet<String>,
+    out: &mut String,
+) -> R<()> {
+    match ty {
+        Ty::Bool | Ty::Int(..) | Ty::Text => Ok(()),
+        Ty::Record(name) => {
+            let key = format!("R_{name}");
+            if !emitted.insert(key) {
+                return Ok(());
+            }
+            let rec = records
+                .get(name)
+                .ok_or_else(|| format!("unknown record {name}"))?;
+            for (_, fty) in &rec.fields {
+                emit_datatype(fty, records, enums, emitted, out)?;
+            }
             let selectors = rec
                 .fields
                 .iter()
-                .map(|(field, ty)| match ty {
-                    Ty::Int(..) => format!("(f_{field} Int)"),
-                    Ty::Bool => format!("(f_{field} Bool)"),
-                    _ => format!("(f_{field} Int)"),
-                })
-                .collect::<Vec<_>>()
+                .map(|(field, fty)| Ok(format!("(f_{field} {})", sort_of(fty)?)))
+                .collect::<R<Vec<_>>>()?
                 .join(" ");
-            format!("(mk_{} {selectors})", rec.name)
-        };
-        out.push_str(&format!(
-            "(declare-datatypes ((R_{} 0)) (({ctor})))\n",
-            rec.name
-        ));
-    }
-    for decl in enums.values() {
-        let variants = decl
-            .variants
-            .iter()
-            .map(|(variant, payload)| {
-                if payload.is_empty() {
-                    format!("v_{variant}")
-                } else {
-                    let selectors = payload
-                        .iter()
-                        .enumerate()
-                        .map(|(i, ty)| match ty {
-                            Ty::Int(..) => format!("(s_{variant}_{i} Int)"),
-                            Ty::Bool => format!("(s_{variant}_{i} Bool)"),
-                            _ => format!("(s_{variant}_{i} Int)"),
-                        })
-                        .collect::<Vec<_>>()
-                        .join(" ");
-                    format!("(v_{variant} {selectors})")
+            let ctor = if selectors.is_empty() {
+                format!("mk_{name}")
+            } else {
+                format!("(mk_{name} {selectors})")
+            };
+            out.push_str(&format!("(declare-datatypes ((R_{name} 0)) (({ctor})))\n"));
+            Ok(())
+        }
+        Ty::Enum(name) => {
+            let key = format!("E_{name}");
+            if !emitted.insert(key) {
+                return Ok(());
+            }
+            let decl = enums
+                .get(name)
+                .ok_or_else(|| format!("unknown enum {name}"))?;
+            for (_, payload) in &decl.variants {
+                for pty in payload {
+                    emit_datatype(pty, records, enums, emitted, out)?;
                 }
-            })
-            .collect::<Vec<_>>()
-            .join(" ");
-        out.push_str(&format!(
-            "(declare-datatypes ((E_{} 0)) (({variants})))\n",
-            decl.name
-        ));
+            }
+            let variants = decl
+                .variants
+                .iter()
+                .map(|(variant, payload)| {
+                    if payload.is_empty() {
+                        Ok(format!("v_{variant}"))
+                    } else {
+                        Ok(format!(
+                            "(v_{variant} {})",
+                            payload
+                                .iter()
+                                .enumerate()
+                                .map(|(i, pty)| Ok(format!("(s_{variant}_{i} {})", sort_of(pty)?)))
+                                .collect::<R<Vec<_>>>()?
+                                .join(" ")
+                        ))
+                    }
+                })
+                .collect::<R<Vec<_>>>()?
+                .join(" ");
+            out.push_str(&format!(
+                "(declare-datatypes ((E_{name} 0)) (({variants})))\n"
+            ));
+            Ok(())
+        }
+        Ty::Option(inner) => {
+            let key = format!("Opt_{}", opt_key(inner));
+            if !emitted.insert(key.clone()) {
+                return Ok(());
+            }
+            emit_datatype(inner, records, enums, emitted, out)?;
+            let sort = sort_of(inner)?;
+            let none = opt_tag("none", inner);
+            let some = opt_tag("some", inner);
+            let sel = opt_sel("some", inner);
+            let variants = format!("{none} ({some} ({sel} {sort}))");
+            out.push_str(&format!("(declare-datatypes (({key} 0)) (({variants})))\n"));
+            Ok(())
+        }
+        Ty::Result(ok, err) => {
+            let key = format!("Res_{}", res_key(ok, err));
+            if !emitted.insert(key.clone()) {
+                return Ok(());
+            }
+            emit_datatype(ok, records, enums, emitted, out)?;
+            emit_datatype(err, records, enums, emitted, out)?;
+            let ok_sort = sort_of(ok)?;
+            let err_sort = sort_of(err)?;
+            let ok_tag = res_tag("ok", ok, err);
+            let err_tag = res_tag("err", ok, err);
+            let ok_sel = res_sel("ok", ok, err);
+            let err_sel = res_sel("err", ok, err);
+            let variants =
+                format!("({ok_tag} ({ok_sel} {ok_sort})) ({err_tag} ({err_sel} {err_sort}))");
+            out.push_str(&format!("(declare-datatypes (({key} 0)) (({variants})))\n"));
+            Ok(())
+        }
+        Ty::Array(elem) | Ty::Slice(elem) => {
+            let key = format!("Arr_{}", arr_key(elem));
+            if !emitted.insert(key.clone()) {
+                return Ok(());
+            }
+            emit_datatype(elem, records, enums, emitted, out)?;
+            let sort = sort_of(elem)?;
+            let len = format!("ax_alen_{}", arr_key(elem));
+            let data = format!("ax_adata_{}", arr_key(elem));
+            let ctor = format!(
+                "(mkarr_{} ({len} Int) ({data} (Array Int {sort})))",
+                arr_key(elem)
+            );
+            out.push_str(&format!("(declare-datatypes (({key} 0)) (({ctor})))\n"));
+            Ok(())
+        }
     }
-    out
+}
+
+fn datatype_declarations(
+    module: &Module,
+    records: &Map<String, RecordDecl>,
+    enums: &Map<String, EnumDecl>,
+) -> R<String> {
+    let mut types = vec![];
+    for rec in &module.records {
+        for (_, ty) in &rec.fields {
+            collect_type_deps(ty, &mut types);
+        }
+    }
+    for decl in &module.enums {
+        for (_, payload) in &decl.variants {
+            for ty in payload {
+                collect_type_deps(ty, &mut types);
+            }
+        }
+    }
+    for f in &module.funs {
+        for (_, ty) in &f.args {
+            collect_type_deps(ty, &mut types);
+        }
+        collect_type_deps(&f.out, &mut types);
+    }
+    for p in &module.procs {
+        for (_, ty) in &p.args {
+            collect_type_deps(ty, &mut types);
+        }
+        if let Some(ty) = &p.out {
+            collect_type_deps(ty, &mut types);
+        }
+        collect_stmt_type_deps(&p.body, &mut types);
+    }
+    collect_type_deps(&Ty::Option(Box::new(Ty::Text)), &mut types);
+    collect_type_deps(
+        &Ty::Result(Box::new(int_ty()), Box::new(Ty::Text)),
+        &mut types,
+    );
+    collect_type_deps(
+        &Ty::Result(Box::new(Ty::Bool), Box::new(Ty::Text)),
+        &mut types,
+    );
+    let mut out = String::new();
+    let mut emitted = BTreeSet::new();
+    for ty in &types {
+        emit_datatype(ty, records, enums, &mut emitted, &mut out)?;
+    }
+    out.push_str("(declare-fun ax_parse_int (String) Res_i_s)\n");
+    out.push_str("(declare-fun ax_parse_bool (String) Res_b_s)\n");
+    out.push_str("(declare-fun ax_int_to_text (Int) String)\n");
+    out.push_str("(declare-fun ax_trim (String) String)\n");
+    out.push_str("(assert (forall ((s String)) (=> ((_ is err_i_s) (ax_parse_int s)) (> (str.len (ax_err_i_s (ax_parse_int s))) 0))))\n");
+    out.push_str("(assert (forall ((s String)) (=> ((_ is err_b_s) (ax_parse_bool s)) (> (str.len (ax_err_b_s (ax_parse_bool s))) 0))))\n");
+    Ok(out)
 }
 
 pub(super) fn verify_module(module: Module, z3: Option<&str>) -> R<(Module, Vec<String>)> {
@@ -2583,7 +3859,7 @@ pub(super) fn verify_module(module: Module, z3: Option<&str>) -> R<(Module, Vec<
         .iter()
         .map(|e| (e.name.clone(), e.clone()))
         .collect();
-    let datatypes = datatype_declarations(&records, &enums);
+    let datatypes = datatype_declarations(&module, &records, &enums)?;
     let mut lines = vec![];
     for rec in &module.records {
         budget::phase(format!("{}: record invariant verification", rec.name))?;
@@ -2618,9 +3894,21 @@ pub(super) fn verify_module(module: Module, z3: Option<&str>) -> R<(Module, Vec<
                 },
             );
         }
+        let mut previous = "true".to_string();
         for inv in &rec.invariants {
-            let (_t, d) = vc.encode(inv, &state, None, &Map::new(), None)?;
-            check_defined(&mut vc, &assumptions, d, "record invariant definedness");
+            let (t, d) = vc.encode(inv, &state, None, &Map::new(), None)?;
+            let guarded = if previous == "true" {
+                d
+            } else {
+                format!("(=> {previous} {d})")
+            };
+            check_defined(
+                &mut vc,
+                &assumptions,
+                guarded,
+                "record invariant definedness",
+            );
+            previous = and_s(previous, t);
         }
         run_solver(&vc.smt, z3).map_err(|d| d.context(rec.name.clone()))?;
         lines.push(format!("{}: verified record invariant", rec.name));

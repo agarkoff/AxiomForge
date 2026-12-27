@@ -40,12 +40,59 @@ struct Runtime {
     array_len: FuncId,
     array_get: FuncId,
     array_set: FuncId,
+    array_slice: FuncId,
     fail: FuncId,
     alloc: FuncId,
+    text_literal: FuncId,
+    text_len: FuncId,
+    text_eq: FuncId,
+    text_ne: FuncId,
+    text_lt: FuncId,
+    text_le: FuncId,
+    text_gt: FuncId,
+    text_ge: FuncId,
+    text_concat: FuncId,
+    text_slice: FuncId,
+    starts_with: FuncId,
+    trim: FuncId,
+    parse_int: FuncId,
+    parse_bool: FuncId,
+    int_to_text: FuncId,
+    read_line: FuncId,
+    print_text: FuncId,
+    println_text: FuncId,
+    println_int: FuncId,
+    println_bool: FuncId,
+    read_file: FuncId,
+    write_file: FuncId,
+    make_some: FuncId,
+    make_none: FuncId,
+    make_ok: FuncId,
+    make_err: FuncId,
 }
 
 fn declare_runtime(module: &mut ObjectModule) -> R<Runtime> {
-    let unary = ["axiom_neg", "axiom_array_len", "axiom_alloc"];
+    let unary = [
+        "axiom_neg",
+        "axiom_array_len",
+        "axiom_alloc",
+        "axiom_text_literal",
+        "axiom_text_len",
+        "axiom_text_trim",
+        "axiom_parse_int",
+        "axiom_parse_bool",
+        "axiom_int_to_text",
+        "axiom_read_line",
+        "axiom_print_text",
+        "axiom_println_text",
+        "axiom_println_int",
+        "axiom_println_bool",
+        "axiom_read_file",
+        "axiom_make_some",
+        "axiom_make_none",
+        "axiom_make_ok",
+        "axiom_make_err",
+    ];
     let binary = [
         "axiom_add",
         "axiom_sub",
@@ -59,7 +106,17 @@ fn declare_runtime(module: &mut ObjectModule) -> R<Runtime> {
         "axiom_gt",
         "axiom_ge",
         "axiom_array_get",
+        "axiom_text_eq",
+        "axiom_text_ne",
+        "axiom_text_lt",
+        "axiom_text_le",
+        "axiom_text_gt",
+        "axiom_text_ge",
+        "axiom_text_concat",
+        "axiom_text_starts_with",
+        "axiom_write_file",
     ];
+    let ternary = ["axiom_array_set", "axiom_array_slice", "axiom_text_slice"];
     let mut ids: Map<String, FuncId> = Map::new();
     for name in unary {
         let mut sig = module.make_signature();
@@ -84,14 +141,19 @@ fn declare_runtime(module: &mut ObjectModule) -> R<Runtime> {
                 .map_err(|e| format!("codegen: {e}"))?,
         );
     }
-    let mut array_set_sig = module.make_signature();
-    array_set_sig.params.push(AbiParam::new(I64));
-    array_set_sig.params.push(AbiParam::new(I64));
-    array_set_sig.params.push(AbiParam::new(I64));
-    array_set_sig.returns.push(AbiParam::new(I64));
-    let array_set = module
-        .declare_function("axiom_array_set", Linkage::Import, &array_set_sig)
-        .map_err(|e| format!("codegen: {e}"))?;
+    for name in ternary {
+        let mut sig = module.make_signature();
+        sig.params.push(AbiParam::new(I64));
+        sig.params.push(AbiParam::new(I64));
+        sig.params.push(AbiParam::new(I64));
+        sig.returns.push(AbiParam::new(I64));
+        ids.insert(
+            name.into(),
+            module
+                .declare_function(name, Linkage::Import, &sig)
+                .map_err(|e| format!("codegen: {e}"))?,
+        );
+    }
     let mut fail_sig = module.make_signature();
     fail_sig.returns.push(AbiParam::new(I64));
     let fail = module
@@ -112,9 +174,36 @@ fn declare_runtime(module: &mut ObjectModule) -> R<Runtime> {
         ge: ids["axiom_ge"],
         array_len: ids["axiom_array_len"],
         array_get: ids["axiom_array_get"],
-        array_set,
+        array_set: ids["axiom_array_set"],
+        array_slice: ids["axiom_array_slice"],
         fail,
         alloc: ids["axiom_alloc"],
+        text_literal: ids["axiom_text_literal"],
+        text_len: ids["axiom_text_len"],
+        text_eq: ids["axiom_text_eq"],
+        text_ne: ids["axiom_text_ne"],
+        text_lt: ids["axiom_text_lt"],
+        text_le: ids["axiom_text_le"],
+        text_gt: ids["axiom_text_gt"],
+        text_ge: ids["axiom_text_ge"],
+        text_concat: ids["axiom_text_concat"],
+        text_slice: ids["axiom_text_slice"],
+        starts_with: ids["axiom_text_starts_with"],
+        trim: ids["axiom_text_trim"],
+        parse_int: ids["axiom_parse_int"],
+        parse_bool: ids["axiom_parse_bool"],
+        int_to_text: ids["axiom_int_to_text"],
+        read_line: ids["axiom_read_line"],
+        print_text: ids["axiom_print_text"],
+        println_text: ids["axiom_println_text"],
+        println_int: ids["axiom_println_int"],
+        println_bool: ids["axiom_println_bool"],
+        read_file: ids["axiom_read_file"],
+        write_file: ids["axiom_write_file"],
+        make_some: ids["axiom_make_some"],
+        make_none: ids["axiom_make_none"],
+        make_ok: ids["axiom_make_ok"],
+        make_err: ids["axiom_make_err"],
     })
 }
 
@@ -125,38 +214,27 @@ fn truthy(b: &mut FunctionBuilder, value: Value) -> Value {
 
 struct Layout {
     field_index: Map<String, usize>,
-    record_fields: Map<String, Vec<String>>,
-    variant_tag: Map<String, usize>,
-    variant_arity: Map<String, usize>,
+    record_fields: Map<String, Vec<(String, Ty)>>,
+    enum_variants: Map<String, Vec<(String, Vec<Ty>)>>,
 }
 
 fn build_layout(module: &Module) -> Layout {
     let mut field_index = Map::new();
     let mut record_fields = Map::new();
     for rec in &module.records {
-        let fields = rec
-            .fields
-            .iter()
-            .map(|(f, _)| f.clone())
-            .collect::<Vec<_>>();
-        for (i, field) in fields.iter().enumerate() {
+        for (i, (field, _)) in rec.fields.iter().enumerate() {
             field_index.insert(field.clone(), i);
         }
-        record_fields.insert(rec.name.clone(), fields);
+        record_fields.insert(rec.name.clone(), rec.fields.clone());
     }
-    let mut variant_tag = Map::new();
-    let mut variant_arity = Map::new();
+    let mut enum_variants = Map::new();
     for decl in &module.enums {
-        for (i, (variant, payload)) in decl.variants.iter().enumerate() {
-            variant_tag.insert(variant.clone(), i);
-            variant_arity.insert(variant.clone(), payload.len());
-        }
+        enum_variants.insert(decl.name.clone(), decl.variants.clone());
     }
     Layout {
         field_index,
         record_fields,
-        variant_tag,
-        variant_arity,
+        enum_variants,
     }
 }
 
@@ -164,18 +242,9 @@ struct Cg<'a> {
     module: &'a mut ObjectModule,
     rt: &'a Runtime,
     func_ids: &'a Map<String, FuncId>,
-    func_bool: &'a Map<String, bool>,
-    array_bool: &'a Map<String, bool>,
+    func_types: &'a Map<String, Ty>,
+    literals: &'a Map<String, usize>,
     layout: &'a Layout,
-}
-
-fn array_bool_map(args: &[(String, Ty)]) -> Map<String, bool> {
-    args.iter()
-        .filter_map(|(name, ty)| match ty {
-            Ty::Array(elem) => Some((name.clone(), elem.boolean())),
-            _ => None,
-        })
-        .collect()
 }
 
 impl Cg<'_> {
@@ -224,33 +293,139 @@ impl Cg<'_> {
         acc
     }
 
-    fn bool_expr(&self, x: &E, types: &Map<String, bool>) -> bool {
-        match x.0.as_str() {
-            "true" | "false" => true,
-            "neg" => false,
-            "not" => true,
-            "and" | "or" | "guard" => true,
-            "==" | "!=" | "<" | "<=" | ">" | ">=" => true,
-            "forall_b" | "exists_b" => true,
-            "index" => x.1.first().is_some_and(|a| {
-                a.1.is_empty() && self.array_bool.get(&a.0).copied().unwrap_or(false)
-            }),
-            "if" => self.bool_expr(&x.1[1], types),
-            "match" => {
-                x.1.get(1)
-                    .is_some_and(|arm| !arm.1.is_empty() && self.bool_expr(&arm.1[0], types))
+    fn variants_of(&self, ty: &Ty) -> R<Vec<(String, Vec<Ty>)>> {
+        match ty {
+            Ty::Enum(name) => self
+                .layout
+                .enum_variants
+                .get(name)
+                .cloned()
+                .ok_or_else(|| format!("codegen: unknown enum {name}").into()),
+            Ty::Option(inner) => Ok(vec![
+                ("Some".into(), vec![(**inner).clone()]),
+                ("None".into(), vec![]),
+            ]),
+            Ty::Result(ok, err) => Ok(vec![
+                ("Ok".into(), vec![(**ok).clone()]),
+                ("Err".into(), vec![(**err).clone()]),
+            ]),
+            _ => Err("codegen: match expects an enum, Option or Result".into()),
+        }
+    }
+
+    fn expr_type(&self, x: &E, types: &Map<String, Ty>) -> R<Ty> {
+        let op = x.0.as_str();
+        if op == "text_lit" {
+            return Ok(Ty::Text);
+        }
+        if x.1.is_empty() && !op.starts_with("record_new:") && !op.starts_with("enum_new:") {
+            if matches!(op, "true" | "false") {
+                return Ok(Ty::Bool);
             }
-            "field" => false,
-            op if op.starts_with("record_new:") || op.starts_with("enum_new:") => false,
-            op if op.starts_with('@') => self.func_bool.get(&op[1..]).copied().unwrap_or(false),
-            op if x.1.is_empty() => {
-                if op.parse::<N>().is_ok() {
-                    false
+            if op.parse::<N>().is_ok() {
+                return Ok(Ty::Int(None, None));
+            }
+            if let Some(ty) = types.get(op) {
+                return Ok(ty.clone());
+            }
+            return Err(format!("codegen: unknown type for variable {op}").into());
+        }
+        match op {
+            "neg" | "-" | "*" | "/" | "%" | "@length" => Ok(Ty::Int(None, None)),
+            "not" | "and" | "or" | "==" | "!=" | "<" | "<=" | ">" | ">=" | "forall_b"
+            | "exists_b" | "@starts_with" => Ok(Ty::Bool),
+            "+" => {
+                if self.expr_type(&x.1[0], types)? == Ty::Text {
+                    Ok(Ty::Text)
                 } else {
-                    types.get(op).copied().unwrap_or(false)
+                    Ok(Ty::Int(None, None))
                 }
             }
-            _ => false,
+            "@concat" | "@trim" | "@int_to_text" => Ok(Ty::Text),
+            "@parse_int" => Ok(Ty::Result(
+                Box::new(Ty::Int(None, None)),
+                Box::new(Ty::Text),
+            )),
+            "@parse_bool" => Ok(Ty::Result(Box::new(Ty::Bool), Box::new(Ty::Text))),
+            "@slice" => match self.expr_type(&x.1[0], types)? {
+                Ty::Text => Ok(Ty::Text),
+                Ty::Array(elem) | Ty::Slice(elem) => Ok(Ty::Slice(elem)),
+                _ => Err("codegen: slice expects Text or an array".into()),
+            },
+            "if" => match self.expr_type(&x.1[1], types) {
+                Ok(t) => Ok(t),
+                Err(_) => self.expr_type(&x.1[2], types),
+            },
+            "index" => match self.expr_type(&x.1[0], types)? {
+                Ty::Array(elem) | Ty::Slice(elem) => Ok(*elem),
+                Ty::Text => Ok(Ty::Text),
+                _ => Err("codegen: index expects an array or slice".into()),
+            },
+            "field" => {
+                let base = self.expr_type(&x.1[0], types)?;
+                let Ty::Record(name) = base else {
+                    return Err("codegen: field access expects a record".into());
+                };
+                let field = &x.1[1].0;
+                let fields = self
+                    .layout
+                    .record_fields
+                    .get(&name)
+                    .ok_or_else(|| format!("codegen: unknown record {name}"))?;
+                let (_, ty) = fields
+                    .iter()
+                    .find(|(n, _)| n == field)
+                    .ok_or_else(|| format!("codegen: unknown field {field} in {name}"))?;
+                Ok(ty.clone())
+            }
+            "record_update" => self.expr_type(&x.1[0], types),
+            "some" => Ok(Ty::Option(Box::new(self.expr_type(&x.1[0], types)?))),
+            "option_none" | "ok" | "err" => {
+                Err(format!("codegen: cannot infer type of {op}").into())
+            }
+            "match" => {
+                let scrut_ty = self.expr_type(&x.1[0], types)?;
+                let variants = self.variants_of(&scrut_ty)?;
+                for arm in &x.1[1..] {
+                    let rest = arm
+                        .0
+                        .strip_prefix("arm:")
+                        .ok_or("codegen: malformed match arm")?;
+                    let (variant, pats_text) =
+                        rest.split_once(':').ok_or("codegen: malformed match arm")?;
+                    if let Some((_, payload)) = variants.iter().find(|(v, _)| v == variant) {
+                        let pats: Vec<&str> = if pats_text.is_empty() {
+                            vec![]
+                        } else {
+                            pats_text.split(',').collect()
+                        };
+                        if pats.len() == payload.len() {
+                            let mut inner_types = types.clone();
+                            for (pat, pty) in pats.iter().zip(payload) {
+                                inner_types.insert((*pat).into(), pty.clone());
+                            }
+                            return self.expr_type(&arm.1[0], &inner_types);
+                        }
+                    }
+                }
+                Err("codegen: cannot infer match type".into())
+            }
+            s if s.starts_with("record_new:") => Ok(Ty::Record(s["record_new:".len()..].into())),
+            s if s.starts_with("enum_new:") => {
+                let rest = &s["enum_new:".len()..];
+                let (name, _) = rest
+                    .split_once(':')
+                    .ok_or("codegen: malformed enum constructor")?;
+                Ok(Ty::Enum(name.into()))
+            }
+            s if s.starts_with('@') => {
+                let name = &s[1..];
+                self.func_types
+                    .get(name)
+                    .cloned()
+                    .ok_or_else(|| format!("codegen: unknown function {name}").into())
+            }
+            _ => Err(format!("codegen: cannot infer type of expression {op}").into()),
         }
     }
 
@@ -259,7 +434,7 @@ impl Cg<'_> {
         b: &mut FunctionBuilder,
         x: &E,
         vals: &Map<String, Value>,
-        types: &Map<String, bool>,
+        types: &Map<String, Ty>,
     ) -> R<Value> {
         let op = x.0.as_str();
         if op == "true" {
@@ -267,6 +442,28 @@ impl Cg<'_> {
         }
         if op == "false" {
             return Ok(b.ins().iconst(I64, 0));
+        }
+        if op == "text_lit" {
+            let content = &x.1.first().ok_or("codegen: malformed text literal")?.0;
+            let id = *self
+                .literals
+                .get(content)
+                .ok_or_else(|| format!("codegen: unknown text literal {content:?}"))?;
+            let id_val = b.ins().iconst(I64, id as i64);
+            return Ok(self.call_rt(b, self.rt.text_literal, &[id_val]));
+        }
+        if op == "option_none" {
+            let zero = b.ins().iconst(I64, 0);
+            return Ok(self.call_rt(b, self.rt.make_none, &[zero]));
+        }
+        if (op == "some" || op == "ok" || op == "err") && x.1.len() == 1 {
+            let value = self.emit(b, &x.1[0], vals, types)?;
+            let id = match op {
+                "some" => self.rt.make_some,
+                "ok" => self.rt.make_ok,
+                _ => self.rt.make_err,
+            };
+            return Ok(self.call_rt(b, id, &[value]));
         }
         if x.1.is_empty() && !op.starts_with("record_new:") && !op.starts_with("enum_new:") {
             if let Ok(n) = op.parse::<N>() {
@@ -281,8 +478,55 @@ impl Cg<'_> {
             if x.1.len() != 1 {
                 return Err("codegen: length expects one argument".into());
             }
-            let array = self.emit(b, &x.1[0], vals, types)?;
-            return Ok(self.call_rt(b, self.rt.array_len, &[array]));
+            let ty = self.expr_type(&x.1[0], types)?;
+            let value = self.emit(b, &x.1[0], vals, types)?;
+            let id = if ty == Ty::Text {
+                self.rt.text_len
+            } else {
+                self.rt.array_len
+            };
+            return Ok(self.call_rt(b, id, &[value]));
+        }
+        if op == "@slice" {
+            if x.1.len() != 3 {
+                return Err("codegen: slice expects value and two indices".into());
+            }
+            let ty = self.expr_type(&x.1[0], types)?;
+            let base = self.emit(b, &x.1[0], vals, types)?;
+            let lo = self.emit(b, &x.1[1], vals, types)?;
+            let hi = self.emit(b, &x.1[2], vals, types)?;
+            let id = if ty == Ty::Text {
+                self.rt.text_slice
+            } else {
+                self.rt.array_slice
+            };
+            return Ok(self.call_rt(b, id, &[base, lo, hi]));
+        }
+        if op == "@starts_with" {
+            let a = self.emit(b, &x.1[0], vals, types)?;
+            let c = self.emit(b, &x.1[1], vals, types)?;
+            return Ok(self.call_rt(b, self.rt.starts_with, &[a, c]));
+        }
+        if op == "@concat" {
+            let a = self.emit(b, &x.1[0], vals, types)?;
+            let c = self.emit(b, &x.1[1], vals, types)?;
+            return Ok(self.call_rt(b, self.rt.text_concat, &[a, c]));
+        }
+        if op == "@trim" {
+            let a = self.emit(b, &x.1[0], vals, types)?;
+            return Ok(self.call_rt(b, self.rt.trim, &[a]));
+        }
+        if op == "@int_to_text" {
+            let a = self.emit(b, &x.1[0], vals, types)?;
+            return Ok(self.call_rt(b, self.rt.int_to_text, &[a]));
+        }
+        if op == "@parse_int" {
+            let a = self.emit(b, &x.1[0], vals, types)?;
+            return Ok(self.call_rt(b, self.rt.parse_int, &[a]));
+        }
+        if op == "@parse_bool" {
+            let a = self.emit(b, &x.1[0], vals, types)?;
+            return Ok(self.call_rt(b, self.rt.parse_bool, &[a]));
         }
         if op == "@old" {
             return Err("codegen: old is not executable".into());
@@ -338,7 +582,7 @@ impl Cg<'_> {
                     }
                 }
                 let mut field_vals = vec![];
-                for field in &fields {
+                for (field, _) in &fields {
                     let expr = source_fields
                         .get(field)
                         .ok_or_else(|| format!("codegen: missing field {field}"))?;
@@ -352,34 +596,73 @@ impl Cg<'_> {
                 }
                 Ok(ptr)
             }
+            "record_update" => {
+                if x.1.is_empty() || !(x.1.len() - 1).is_multiple_of(2) {
+                    return Err("codegen: malformed record update".into());
+                }
+                let base_ty = self.expr_type(&x.1[0], types)?;
+                let Ty::Record(name) = base_ty else {
+                    return Err("codegen: record update expects a record".into());
+                };
+                let fields = self
+                    .layout
+                    .record_fields
+                    .get(&name)
+                    .cloned()
+                    .ok_or_else(|| format!("codegen: unknown record {name}"))?;
+                let mut source_fields: Map<String, &E> = Map::new();
+                for pair in x.1[1..].chunks(2) {
+                    if pair.len() == 2 && pair[0].1.is_empty() {
+                        source_fields.insert(pair[0].0.clone(), &pair[1]);
+                    }
+                }
+                let base = self.emit(b, &x.1[0], vals, types)?;
+                let mem = MemFlagsData::trusted();
+                let mut field_vals = vec![];
+                for (i, (field, _)) in fields.iter().enumerate() {
+                    if let Some(expr) = source_fields.get(field) {
+                        field_vals.push(self.emit(b, expr, vals, types)?);
+                    } else {
+                        let value = b.ins().load(I64, mem, base, (i * 8) as i32);
+                        field_vals.push(value);
+                    }
+                }
+                let bytes = b.ins().iconst(I64, (fields.len() * 8).max(8) as i64);
+                let ptr = self.call_rt(b, self.rt.alloc, &[bytes]);
+                for (i, value) in field_vals.iter().enumerate() {
+                    b.ins().store(mem, *value, ptr, (i * 8) as i32);
+                }
+                Ok(ptr)
+            }
             _ if op.starts_with("enum_new:") => {
                 let rest = &op["enum_new:".len()..];
-                let (_name, variant) = rest
+                let (name, variant) = rest
                     .split_once(':')
                     .ok_or("codegen: malformed enum constructor")?;
-                let tag = *self
+                let variants = self
                     .layout
-                    .variant_tag
-                    .get(variant)
+                    .enum_variants
+                    .get(name)
+                    .ok_or_else(|| format!("codegen: unknown enum {name}"))?;
+                let (tag, payload) = variants
+                    .iter()
+                    .enumerate()
+                    .find(|(_, (v, _))| v == variant)
+                    .map(|(i, (_, p))| (i, p.len()))
                     .ok_or_else(|| format!("codegen: unknown variant {variant}"))?;
-                let arity = *self
-                    .layout
-                    .variant_arity
-                    .get(variant)
-                    .ok_or_else(|| format!("codegen: unknown variant {variant}"))?;
-                let mut payload = vec![];
+                let mut values = vec![];
                 for arg in &x.1 {
-                    payload.push(self.emit(b, arg, vals, types)?);
+                    values.push(self.emit(b, arg, vals, types)?);
                 }
-                if payload.len() != arity {
+                if values.len() != payload {
                     return Err("codegen: wrong enum payload arity".into());
                 }
-                let bytes = b.ins().iconst(I64, ((1 + arity) * 8) as i64);
+                let bytes = b.ins().iconst(I64, ((1 + payload) * 8) as i64);
                 let ptr = self.call_rt(b, self.rt.alloc, &[bytes]);
                 let mem = MemFlagsData::trusted();
                 let tag_val = b.ins().iconst(I64, tag as i64);
                 b.ins().store(mem, tag_val, ptr, 0);
-                for (i, value) in payload.iter().enumerate() {
+                for (i, value) in values.iter().enumerate() {
                     b.ins().store(mem, *value, ptr, ((1 + i) * 8) as i32);
                 }
                 Ok(ptr)
@@ -388,6 +671,8 @@ impl Cg<'_> {
                 if x.1.len() < 2 {
                     return Err("codegen: malformed match".into());
                 }
+                let scrut_ty = self.expr_type(&x.1[0], types)?;
+                let variants_decl = self.variants_of(&scrut_ty)?;
                 let scrutinee = self.emit(b, &x.1[0], vals, types)?;
                 let mem = MemFlagsData::trusted();
                 let tag = b.ins().load(I64, mem, scrutinee, 0);
@@ -398,20 +683,39 @@ impl Cg<'_> {
                 for _ in arms {
                     arm_blocks.push(b.create_block());
                 }
-                for (i, arm) in arms.iter().enumerate() {
+                let mut arm_tags = vec![];
+                for arm in arms {
                     let rest = arm
                         .0
                         .strip_prefix("arm:")
                         .ok_or("codegen: malformed match arm")?;
                     let (variant, _) = rest.split_once(':').ok_or("codegen: malformed arm")?;
+                    let tag_idx = match &scrut_ty {
+                        Ty::Option(_) => match variant {
+                            "Some" => 1,
+                            "None" => 0,
+                            _ => return Err(format!("codegen: unknown variant {variant}").into()),
+                        },
+                        Ty::Result(..) => match variant {
+                            "Ok" => 0,
+                            "Err" => 1,
+                            _ => return Err(format!("codegen: unknown variant {variant}").into()),
+                        },
+                        Ty::Enum(name) => self
+                            .layout
+                            .enum_variants
+                            .get(name)
+                            .and_then(|vs| vs.iter().position(|(v, _)| v == variant))
+                            .ok_or_else(|| format!("codegen: unknown variant {variant}"))?,
+                        _ => return Err("codegen: match expects an enum".into()),
+                    };
+                    arm_tags.push(tag_idx);
+                }
+                for (i, arm) in arms.iter().enumerate() {
+                    let _ = arm;
                     if i + 1 < arms.len() {
                         let next = b.create_block();
-                        let tag_idx = *self
-                            .layout
-                            .variant_tag
-                            .get(variant)
-                            .ok_or_else(|| format!("codegen: unknown variant {variant}"))?;
-                        let idx_val = b.ins().iconst(I64, tag_idx as i64);
+                        let idx_val = b.ins().iconst(I64, arm_tags[i] as i64);
                         let cond = b.ins().icmp(IntCC::Equal, tag, idx_val);
                         b.ins().brif(cond, arm_blocks[i], &[], next, &[]);
                         b.switch_to_block(next);
@@ -427,15 +731,25 @@ impl Cg<'_> {
                         .ok_or("codegen: malformed match arm")?;
                     let (variant, pats_text) =
                         rest.split_once(':').ok_or("codegen: malformed arm")?;
-                    let _ = variant;
+                    let (_, payload) = variants_decl
+                        .iter()
+                        .find(|(v, _)| v == variant)
+                        .ok_or_else(|| format!("codegen: unknown variant {variant}"))?;
+                    let pats: Vec<&str> = if pats_text.is_empty() {
+                        vec![]
+                    } else {
+                        pats_text.split(',').collect()
+                    };
                     let mut inner = vals.clone();
-                    if !pats_text.is_empty() {
-                        for (k, pat) in pats_text.split(',').enumerate() {
-                            let value = b.ins().load(I64, mem, scrutinee, ((1 + k) * 8) as i32);
-                            inner.insert(pat.to_string(), value);
+                    let mut inner_types = types.clone();
+                    for (k, pat) in pats.iter().enumerate() {
+                        let value = b.ins().load(I64, mem, scrutinee, ((1 + k) * 8) as i32);
+                        inner.insert((*pat).to_string(), value);
+                        if let Some(pty) = payload.get(k) {
+                            inner_types.insert((*pat).to_string(), pty.clone());
                         }
                     }
-                    let value = self.emit(b, &arm.1[0], &inner, types)?;
+                    let value = self.emit(b, &arm.1[0], &inner, &inner_types)?;
                     b.ins().jump(done, &[value.into()]);
                 }
                 b.switch_to_block(done);
@@ -466,8 +780,10 @@ impl Cg<'_> {
                 }
                 b.switch_to_block(body_block);
                 let mut inner_vals = vals.clone();
-                inner_vals.insert(var, cur);
-                let holds = self.emit(b, &x.1[3], &inner_vals, types)?;
+                inner_vals.insert(var.clone(), cur);
+                let mut inner_types = types.clone();
+                inner_types.insert(var, Ty::Int(None, None));
+                let holds = self.emit(b, &x.1[3], &inner_vals, &inner_types)?;
                 let holds = truthy(b, holds);
                 let cont = b.create_block();
                 if op == "forall_b" {
@@ -541,32 +857,64 @@ impl Cg<'_> {
                 b.switch_to_block(done);
                 Ok(b.block_params(done)[0])
             }
-            "==" | "!=" if self.bool_expr(&x.1[0], types) => {
+            "==" | "!=" => {
+                let lty = self.expr_type(&x.1[0], types)?;
                 let a = self.emit(b, &x.1[0], vals, types)?;
                 let c = self.emit(b, &x.1[1], vals, types)?;
-                let cc = if op == "==" {
-                    IntCC::Equal
+                if lty == Ty::Bool {
+                    let cc = if op == "==" {
+                        IntCC::Equal
+                    } else {
+                        IntCC::NotEqual
+                    };
+                    let flag = b.ins().icmp(cc, a, c);
+                    Ok(b.ins().uextend(I64, flag))
+                } else if lty == Ty::Text {
+                    let id = if op == "==" {
+                        self.rt.text_eq
+                    } else {
+                        self.rt.text_ne
+                    };
+                    Ok(self.call_rt(b, id, &[a, c]))
                 } else {
-                    IntCC::NotEqual
-                };
-                let flag = b.ins().icmp(cc, a, c);
-                Ok(b.ins().uextend(I64, flag))
+                    let id = if op == "==" { self.rt.eq } else { self.rt.ne };
+                    Ok(self.call_rt(b, id, &[a, c]))
+                }
             }
-            "+" | "-" | "*" | "/" | "%" | "==" | "!=" | "<" | "<=" | ">" | ">=" => {
+            "<" | "<=" | ">" | ">=" => {
+                let lty = self.expr_type(&x.1[0], types)?;
                 let a = self.emit(b, &x.1[0], vals, types)?;
                 let c = self.emit(b, &x.1[1], vals, types)?;
+                let id = if lty == Ty::Text {
+                    match op {
+                        "<" => self.rt.text_lt,
+                        "<=" => self.rt.text_le,
+                        ">" => self.rt.text_gt,
+                        _ => self.rt.text_ge,
+                    }
+                } else {
+                    match op {
+                        "<" => self.rt.lt,
+                        "<=" => self.rt.le,
+                        ">" => self.rt.gt,
+                        _ => self.rt.ge,
+                    }
+                };
+                Ok(self.call_rt(b, id, &[a, c]))
+            }
+            "+" | "-" | "*" | "/" | "%" => {
+                let lty = self.expr_type(&x.1[0], types)?;
+                let a = self.emit(b, &x.1[0], vals, types)?;
+                let c = self.emit(b, &x.1[1], vals, types)?;
+                if op == "+" && lty == Ty::Text {
+                    return Ok(self.call_rt(b, self.rt.text_concat, &[a, c]));
+                }
                 let id = match op {
                     "+" => self.rt.add,
                     "-" => self.rt.sub,
                     "*" => self.rt.mul,
                     "/" => self.rt.div,
                     "%" => self.rt.rem,
-                    "==" => self.rt.eq,
-                    "!=" => self.rt.ne,
-                    "<" => self.rt.lt,
-                    "<=" => self.rt.le,
-                    ">" => self.rt.gt,
-                    ">=" => self.rt.ge,
                     _ => unreachable!(),
                 };
                 Ok(self.call_rt(b, id, &[a, c]))
@@ -576,11 +924,13 @@ impl Cg<'_> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn define_function(
     module: &mut ObjectModule,
     rt: &Runtime,
     func_ids: &Map<String, FuncId>,
-    func_bool: &Map<String, bool>,
+    func_types: &Map<String, Ty>,
+    literals: &Map<String, usize>,
     layout: &Layout,
     f: &Fun,
     id: FuncId,
@@ -603,17 +953,16 @@ fn define_function(
         let mut types = Map::new();
         for ((name, ty), value) in f.args.iter().zip(params) {
             vals.insert(name.clone(), value);
-            types.insert(name.clone(), ty.boolean());
+            types.insert(name.clone(), ty.clone());
         }
         let body = f.body.as_ref().ok_or("codegen: missing verified body")?;
-        let array_bool = array_bool_map(&f.args);
         let value = {
             let mut cg = Cg {
                 module,
                 rt,
                 func_ids,
-                func_bool,
-                array_bool: &array_bool,
+                func_types,
+                literals,
                 layout,
             };
             cg.emit(&mut b, body, &vals, &types)?
@@ -638,7 +987,8 @@ fn define_entry(
     module: &mut ObjectModule,
     rt: &Runtime,
     func_ids: &Map<String, FuncId>,
-    func_bool: &Map<String, bool>,
+    func_types: &Map<String, Ty>,
+    literals: &Map<String, usize>,
     layout: &Layout,
     f: &Fun,
     target_id: FuncId,
@@ -665,17 +1015,16 @@ fn define_entry(
         for (i, (name, ty)) in f.args.iter().enumerate() {
             let value = b.ins().load(I64, mem, args_ptr, (i * 8) as i32);
             vals.insert(name.clone(), value);
-            types.insert(name.clone(), ty.boolean());
+            types.insert(name.clone(), ty.clone());
         }
-        let array_bool = array_bool_map(&f.args);
         let mut domain_ok = b.ins().iconst(I64, 1);
         {
             let mut cg = Cg {
                 module,
                 rt,
                 func_ids,
-                func_bool,
-                array_bool: &array_bool,
+                func_types,
+                literals,
                 layout,
             };
             for (name, ty) in &f.args {
@@ -736,12 +1085,25 @@ fn snapshot(b: &mut FunctionBuilder, vars: &Map<String, Variable>) -> Map<String
     vals
 }
 
+fn is_builtin_proc(name: &str) -> bool {
+    matches!(
+        name,
+        "read_line"
+            | "read_file"
+            | "write_file"
+            | "print"
+            | "println"
+            | "println_int"
+            | "println_bool"
+    )
+}
+
 fn emit_proc_stmts(
     b: &mut FunctionBuilder,
     cg: &mut Cg,
     stmts: &[Stmt],
     vars: &mut Map<String, Variable>,
-    types: &Map<String, bool>,
+    types: &mut Map<String, Ty>,
     loops: &mut Vec<(Block, Block)>,
 ) -> R<bool> {
     let mut terminated = false;
@@ -750,12 +1112,13 @@ fn emit_proc_stmts(
             break;
         }
         match stmt {
-            Stmt::Let { name, init, .. } => {
+            Stmt::Let { name, ty, init, .. } => {
                 let vals = snapshot(b, vars);
                 let value = cg.emit(b, init, &vals, types)?;
                 let var = b.declare_var(I64);
                 b.def_var(var, value);
                 vars.insert(name.clone(), var);
+                types.insert(name.clone(), ty.clone());
             }
             Stmt::Assign { name, value } => {
                 let vals = snapshot(b, vars);
@@ -815,13 +1178,17 @@ fn emit_proc_stmts(
                 b.ins().brif(cond, then_block, &[], else_block, &[]);
                 b.switch_to_block(then_block);
                 let mut then_vars = vars.clone();
-                let then_term = emit_proc_stmts(b, cg, then_body, &mut then_vars, types, loops)?;
+                let mut then_types = types.clone();
+                let then_term =
+                    emit_proc_stmts(b, cg, then_body, &mut then_vars, &mut then_types, loops)?;
                 if !then_term {
                     b.ins().jump(merge_block, &[]);
                 }
                 b.switch_to_block(else_block);
                 let mut else_vars = vars.clone();
-                let else_term = emit_proc_stmts(b, cg, else_body, &mut else_vars, types, loops)?;
+                let mut else_types = types.clone();
+                let else_term =
+                    emit_proc_stmts(b, cg, else_body, &mut else_vars, &mut else_types, loops)?;
                 if !else_term {
                     b.ins().jump(merge_block, &[]);
                 }
@@ -843,8 +1210,10 @@ fn emit_proc_stmts(
                 b.ins().brif(cond, body_block, &[], exit, &[]);
                 b.switch_to_block(body_block);
                 let mut body_vars = vars.clone();
+                let mut body_types = types.clone();
                 loops.push((header, exit));
-                let body_term = emit_proc_stmts(b, cg, body, &mut body_vars, types, loops)?;
+                let body_term =
+                    emit_proc_stmts(b, cg, body, &mut body_vars, &mut body_types, loops)?;
                 loops.pop();
                 if !body_term {
                     b.ins().jump(header, &[]);
@@ -853,7 +1222,9 @@ fn emit_proc_stmts(
             }
             Stmt::Block(body) => {
                 let mut block_vars = vars.clone();
-                let block_term = emit_proc_stmts(b, cg, body, &mut block_vars, types, loops)?;
+                let mut block_types = types.clone();
+                let block_term =
+                    emit_proc_stmts(b, cg, body, &mut block_vars, &mut block_types, loops)?;
                 if block_term {
                     terminated = true;
                 }
@@ -874,17 +1245,35 @@ fn emit_proc_stmts(
                     .iter()
                     .map(|a| cg.emit(b, a, &vals, types))
                     .collect::<R<Vec<_>>>()?;
-                let id = *cg
-                    .func_ids
-                    .get(proc)
-                    .ok_or_else(|| format!("codegen: unknown procedure {proc}"))?;
-                let result = cg.call_func(b, id, &arg_vals);
+                let result = if is_builtin_proc(proc) {
+                    let rt = cg.rt;
+                    match proc.as_str() {
+                        "read_line" => {
+                            let zero = b.ins().iconst(I64, 0);
+                            cg.call_rt(b, rt.read_line, &[zero])
+                        }
+                        "read_file" => cg.call_rt(b, rt.read_file, &[arg_vals[0]]),
+                        "print" => cg.call_rt(b, rt.print_text, &[arg_vals[0]]),
+                        "println" => cg.call_rt(b, rt.println_text, &[arg_vals[0]]),
+                        "println_int" => cg.call_rt(b, rt.println_int, &[arg_vals[0]]),
+                        "println_bool" => cg.call_rt(b, rt.println_bool, &[arg_vals[0]]),
+                        "write_file" => cg.call_rt(b, rt.write_file, &[arg_vals[0], arg_vals[1]]),
+                        _ => return Err(format!("codegen: unknown builtin {proc}").into()),
+                    }
+                } else {
+                    let id = *cg
+                        .func_ids
+                        .get(proc)
+                        .ok_or_else(|| format!("codegen: unknown procedure {proc}"))?;
+                    cg.call_func(b, id, &arg_vals)
+                };
                 match mode {
                     CallMode::Discard => {}
-                    CallMode::Bind { name, .. } => {
+                    CallMode::Bind { name, ty, .. } => {
                         let var = b.declare_var(I64);
                         b.def_var(var, result);
                         vars.insert(name.clone(), var);
+                        types.insert(name.clone(), ty.clone());
                     }
                     CallMode::Assign { name } => {
                         let var = *vars
@@ -899,11 +1288,13 @@ fn emit_proc_stmts(
     Ok(terminated)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn define_proc_function(
     module: &mut ObjectModule,
     rt: &Runtime,
     func_ids: &Map<String, FuncId>,
-    func_bool: &Map<String, bool>,
+    func_types: &Map<String, Ty>,
+    literals: &Map<String, usize>,
     layout: &Layout,
     p: &Proc,
     id: FuncId,
@@ -928,20 +1319,19 @@ fn define_proc_function(
             let var = b.declare_var(I64);
             b.def_var(var, value);
             vars.insert(name.clone(), var);
-            types.insert(name.clone(), ty.boolean());
+            types.insert(name.clone(), ty.clone());
         }
-        let array_bool = array_bool_map(&p.args);
         let terminated = {
             let mut cg = Cg {
                 module,
                 rt,
                 func_ids,
-                func_bool,
-                array_bool: &array_bool,
+                func_types,
+                literals,
                 layout,
             };
             let mut loops = vec![];
-            emit_proc_stmts(&mut b, &mut cg, &p.body, &mut vars, &types, &mut loops)?
+            emit_proc_stmts(&mut b, &mut cg, &p.body, &mut vars, &mut types, &mut loops)?
         };
         if !terminated {
             let zero = b.ins().iconst(I64, 0);
@@ -961,9 +1351,10 @@ fn param_kind(ty: &Ty) -> u8 {
     match ty {
         Ty::Bool => 1,
         Ty::Int(..) => 0,
+        Ty::Text => 4,
         Ty::Array(elem) if elem.boolean() => 3,
         Ty::Array(_) => 2,
-        Ty::Record(_) | Ty::Enum(_) => 0,
+        Ty::Record(_) | Ty::Enum(_) | Ty::Option(_) | Ty::Result(..) | Ty::Slice(_) => 0,
     }
 }
 
@@ -972,7 +1363,15 @@ fn result_kind(ty: Option<&Ty>) -> u8 {
         None => 2,
         Some(Ty::Bool) => 1,
         Some(Ty::Int(..)) => 0,
-        Some(Ty::Array(_) | Ty::Record(_) | Ty::Enum(_)) => 2,
+        Some(Ty::Text) => 4,
+        Some(
+            Ty::Array(_)
+            | Ty::Record(_)
+            | Ty::Enum(_)
+            | Ty::Option(_)
+            | Ty::Result(..)
+            | Ty::Slice(_),
+        ) => 2,
     }
 }
 
@@ -981,7 +1380,8 @@ fn define_proc_entry(
     module: &mut ObjectModule,
     rt: &Runtime,
     func_ids: &Map<String, FuncId>,
-    func_bool: &Map<String, bool>,
+    func_types: &Map<String, Ty>,
+    literals: &Map<String, usize>,
     layout: &Layout,
     p: &Proc,
     target_id: FuncId,
@@ -1008,17 +1408,16 @@ fn define_proc_entry(
         for (i, (name, ty)) in p.args.iter().enumerate() {
             let value = b.ins().load(I64, mem, args_ptr, (i * 8) as i32);
             vals.insert(name.clone(), value);
-            types.insert(name.clone(), ty.boolean());
+            types.insert(name.clone(), ty.clone());
         }
-        let array_bool = array_bool_map(&p.args);
         let mut domain_ok = b.ins().iconst(I64, 1);
         {
             let mut cg = Cg {
                 module,
                 rt,
                 func_ids,
-                func_bool,
-                array_bool: &array_bool,
+                func_types,
+                literals,
                 layout,
             };
             for (name, ty) in &p.args {
@@ -1077,6 +1476,93 @@ struct EntryMeta {
     param_kinds: Vec<u8>,
     param_bounds: Vec<(String, String)>,
     result_kind: u8,
+    text_literals: Vec<String>,
+}
+
+fn collect_text_literals_expr(x: &E, out: &mut Vec<String>) {
+    if x.0 == "text_lit"
+        && let Some(content) = x.1.first()
+        && !out.contains(&content.0)
+    {
+        out.push(content.0.clone());
+    }
+    for child in &x.1 {
+        collect_text_literals_expr(child, out);
+    }
+}
+
+fn collect_text_literals_stmts(stmts: &[Stmt], out: &mut Vec<String>) {
+    for stmt in stmts {
+        match stmt {
+            Stmt::Let { init, .. } => collect_text_literals_expr(init, out),
+            Stmt::Assign { value, .. } => collect_text_literals_expr(value, out),
+            Stmt::IndexAssign { index, value, .. } => {
+                collect_text_literals_expr(index, out);
+                collect_text_literals_expr(value, out);
+            }
+            Stmt::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                collect_text_literals_expr(cond, out);
+                collect_text_literals_stmts(then_body, out);
+                collect_text_literals_stmts(else_body, out);
+            }
+            Stmt::While {
+                cond,
+                invariants,
+                decreases,
+                body,
+            } => {
+                collect_text_literals_expr(cond, out);
+                for inv in invariants {
+                    collect_text_literals_expr(inv, out);
+                }
+                for d in decreases {
+                    collect_text_literals_expr(d, out);
+                }
+                collect_text_literals_stmts(body, out);
+            }
+            Stmt::Assert(cond) => collect_text_literals_expr(cond, out),
+            Stmt::Return(Some(value)) => collect_text_literals_expr(value, out),
+            Stmt::Call { args, .. } => {
+                for arg in args {
+                    collect_text_literals_expr(arg, out);
+                }
+            }
+            Stmt::Block(body) => collect_text_literals_stmts(body, out),
+            _ => {}
+        }
+    }
+}
+
+fn collect_module_literals(module: &Module) -> Vec<String> {
+    let mut out = vec![];
+    for rec in &module.records {
+        for inv in &rec.invariants {
+            collect_text_literals_expr(inv, &mut out);
+        }
+    }
+    for f in &module.funs {
+        collect_text_literals_expr(&f.p, &mut out);
+        collect_text_literals_expr(&f.q, &mut out);
+        if let Some(dec) = &f.decreases {
+            collect_text_literals_expr(dec, &mut out);
+        }
+        if let Some(body) = &f.body {
+            collect_text_literals_expr(body, &mut out);
+        }
+    }
+    for p in &module.procs {
+        collect_text_literals_expr(&p.p, &mut out);
+        collect_text_literals_expr(&p.q, &mut out);
+        if let Some(dec) = &p.decreases {
+            collect_text_literals_expr(dec, &mut out);
+        }
+        collect_text_literals_stmts(&p.body, &mut out);
+    }
+    out
 }
 
 #[derive(Clone, Copy)]
@@ -1119,8 +1605,14 @@ fn emit_object(module_src: &Module, entry: EntryTarget<'_>) -> R<(Vec<u8>, Entry
             .map_err(|e| format!("codegen: {e}"))?,
     );
     let rt = declare_runtime(&mut module)?;
+    let text_literals = collect_module_literals(module_src);
+    let literals: Map<String, usize> = text_literals
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (s.clone(), i))
+        .collect();
     let mut func_ids = Map::new();
-    let mut func_bool = Map::new();
+    let mut func_types = Map::new();
     for (i, f) in module_src.funs.iter().enumerate() {
         let mut sig = module.make_signature();
         for _ in &f.args {
@@ -1132,7 +1624,7 @@ fn emit_object(module_src: &Module, entry: EntryTarget<'_>) -> R<(Vec<u8>, Entry
             .declare_function(&name, Linkage::Local, &sig)
             .map_err(|e| format!("codegen: {e}"))?;
         func_ids.insert(f.name.clone(), id);
-        func_bool.insert(f.name.clone(), f.out.boolean());
+        func_types.insert(f.name.clone(), f.out.clone());
     }
     for (i, p) in module_src.procs.iter().enumerate() {
         let mut sig = module.make_signature();
@@ -1159,7 +1651,8 @@ fn emit_object(module_src: &Module, entry: EntryTarget<'_>) -> R<(Vec<u8>, Entry
             &mut module,
             &rt,
             &func_ids,
-            &func_bool,
+            &func_types,
+            &literals,
             &layout,
             f,
             func_ids[&f.name],
@@ -1170,7 +1663,8 @@ fn emit_object(module_src: &Module, entry: EntryTarget<'_>) -> R<(Vec<u8>, Entry
             &mut module,
             &rt,
             &func_ids,
-            &func_bool,
+            &func_types,
+            &literals,
             &layout,
             p,
             func_ids[&p.name],
@@ -1181,7 +1675,8 @@ fn emit_object(module_src: &Module, entry: EntryTarget<'_>) -> R<(Vec<u8>, Entry
             &mut module,
             &rt,
             &func_ids,
-            &func_bool,
+            &func_types,
+            &literals,
             &layout,
             f,
             func_ids[&f.name],
@@ -1191,7 +1686,8 @@ fn emit_object(module_src: &Module, entry: EntryTarget<'_>) -> R<(Vec<u8>, Entry
             &mut module,
             &rt,
             &func_ids,
-            &func_bool,
+            &func_types,
+            &literals,
             &layout,
             p,
             func_ids[&p.name],
@@ -1215,6 +1711,7 @@ fn emit_object(module_src: &Module, entry: EntryTarget<'_>) -> R<(Vec<u8>, Entry
             })
             .collect(),
         result_kind: result_kind(entry.out()),
+        text_literals,
     };
     let product = module.finish();
     let bytes = product
@@ -1270,8 +1767,14 @@ pub(super) fn compile(module: &Module, out: &str) -> R<String> {
             .map(|(l, h)| format!("({l:?}, {h:?})"))
             .collect::<Vec<_>>()
             .join(", ");
+        let literals = meta
+            .text_literals
+            .iter()
+            .map(|s| format!("{s:?}"))
+            .collect::<Vec<_>>()
+            .join(", ");
         let source = format!(
-            "const PARAM_KINDS: &[u8] = &[{kinds}];\nconst PARAM_BOUNDS: &[(&str, &str)] = &[{bounds}];\nconst RESULT_KIND: u8 = {};\n{}",
+            "const PARAM_KINDS: &[u8] = &[{kinds}];\nconst PARAM_BOUNDS: &[(&str, &str)] = &[{bounds}];\nconst RESULT_KIND: u8 = {};\nconst TEXT_LITERALS: &[&str] = &[{literals}];\n{}",
             meta.result_kind,
             include_str!("runtime_main.rs")
         );

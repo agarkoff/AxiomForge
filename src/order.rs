@@ -67,7 +67,13 @@ pub(super) fn representatives(f: &Fun, b: &E) -> Option<Vec<N>> {
 pub(super) fn axis(t: &Ty, points: &[N]) -> Vec<N> {
     match t {
         Ty::Bool => vec![0.into(), 1.into()],
-        Ty::Array(_) | Ty::Record(_) | Ty::Enum(_) => vec![],
+        Ty::Text
+        | Ty::Array(_)
+        | Ty::Slice(_)
+        | Ty::Record(_)
+        | Ty::Enum(_)
+        | Ty::Option(_)
+        | Ty::Result(..) => vec![],
         Ty::Int(l, h) => points
             .iter()
             .filter(|n| l.as_ref().is_none_or(|a| a <= *n) && h.as_ref().is_none_or(|a| a >= *n))

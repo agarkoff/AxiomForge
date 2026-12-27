@@ -1,0 +1,87 @@
+// Streaming command processor: reads commands until stdin reaches EOF.
+// Invalid input is reported as a typed error line; overflow is rejected
+// before the record update so the Counter invariant is preserved.
+
+record Counter {
+    value: Integer,
+    label: Text,
+    quiet: Bool,
+    invariant value >= 0
+}
+
+entry proc main()
+    effects console
+    ensure true
+{
+    var counter: Counter := Counter { value: 0, label: "counter", quiet: false };
+    var more: Bool := true;
+    while more
+        invariant counter.value >= 0
+    {
+        let input: Option<Text> = call read_line();
+        more := match input {
+            Some(line) => true,
+            None => false
+        };
+        if more {
+            let line: Text = match input {
+                Some(text) => text,
+                None => ""
+            };
+            if starts_with(line, "add ") {
+                let token: Text = slice(line, 4, length(line));
+                let parsed: Result<Integer, Text> = parse_int(token);
+                let ok: Bool = match parsed {
+                    Ok(v) => true,
+                    Err(e) => false
+                };
+                if ok {
+                    let amount: Integer = match parsed {
+                        Ok(v) => v,
+                        Err(e) => 0
+                    };
+                    if amount >= 0 {
+                        counter := counter { value: counter.value + amount };
+                        call println("OK " + int_to_text(counter.value));
+                    } else {
+                        call println("ERR negative amount");
+                    }
+                } else {
+                    call println("ERR invalid integer");
+                }
+            } else if starts_with(line, "sub ") {
+                let token: Text = slice(line, 4, length(line));
+                let parsed: Result<Integer, Text> = parse_int(token);
+                let ok: Bool = match parsed {
+                    Ok(v) => true,
+                    Err(e) => false
+                };
+                if ok {
+                    let amount: Integer = match parsed {
+                        Ok(v) => v,
+                        Err(e) => 0
+                    };
+                    if amount >= 0 and amount <= counter.value {
+                        counter := counter { value: counter.value - amount };
+                        call println("OK " + int_to_text(counter.value));
+                    } else {
+                        call println("ERR underflow");
+                    }
+                } else {
+                    call println("ERR invalid integer");
+                }
+            } else if line == "show" {
+                call println(counter.label + "=" + int_to_text(counter.value));
+            } else if line == "quiet" {
+                counter := counter { quiet: true };
+                call println("OK quiet");
+            } else if line == "loud" {
+                counter := counter { quiet: false };
+                call println("OK loud");
+            } else {
+                call println("ERR unknown command");
+            }
+        }
+    }
+    call println("BYE");
+}
