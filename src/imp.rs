@@ -7,18 +7,22 @@ use std::io::Write;
 use std::process::{Command, Stdio};
 
 fn is_legacy_ty(t: &Ty) -> bool {
-    !t.array()
+    !t.array() && !matches!(t, Ty::Record(_) | Ty::Enum(_))
 }
 
 fn has_new_ops(x: &E) -> bool {
     matches!(
         x.0.as_str(),
-        "index" | "forall_b" | "exists_b" | "@old" | "@length"
-    ) || x.1.iter().any(has_new_ops)
+        "index" | "forall_b" | "exists_b" | "@old" | "@length" | "field" | "match"
+    ) || x.0.starts_with("record_new:")
+        || x.0.starts_with("enum_new:")
+        || x.1.iter().any(has_new_ops)
 }
 
 pub(super) fn is_legacy_module(module: &Module) -> bool {
-    module.procs.is_empty()
+    module.records.is_empty()
+        && module.enums.is_empty()
+        && module.procs.is_empty()
         && module.funs.iter().all(|f| {
             f.args.iter().all(|(_, t)| is_legacy_ty(t))
                 && is_legacy_ty(&f.out)
@@ -34,6 +38,8 @@ fn kind_compatible(actual: &Ty, expected: &Ty) -> bool {
         (Ty::Bool, Ty::Bool) => true,
         (Ty::Int(..), Ty::Int(..)) => true,
         (Ty::Array(a), Ty::Array(b)) => kind_compatible(a, b),
+        (Ty::Record(a), Ty::Record(b)) => a == b,
+        (Ty::Enum(a), Ty::Enum(b)) => a == b,
         _ => false,
     }
 }
@@ -42,17 +48,23 @@ fn int_ty() -> Ty {
     Ty::Int(None, None)
 }
 
+struct TypeCtx<'a> {
+    funs: &'a Map<String, Fun>,
+    records: &'a Map<String, RecordDecl>,
+    enums: &'a Map<String, EnumDecl>,
+}
+
 fn check_expr(
     x: &E,
     env: &Map<String, Ty>,
-    funs: &Map<String, Fun>,
+    ctx: &TypeCtx,
     bound: &Map<String, Ty>,
     allow_old: bool,
     allow_unbounded: bool,
 ) -> R<Ty> {
     budget::tick()?;
     let op = x.0.as_str();
-    if x.1.is_empty() {
+    if x.1.is_empty() && !op.starts_with("record_new:") && !op.starts_with("enum_new:") {
         if matches!(op, "true" | "false") {
             return Ok(Ty::Bool);
         }
@@ -68,7 +80,7 @@ fn check_expr(
         return Err(format!("unknown name {op}").into());
     }
     let arg =
-        |i: usize| -> R<Ty> { check_expr(&x.1[i], env, funs, bound, allow_old, allow_unbounded) };
+        |i: usize| -> R<Ty> { check_expr(&x.1[i], env, ctx, bound, allow_old, allow_unbounded) };
     match op {
         "neg" => {
             if kind_compatible(&arg(0)?, &int_ty()) {
@@ -101,7 +113,7 @@ fn check_expr(
         "==" | "!=" => {
             let a = arg(0)?;
             let b = arg(1)?;
-            if kind_compatible(&a, &b) && !a.array() {
+            if kind_compatible(&a, &b) && !a.array() && !matches!(a, Ty::Record(_) | Ty::Enum(_)) {
                 Ok(Ty::Bool)
             } else {
                 Err("equality expects matching scalar types".into())
@@ -124,8 +136,10 @@ fn check_expr(
                 Ok(Ty::Bool)
             } else if kind_compatible(&a, &int_ty()) && kind_compatible(&b, &int_ty()) {
                 Ok(int_ty())
+            } else if matches!(a, Ty::Record(_) | Ty::Enum(_)) && a == b {
+                Ok(a)
             } else {
-                Err("if branches must have matching scalar types".into())
+                Err("if branches must have matching types".into())
             }
         }
         "index" => {
@@ -155,7 +169,7 @@ fn check_expr(
             }
             let mut b = bound.clone();
             b.insert(var, int_ty());
-            if check_expr(&x.1[3], env, funs, &b, allow_old, allow_unbounded)? != Ty::Bool {
+            if check_expr(&x.1[3], env, ctx, &b, allow_old, allow_unbounded)? != Ty::Bool {
                 return Err("quantifier body must be Bool".into());
             }
             Ok(Ty::Bool)
@@ -173,7 +187,7 @@ fn check_expr(
             }
             let mut b = bound.clone();
             b.insert(var, int_ty());
-            if check_expr(&x.1[1], env, funs, &b, allow_old, true)? != Ty::Bool {
+            if check_expr(&x.1[1], env, ctx, &b, allow_old, true)? != Ty::Bool {
                 return Err("quantifier body must be Bool".into());
             }
             Ok(Ty::Bool)
@@ -185,7 +199,7 @@ fn check_expr(
             if x.1.len() != 1 {
                 return Err("old expects one argument".into());
             }
-            check_expr(&x.1[0], env, funs, bound, false, allow_unbounded)
+            check_expr(&x.1[0], env, ctx, bound, false, allow_unbounded)
         }
         "@length" => {
             if x.1.len() != 1 {
@@ -196,16 +210,156 @@ fn check_expr(
             }
             Ok(int_ty())
         }
+        "field" => {
+            if x.1.len() != 2 || !x.1[1].1.is_empty() {
+                return Err("malformed field access".into());
+            }
+            let base = arg(0)?;
+            let Ty::Record(name) = base else {
+                return Err("field access expects a record".into());
+            };
+            let rec = ctx
+                .records
+                .get(&name)
+                .ok_or_else(|| format!("unknown record {name}"))?;
+            let field = &x.1[1].0;
+            let (_, ty) = rec
+                .fields
+                .iter()
+                .find(|(n, _)| n == field)
+                .ok_or_else(|| format!("unknown field {field} in {name}"))?;
+            Ok(ty.clone())
+        }
+        _ if op.starts_with("record_new:") => {
+            let name = &op["record_new:".len()..];
+            let rec = ctx
+                .records
+                .get(name)
+                .ok_or_else(|| format!("unknown record {name}"))?;
+            if !x.1.len().is_multiple_of(2) {
+                return Err("malformed record constructor".into());
+            }
+            let mut seen = BTreeSet::new();
+            for pair in x.1.chunks(2) {
+                if !pair[0].1.is_empty() {
+                    return Err("record field name expected".into());
+                }
+                let field = &pair[0].0;
+                let (_, fty) = rec
+                    .fields
+                    .iter()
+                    .find(|(n, _)| n == field)
+                    .ok_or_else(|| format!("unknown field {field} in {name}"))?;
+                if !seen.insert(field.clone()) {
+                    return Err(format!("duplicate field {field} in {name}").into());
+                }
+                let actual = check_expr(&pair[1], env, ctx, bound, allow_old, allow_unbounded)?;
+                if !kind_compatible(&actual, fty) {
+                    return Err(format!("type mismatch for field {field} in {name}").into());
+                }
+            }
+            if seen.len() != rec.fields.len() {
+                return Err(format!("missing fields in constructor {name}").into());
+            }
+            Ok(Ty::Record(name.into()))
+        }
+        _ if op.starts_with("enum_new:") => {
+            let rest = &op["enum_new:".len()..];
+            let (name, variant) = rest.split_once(':').ok_or("malformed enum constructor")?;
+            let decl = ctx
+                .enums
+                .get(name)
+                .ok_or_else(|| format!("unknown enum {name}"))?;
+            let (_, payload) = decl
+                .variants
+                .iter()
+                .find(|(v, _)| v == variant)
+                .ok_or_else(|| format!("unknown variant {variant} in {name}"))?;
+            if x.1.len() != payload.len() {
+                return Err(format!("wrong payload arity for {name}::{variant}").into());
+            }
+            for (argument, expected) in x.1.iter().zip(payload) {
+                let actual = check_expr(argument, env, ctx, bound, allow_old, allow_unbounded)?;
+                if !kind_compatible(&actual, expected) {
+                    return Err(format!("type mismatch in {name}::{variant}").into());
+                }
+            }
+            Ok(Ty::Enum(name.into()))
+        }
+        "match" => {
+            if x.1.len() < 2 {
+                return Err("match expects a scrutinee and arms".into());
+            }
+            let scrut_ty = arg(0)?;
+            let Ty::Enum(enum_name) = scrut_ty else {
+                return Err("match expects an enum value".into());
+            };
+            let decl = ctx
+                .enums
+                .get(&enum_name)
+                .ok_or_else(|| format!("unknown enum {enum_name}"))?;
+            let mut covered = BTreeSet::new();
+            let mut result_ty: Option<Ty> = None;
+            for arm in &x.1[1..] {
+                let rest = arm.0.strip_prefix("arm:").ok_or("malformed match arm")?;
+                let (variant, pats_text) = rest.split_once(':').ok_or("malformed match arm")?;
+                if !covered.insert(variant.to_string()) {
+                    return Err(format!("duplicate match arm {variant}").into());
+                }
+                let (_, payload) = decl
+                    .variants
+                    .iter()
+                    .find(|(v, _)| v == variant)
+                    .ok_or_else(|| format!("variant {variant} does not belong to {enum_name}"))?;
+                let pats: Vec<&str> = if pats_text.is_empty() {
+                    vec![]
+                } else {
+                    pats_text.split(',').collect()
+                };
+                if pats.len() != payload.len() || arm.1.len() != 1 {
+                    return Err(format!("wrong pattern arity for {variant}").into());
+                }
+                let mut b = bound.clone();
+                for (pat, pty) in pats.iter().zip(payload) {
+                    if pat.is_empty() || env.contains_key(*pat) || b.contains_key(*pat) {
+                        return Err(format!("invalid pattern variable {pat}").into());
+                    }
+                    b.insert((*pat).into(), pty.clone());
+                }
+                let body_ty = check_expr(&arm.1[0], env, ctx, &b, allow_old, allow_unbounded)?;
+                result_ty = match result_ty {
+                    None => Some(body_ty),
+                    Some(prev) => {
+                        if prev == Ty::Bool && body_ty == Ty::Bool {
+                            Some(Ty::Bool)
+                        } else if kind_compatible(&prev, &int_ty())
+                            && kind_compatible(&body_ty, &int_ty())
+                        {
+                            Some(int_ty())
+                        } else if prev == body_ty {
+                            Some(prev)
+                        } else {
+                            return Err("match arms have different types".into());
+                        }
+                    }
+                };
+            }
+            if covered.len() != decl.variants.len() {
+                return Err(format!("match on {enum_name} is not exhaustive").into());
+            }
+            Ok(result_ty.ok_or("empty match")?)
+        }
         _ if op.starts_with('@') => {
             let name = &op[1..];
-            let f = funs
+            let f = ctx
+                .funs
                 .get(name)
                 .ok_or_else(|| format!("unknown function {name}"))?;
             if x.1.len() != f.args.len() {
                 return Err(format!("wrong arity for {name}").into());
             }
             for ((_, param), argument) in f.args.iter().zip(&x.1) {
-                let actual = check_expr(argument, env, funs, bound, allow_old, allow_unbounded)?;
+                let actual = check_expr(argument, env, ctx, bound, allow_old, allow_unbounded)?;
                 if !kind_compatible(&actual, param) {
                     return Err(format!("type error in call to {name}").into());
                 }
@@ -239,7 +393,7 @@ fn check_stmts(
     vars: &mut Map<String, (Ty, bool)>,
     param_arrays: &[String],
     modifies: &[String],
-    funs: &Map<String, Fun>,
+    ctx: &TypeCtx,
     procs: &Map<String, Proc>,
     used_arrays: &mut BTreeSet<String>,
     out: Option<&Ty>,
@@ -263,7 +417,7 @@ fn check_stmts(
                     return Err(format!("duplicate local {name}").into());
                 }
                 let env = env_of(vars);
-                let actual = check_expr(init, &env, funs, &Map::new(), false, false)?;
+                let actual = check_expr(init, &env, ctx, &Map::new(), false, false)?;
                 if !kind_compatible(&actual, ty) || actual.array() {
                     return Err(format!("type mismatch in initializer of {name}").into());
                 }
@@ -279,7 +433,7 @@ fn check_stmts(
                 if !mutable {
                     return Err(format!("cannot assign to immutable {name}").into());
                 }
-                let actual = check_expr(value, &env, funs, &Map::new(), false, false)?;
+                let actual = check_expr(value, &env, ctx, &Map::new(), false, false)?;
                 if !kind_compatible(&actual, &target_ty) || actual.array() {
                     return Err(format!("type mismatch in assignment to {name}").into());
                 }
@@ -302,11 +456,11 @@ fn check_stmts(
                 {
                     return Err(format!("modifying array {array} requires modifies {array}").into());
                 }
-                let idx = check_expr(index, &env, funs, &Map::new(), false, false)?;
+                let idx = check_expr(index, &env, ctx, &Map::new(), false, false)?;
                 if !kind_compatible(&idx, &int_ty()) {
                     return Err("array index must be Integer".into());
                 }
-                let val = check_expr(value, &env, funs, &Map::new(), false, false)?;
+                let val = check_expr(value, &env, ctx, &Map::new(), false, false)?;
                 if !kind_compatible(&val, &elem) {
                     return Err(format!("type mismatch storing into {array}").into());
                 }
@@ -320,7 +474,7 @@ fn check_stmts(
                 else_body,
             } => {
                 let env = env_of(vars);
-                if check_expr(cond, &env, funs, &Map::new(), false, false)? != Ty::Bool {
+                if check_expr(cond, &env, ctx, &Map::new(), false, false)? != Ty::Bool {
                     return Err("if condition must be Bool".into());
                 }
                 collect_array_names(cond, &env, used_arrays);
@@ -331,7 +485,7 @@ fn check_stmts(
                         &mut inner,
                         param_arrays,
                         modifies,
-                        funs,
+                        ctx,
                         procs,
                         used_arrays,
                         out,
@@ -346,19 +500,19 @@ fn check_stmts(
                 body,
             } => {
                 let env = env_of(vars);
-                if check_expr(cond, &env, funs, &Map::new(), false, false)? != Ty::Bool {
+                if check_expr(cond, &env, ctx, &Map::new(), false, false)? != Ty::Bool {
                     return Err("while condition must be Bool".into());
                 }
                 collect_array_names(cond, &env, used_arrays);
                 for inv in invariants {
-                    if check_expr(inv, &env, funs, &Map::new(), false, false)? != Ty::Bool {
+                    if check_expr(inv, &env, ctx, &Map::new(), false, false)? != Ty::Bool {
                         return Err("loop invariant must be Bool".into());
                     }
                     collect_array_names(inv, &env, used_arrays);
                 }
                 for dec in decreases {
                     if !kind_compatible(
-                        &check_expr(dec, &env, funs, &Map::new(), false, false)?,
+                        &check_expr(dec, &env, ctx, &Map::new(), false, false)?,
                         &int_ty(),
                     ) {
                         return Err("loop decreases must be Integer".into());
@@ -371,7 +525,7 @@ fn check_stmts(
                     &mut inner,
                     param_arrays,
                     modifies,
-                    funs,
+                    ctx,
                     procs,
                     used_arrays,
                     out,
@@ -380,7 +534,7 @@ fn check_stmts(
             }
             Stmt::Assert(cond) => {
                 let env = env_of(vars);
-                if check_expr(cond, &env, funs, &Map::new(), false, false)? != Ty::Bool {
+                if check_expr(cond, &env, ctx, &Map::new(), false, false)? != Ty::Bool {
                     return Err("assert condition must be Bool".into());
                 }
                 collect_array_names(cond, &env, used_arrays);
@@ -389,7 +543,7 @@ fn check_stmts(
                 let env = env_of(vars);
                 match (out, value) {
                     (Some(ty), Some(value)) => {
-                        let actual = check_expr(value, &env, funs, &Map::new(), false, false)?;
+                        let actual = check_expr(value, &env, ctx, &Map::new(), false, false)?;
                         if !kind_compatible(&actual, ty) || actual.array() {
                             return Err("return type mismatch".into());
                         }
@@ -406,7 +560,7 @@ fn check_stmts(
                     &mut inner,
                     param_arrays,
                     modifies,
-                    funs,
+                    ctx,
                     procs,
                     used_arrays,
                     out,
@@ -435,7 +589,7 @@ fn check_stmts(
                             )
                             .into());
                         }
-                        let actual = check_expr(arg, &env, funs, &Map::new(), false, false)?;
+                        let actual = check_expr(arg, &env, ctx, &Map::new(), false, false)?;
                         if !kind_compatible(&actual, pty) {
                             return Err(format!("type error in call to {proc}").into());
                         }
@@ -455,7 +609,7 @@ fn check_stmts(
                         used_arrays.insert(arg.0.clone());
                         array_args.insert(formal.clone(), arg.0.clone());
                     } else {
-                        let actual = check_expr(arg, &env, funs, &Map::new(), false, false)?;
+                        let actual = check_expr(arg, &env, ctx, &Map::new(), false, false)?;
                         if !kind_compatible(&actual, pty) || actual.array() {
                             return Err(format!("type error in call to {proc}").into());
                         }
@@ -515,27 +669,98 @@ fn typecheck_module(module: &Module) -> R<()> {
         .iter()
         .map(|p| (p.name.clone(), p.clone()))
         .collect();
+    let records: Map<String, RecordDecl> = module
+        .records
+        .iter()
+        .map(|r| (r.name.clone(), r.clone()))
+        .collect();
+    let enums: Map<String, EnumDecl> = module
+        .enums
+        .iter()
+        .map(|e| (e.name.clone(), e.clone()))
+        .collect();
+    let mut field_names = BTreeSet::new();
+    for rec in &module.records {
+        if rec.fields.is_empty() {
+            return Err(format!("{}: record must have at least one field", rec.name).into());
+        }
+        for (fname, fty) in &rec.fields {
+            if !field_names.insert(fname.clone()) {
+                return Err(format!("duplicate field name {fname} across records").into());
+            }
+            if !matches!(fty, Ty::Int(..)) {
+                return Err(
+                    format!("{}: field {fname} must be Integer in this slice", rec.name).into(),
+                );
+            }
+        }
+    }
+    let mut variant_names = BTreeSet::new();
+    for decl in &module.enums {
+        if decl.variants.is_empty() {
+            return Err(format!("{}: enum must have at least one variant", decl.name).into());
+        }
+        for (vname, payload) in &decl.variants {
+            if !variant_names.insert(vname.clone()) {
+                return Err(format!("duplicate variant name {vname} across enums").into());
+            }
+            for pty in payload {
+                if !matches!(pty, Ty::Int(..)) {
+                    return Err(format!(
+                        "{}: payload of {vname} must be Integer in this slice",
+                        decl.name
+                    )
+                    .into());
+                }
+            }
+        }
+    }
+    let ctx = TypeCtx {
+        funs: &funs,
+        records: &records,
+        enums: &enums,
+    };
+    for rec in &module.records {
+        let env: Map<String, Ty> = rec.fields.iter().cloned().collect();
+        for inv in &rec.invariants {
+            if check_expr(inv, &env, &ctx, &Map::new(), false, true)? != Ty::Bool {
+                return Err(format!("{}: record invariant must be Bool", rec.name).into());
+            }
+        }
+    }
     for f in &module.funs {
+        if f.entry
+            && (matches!(f.out, Ty::Record(_) | Ty::Enum(_))
+                || f.args
+                    .iter()
+                    .any(|(_, t)| matches!(t, Ty::Record(_) | Ty::Enum(_))))
+        {
+            return Err(format!(
+                "{}: record/enum entry parameters and results are not supported in this slice",
+                f.name
+            )
+            .into());
+        }
         let env: Map<String, Ty> = f.args.iter().cloned().collect();
-        if check_expr(&f.p, &env, &funs, &Map::new(), false, false)? != Ty::Bool {
+        if check_expr(&f.p, &env, &ctx, &Map::new(), false, false)? != Ty::Bool {
             return Err(format!("{}: require must be Bool", f.name).into());
         }
         let mut qenv = env.clone();
         qenv.insert("result".into(), f.out.clone());
-        if check_expr(&f.q, &qenv, &funs, &Map::new(), false, true)? != Ty::Bool {
+        if check_expr(&f.q, &qenv, &ctx, &Map::new(), false, true)? != Ty::Bool {
             return Err(format!("{}: ensure must be Bool", f.name).into());
         }
         let body = f
             .body
             .as_ref()
             .ok_or_else(|| format!("{}: explicit body required in stage 4", f.name))?;
-        let actual = check_expr(body, &env, &funs, &Map::new(), false, false)?;
+        let actual = check_expr(body, &env, &ctx, &Map::new(), false, false)?;
         if !kind_compatible(&actual, &f.out) {
             return Err(format!("{}: body type mismatch", f.name).into());
         }
         if let Some(dec) = &f.decreases
             && !kind_compatible(
-                &check_expr(dec, &env, &funs, &Map::new(), false, false)?,
+                &check_expr(dec, &env, &ctx, &Map::new(), false, false)?,
                 &int_ty(),
             )
         {
@@ -543,6 +768,18 @@ fn typecheck_module(module: &Module) -> R<()> {
         }
     }
     for p in &module.procs {
+        if p.entry
+            && (matches!(p.out, Some(Ty::Record(_) | Ty::Enum(_)))
+                || p.args
+                    .iter()
+                    .any(|(_, t)| matches!(t, Ty::Record(_) | Ty::Enum(_))))
+        {
+            return Err(format!(
+                "{}: record/enum entry parameters and results are not supported in this slice",
+                p.name
+            )
+            .into());
+        }
         let env: Map<String, Ty> = p.args.iter().cloned().collect();
         let array_params: Vec<String> = p
             .args
@@ -565,19 +802,19 @@ fn typecheck_module(module: &Module) -> R<()> {
         {
             return Err(format!("{}: array results are not supported in stage 4", p.name).into());
         }
-        if check_expr(&p.p, &env, &funs, &Map::new(), false, false)? != Ty::Bool {
+        if check_expr(&p.p, &env, &ctx, &Map::new(), false, false)? != Ty::Bool {
             return Err(format!("{}: require must be Bool", p.name).into());
         }
         let mut qenv = env.clone();
         if let Some(t) = &p.out {
             qenv.insert("result".into(), t.clone());
         }
-        if check_expr(&p.q, &qenv, &funs, &Map::new(), true, true)? != Ty::Bool {
+        if check_expr(&p.q, &qenv, &ctx, &Map::new(), true, true)? != Ty::Bool {
             return Err(format!("{}: ensure must be Bool", p.name).into());
         }
         if let Some(dec) = &p.decreases
             && !kind_compatible(
-                &check_expr(dec, &env, &funs, &Map::new(), false, false)?,
+                &check_expr(dec, &env, &ctx, &Map::new(), false, false)?,
                 &int_ty(),
             )
         {
@@ -602,7 +839,7 @@ fn typecheck_module(module: &Module) -> R<()> {
             &mut vars,
             &array_params,
             &p.modifies,
-            &funs,
+            &ctx,
             &procs,
             &mut used_arrays,
             p.out.as_ref(),
@@ -742,7 +979,7 @@ fn not_s(a: &str) -> String {
 
 fn domain_smt(ty: &Ty, term: &str) -> String {
     match ty {
-        Ty::Bool | Ty::Array(_) => "true".into(),
+        Ty::Bool | Ty::Array(_) | Ty::Record(_) | Ty::Enum(_) => "true".into(),
         Ty::Int(l, h) => {
             let mut out = "true".to_string();
             if let Some(l) = l {
@@ -760,6 +997,8 @@ fn sort_of(ty: &Ty) -> R<String> {
     match ty {
         Ty::Bool => Ok("Bool".into()),
         Ty::Int(..) => Ok("Int".into()),
+        Ty::Record(name) => Ok(format!("R_{name}")),
+        Ty::Enum(name) => Ok(format!("E_{name}")),
         Ty::Array(_) => Err("array has no scalar SMT sort".into()),
     }
 }
@@ -809,6 +1048,7 @@ struct Check {
 
 #[derive(Default)]
 struct SmtBuilder {
+    datatypes: String,
     decls: Map<String, String>,
     obligations: Vec<Check>,
     fresh: usize,
@@ -849,13 +1089,88 @@ impl SmtBuilder {
 struct Vc<'a> {
     funs: &'a Map<String, Fun>,
     procs: &'a Map<String, Proc>,
+    records: &'a Map<String, RecordDecl>,
+    enums: &'a Map<String, EnumDecl>,
     smt: SmtBuilder,
     current_fun: Option<String>,
     current_measure: Option<String>,
     rec_assumptions: Vec<String>,
+    invariant_stack: Vec<String>,
 }
 
 impl Vc<'_> {
+    fn record_invariants(
+        &mut self,
+        name: &str,
+        decl: &RecordDecl,
+        field_state: &State,
+    ) -> R<(String, String)> {
+        if self.invariant_stack.iter().any(|n| n == name) {
+            return Err(format!("recursive record invariant {name}").into());
+        }
+        self.invariant_stack.push(name.to_string());
+        let mut term = "true".to_string();
+        let mut def = "true".to_string();
+        for inv in &decl.invariants {
+            let (t, d) = self.encode(inv, field_state, None, &Map::new(), None)?;
+            term = and_s(term, t);
+            def = and_s(def, d);
+        }
+        self.invariant_stack.pop();
+        Ok((term, def))
+    }
+
+    fn domain(&mut self, ty: &Ty, term: &str) -> R<String> {
+        match ty {
+            Ty::Bool | Ty::Array(_) => Ok("true".into()),
+            Ty::Int(..) => Ok(domain_smt(ty, term)),
+            Ty::Enum(name) => {
+                let decl = self
+                    .enums
+                    .get(name)
+                    .cloned()
+                    .ok_or_else(|| format!("unknown enum {name}"))?;
+                let mut out = "true".to_string();
+                for (variant, payload) in &decl.variants {
+                    let mut body = "true".to_string();
+                    for (i, pty) in payload.iter().enumerate() {
+                        let sel = format!("(s_{variant}_{i} {term})");
+                        let dom = domain_smt(pty, &sel);
+                        body = and_s(body, dom);
+                    }
+                    if body != "true" {
+                        let tester = format!("((_ is v_{variant}) {term})");
+                        out = and_s(out, format!("(=> {tester} {body})"));
+                    }
+                }
+                Ok(out)
+            }
+            Ty::Record(name) => {
+                let decl = self
+                    .records
+                    .get(name)
+                    .cloned()
+                    .ok_or_else(|| format!("unknown record {name}"))?;
+                let mut out = "true".to_string();
+                let mut field_state = State::default();
+                for (field, fty) in &decl.fields {
+                    let sel = format!("(f_{field} {term})");
+                    out = and_s(out, domain_smt(fty, &sel));
+                    field_state.vars.insert(
+                        field.clone(),
+                        SVal {
+                            term: sel,
+                            ty: fty.clone(),
+                        },
+                    );
+                }
+                let (t, _d) = self.record_invariants(name, &decl, &field_state)?;
+                out = and_s(out, t);
+                Ok(out)
+            }
+        }
+    }
+
     fn encode(
         &mut self,
         x: &E,
@@ -866,7 +1181,7 @@ impl Vc<'_> {
     ) -> R<(String, String)> {
         budget::tick()?;
         let op = x.0.as_str();
-        if x.1.is_empty() {
+        if x.1.is_empty() && !op.starts_with("record_new:") && !op.starts_with("enum_new:") {
             if matches!(op, "true" | "false") {
                 return Ok((op.into(), "true".into()));
             }
@@ -918,7 +1233,7 @@ impl Vc<'_> {
                 } else {
                     let (term, def) = self.encode(argument, state, old, bound, result)?;
                     valid = and_s(valid, def);
-                    let dom = domain_smt(pty, &term);
+                    let dom = self.domain(pty, &term)?;
                     if dom != "true" {
                         valid = and_s(valid, dom);
                     }
@@ -960,7 +1275,8 @@ impl Vc<'_> {
                 };
                 let (qterm, qdef) =
                     self.encode(&f.q, &callee_state, None, &Map::new(), Some(&rv))?;
-                let consequent = and_s(and_s(domain_smt(&f.out, &fresh), qdef), qterm);
+                let dom = self.domain(&f.out, &fresh)?;
+                let consequent = and_s(and_s(dom, qdef), qterm);
                 self.rec_assumptions
                     .push(format!("(=> {valid} {consequent})"));
                 return Ok((fresh, valid));
@@ -1076,6 +1392,120 @@ impl Vc<'_> {
                 };
                 Ok((term, and_s(and_s(da, db), format!("(distinct {b} 0)"))))
             }
+            "field" => {
+                if x.1.len() != 2 || !x.1[1].1.is_empty() {
+                    return Err("malformed field access".into());
+                }
+                let (base, def) = enc(self, &x.1[0])?;
+                Ok((format!("(f_{} {base})", x.1[1].0), def))
+            }
+            _ if op.starts_with("record_new:") => {
+                let name = &op["record_new:".len()..];
+                let rec = self
+                    .records
+                    .get(name)
+                    .cloned()
+                    .ok_or_else(|| format!("unknown record {name}"))?;
+                let mut values: Map<String, E> = Map::new();
+                for pair in x.1.chunks(2) {
+                    if pair.len() == 2 && pair[0].1.is_empty() {
+                        values.insert(pair[0].0.clone(), pair[1].clone());
+                    }
+                }
+                let mut field_terms = vec![];
+                let mut def = "true".to_string();
+                let mut field_state = State::default();
+                for (field, fty) in &rec.fields {
+                    let value = values
+                        .get(field)
+                        .ok_or_else(|| format!("missing field {field}"))?;
+                    let (term, d) = self.encode(value, state, old, bound, result)?;
+                    def = and_s(def, d);
+                    let dom = domain_smt(fty, &term);
+                    if dom != "true" {
+                        def = and_s(def, dom);
+                    }
+                    field_state.vars.insert(
+                        field.clone(),
+                        SVal {
+                            term: term.clone(),
+                            ty: fty.clone(),
+                        },
+                    );
+                    field_terms.push(term);
+                }
+                let (t, d) = self.record_invariants(&rec.name, &rec, &field_state)?;
+                def = and_s(def, d);
+                if t != "true" {
+                    def = and_s(def, t);
+                }
+                Ok((format!("(mk_{name} {})", field_terms.join(" ")), def))
+            }
+            _ if op.starts_with("enum_new:") => {
+                let rest = &op["enum_new:".len()..];
+                let (name, variant) = rest.split_once(':').ok_or("malformed enum constructor")?;
+                let decl = self
+                    .enums
+                    .get(name)
+                    .cloned()
+                    .ok_or_else(|| format!("unknown enum {name}"))?;
+                let (_, payload) = decl
+                    .variants
+                    .iter()
+                    .find(|(v, _)| v == variant)
+                    .ok_or_else(|| format!("unknown variant {variant}"))?;
+                let mut terms = vec![];
+                let mut def = "true".to_string();
+                for (argument, pty) in x.1.iter().zip(payload) {
+                    let (t, d) = self.encode(argument, state, old, bound, result)?;
+                    def = and_s(def, d);
+                    let dom = domain_smt(pty, &t);
+                    if dom != "true" {
+                        def = and_s(def, dom);
+                    }
+                    terms.push(t);
+                }
+                let term = if terms.is_empty() {
+                    format!("v_{variant}")
+                } else {
+                    format!("(v_{variant} {})", terms.join(" "))
+                };
+                Ok((term, def))
+            }
+            "match" => {
+                if x.1.len() < 2 {
+                    return Err("malformed match".into());
+                }
+                let (scrut, sdef) = enc(self, &x.1[0])?;
+                let mut variants = vec![];
+                let mut terms = vec![];
+                let mut defs = vec![];
+                for arm in &x.1[1..] {
+                    let rest = arm.0.strip_prefix("arm:").ok_or("malformed match arm")?;
+                    let (variant, pats_text) = rest.split_once(':').ok_or("malformed match arm")?;
+                    let pats: Vec<&str> = if pats_text.is_empty() {
+                        vec![]
+                    } else {
+                        pats_text.split(',').collect()
+                    };
+                    let mut b = bound.clone();
+                    for (i, pat) in pats.iter().enumerate() {
+                        b.insert((*pat).into(), format!("(s_{variant}_{i} {scrut})"));
+                    }
+                    let (t, d) = self.encode(&arm.1[0], state, old, &b, result)?;
+                    variants.push(variant.to_string());
+                    terms.push(t);
+                    defs.push(d);
+                }
+                let mut acc_term = terms.last().cloned().ok_or("empty match")?;
+                let mut acc_def = defs.last().cloned().ok_or("empty match")?;
+                for i in (0..terms.len() - 1).rev() {
+                    let tester = format!("((_ is v_{}) {scrut})", variants[i]);
+                    acc_term = format!("(ite {tester} {} {acc_term})", terms[i]);
+                    acc_def = format!("(ite {tester} {} {acc_def})", defs[i]);
+                }
+                Ok((acc_term, and_s(sdef, acc_def)))
+            }
             _ => Err(format!("unsupported expression {op}").into()),
         }
     }
@@ -1127,9 +1557,10 @@ fn check_goal(vc: &mut Vc, ctx: &[String], goal: String, label: &str) {
     }
 }
 
-fn check_domain(vc: &mut Vc, ctx: &[String], ty: &Ty, term: &str, label: &str) {
-    let goal = domain_smt(ty, term);
+fn check_domain(vc: &mut Vc, ctx: &[String], ty: &Ty, term: &str, label: &str) -> R<()> {
+    let goal = vc.domain(ty, term)?;
     check_goal(vc, ctx, goal, label);
+    Ok(())
 }
 
 fn make_initial_state(vc: &mut Vc, args: &[(String, Ty)]) -> R<(State, Vec<String>)> {
@@ -1137,19 +1568,10 @@ fn make_initial_state(vc: &mut Vc, args: &[(String, Ty)]) -> R<(State, Vec<Strin
     let mut assumptions = vec![];
     for (name, ty) in args {
         match ty {
-            Ty::Bool => {
-                let sym = vc.smt.fresh_const(&format!("s_{name}"), "Bool");
-                state.vars.insert(
-                    name.clone(),
-                    SVal {
-                        term: sym,
-                        ty: ty.clone(),
-                    },
-                );
-            }
-            Ty::Int(..) => {
-                let sym = vc.smt.fresh_const(&format!("s_{name}"), "Int");
-                let dom = domain_smt(ty, &sym);
+            Ty::Bool | Ty::Int(..) | Ty::Record(_) | Ty::Enum(_) => {
+                let sort = sort_of(ty)?;
+                let sym = vc.smt.fresh_const(&format!("s_{name}"), &sort);
+                let dom = vc.domain(ty, &sym)?;
                 if dom != "true" {
                     assumptions.push(dom);
                 }
@@ -1199,7 +1621,7 @@ fn check_return(
             let (term, def) = encode_to_smt(vc, expr, &path.state, None)?;
             check_defined(vc, &ctx, def.clone(), "return value");
             let ctx2 = add_ctx(&ctx, &[def]);
-            check_domain(vc, &ctx2, ty, &term, "return result domain");
+            check_domain(vc, &ctx2, ty, &term, "return result domain")?;
             let res = SVal {
                 term,
                 ty: ty.clone(),
@@ -1311,7 +1733,7 @@ fn exec_call(
             callee_pre.arrays.insert(formal.clone(), arr);
             array_map.insert(formal.clone(), arg.0.clone());
         } else {
-            check_domain(vc, &ctx2, pty, term, "call argument domain");
+            check_domain(vc, &ctx2, pty, term, "call argument domain")?;
             callee_pre.vars.insert(
                 formal.clone(),
                 SVal {
@@ -1403,7 +1825,7 @@ fn exec_call(
     let result_val = if let Some(out_ty) = &callee.out {
         let sort = sort_of(out_ty)?;
         let sym = vc.smt.fresh_const("call_res", &sort);
-        let dom = domain_smt(out_ty, &sym);
+        let dom = vc.domain(out_ty, &sym)?;
         if dom != "true" {
             post_assume.push(dom);
         }
@@ -1445,7 +1867,7 @@ fn exec_call(
         CallMode::Bind { name, ty, .. } => {
             let rv = result_val.ok_or("procedure has no result")?;
             let post_ctx = add_ctx(base, &post_assume);
-            check_domain(vc, &post_ctx, ty, &rv.term, "call result binding domain");
+            check_domain(vc, &post_ctx, ty, &rv.term, "call result binding domain")?;
             result_state.vars.insert(
                 name.clone(),
                 SVal {
@@ -1468,7 +1890,7 @@ fn exec_call(
                 &target.ty,
                 &rv.term,
                 "call result assignment domain",
-            );
+            )?;
             result_state.vars.insert(
                 name.clone(),
                 SVal {
@@ -1656,7 +2078,8 @@ fn exec_stmts(
                     let (term, def) = encode_to_smt(vc, init, &path.state, None)?;
                     check_defined(vc, &ctx, def.clone(), "local initializer");
                     let ctx2 = add_ctx(&ctx, &[def]);
-                    check_domain(vc, &ctx2, ty, &term, "local initializer domain");
+                    check_domain(vc, &ctx2, ty, &term, "local initializer domain")?;
+                    let dom = vc.domain(ty, &term)?;
                     let mut st = path.state.clone();
                     st.vars.insert(
                         name.clone(),
@@ -1665,9 +2088,13 @@ fn exec_stmts(
                             ty: ty.clone(),
                         },
                     );
+                    let mut assume = path.assume;
+                    if dom != "true" {
+                        assume.push(dom);
+                    }
                     next.push(Path {
                         state: st,
-                        assume: path.assume,
+                        assume,
                         control: Control::Normal,
                     });
                 }
@@ -1681,7 +2108,8 @@ fn exec_stmts(
                     let (term, def) = encode_to_smt(vc, value, &path.state, None)?;
                     check_defined(vc, &ctx, def.clone(), "assignment definedness");
                     let ctx2 = add_ctx(&ctx, &[def]);
-                    check_domain(vc, &ctx2, &target.ty, &term, "assignment domain");
+                    check_domain(vc, &ctx2, &target.ty, &term, "assignment domain")?;
+                    let dom = vc.domain(&target.ty, &term)?;
                     let mut st = path.state.clone();
                     st.vars.insert(
                         name.clone(),
@@ -1690,9 +2118,13 @@ fn exec_stmts(
                             ty: target.ty,
                         },
                     );
+                    let mut assume = path.assume;
+                    if dom != "true" {
+                        assume.push(dom);
+                    }
                     next.push(Path {
                         state: st,
-                        assume: path.assume,
+                        assume,
                         control: Control::Normal,
                     });
                 }
@@ -1718,7 +2150,7 @@ fn exec_stmts(
                         format!("(and (<= 0 {idx}) (< {idx} {}))", arr.len),
                         "array index bounds",
                     );
-                    check_domain(vc, &ctx2, &arr.elem, &val, "array element domain");
+                    check_domain(vc, &ctx2, &arr.elem, &val, "array element domain")?;
                     let mut st = path.state.clone();
                     let new_elems = format!("(store {} {idx} {val})", arr.elems);
                     st.arrays.insert(
@@ -1856,7 +2288,7 @@ fn verify_pure_function(vc: &mut Vc, f: &Fun) -> R<()> {
     check_defined(vc, &base, bd.clone(), "body definedness");
     let mut base2 = add_ctx(&base, &[bd]);
     base2.extend(vc.rec_assumptions.clone());
-    check_domain(vc, &base2, &f.out, &bt, "body result domain");
+    check_domain(vc, &base2, &f.out, &bt, "body result domain")?;
     let result = SVal {
         term: bt,
         ty: f.out.clone(),
@@ -1874,7 +2306,7 @@ fn verify_pure_function(vc: &mut Vc, f: &Fun) -> R<()> {
         let sort = sort_of(&f.out)?;
         let generic = vc.smt.fresh_const("res", &sort);
         let mut assumptions = base.clone();
-        let dom = domain_smt(&f.out, &generic);
+        let dom = vc.domain(&f.out, &generic)?;
         if dom != "true" {
             assumptions.push(dom.clone());
         }
@@ -1888,7 +2320,7 @@ fn verify_pure_function(vc: &mut Vc, f: &Fun) -> R<()> {
         let r2 = vc.smt.fresh_const("r2", &sort);
         let mut unique = base.clone();
         for r in [&r1, &r2] {
-            let d = domain_smt(&f.out, r);
+            let d = vc.domain(&f.out, r)?;
             if d != "true" {
                 unique.push(d);
             }
@@ -1939,7 +2371,7 @@ fn verify_proc(vc: &mut Vc, proc: &Proc) -> R<()> {
     if let Some(out) = &proc.out {
         let mut assumptions = base.clone();
         let generic = vc.smt.fresh_const("res", &sort_of(out)?);
-        let dom = domain_smt(out, &generic);
+        let dom = vc.domain(out, &generic)?;
         if dom != "true" {
             assumptions.push(dom);
         }
@@ -1985,8 +2417,9 @@ fn run_solver(smt: &SmtBuilder, z3: &str) -> R<()> {
         let ms = budget::remaining_ms()?.clamp(100, 5000);
         let secs = ms.div_ceil(1000).max(1);
         let mut script = format!(
-            "(set-option :timeout {ms})\n(set-option :memory_max_size {})\n{declarations}",
-            budget::memory_mb()
+            "(set-option :timeout {ms})\n(set-option :memory_max_size {})\n{}{declarations}",
+            budget::memory_mb(),
+            smt.datatypes
         );
         script += &format!("; obligation: {}\n", ob.label);
         for a in &ob.assumptions {
@@ -2065,6 +2498,63 @@ fn run_solver(smt: &SmtBuilder, z3: &str) -> R<()> {
     Ok(())
 }
 
+fn datatype_declarations(
+    records: &Map<String, RecordDecl>,
+    enums: &Map<String, EnumDecl>,
+) -> String {
+    let mut out = String::new();
+    for rec in records.values() {
+        let ctor = if rec.fields.is_empty() {
+            format!("mk_{}", rec.name)
+        } else {
+            let selectors = rec
+                .fields
+                .iter()
+                .map(|(field, ty)| match ty {
+                    Ty::Int(..) => format!("(f_{field} Int)"),
+                    Ty::Bool => format!("(f_{field} Bool)"),
+                    _ => format!("(f_{field} Int)"),
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            format!("(mk_{} {selectors})", rec.name)
+        };
+        out.push_str(&format!(
+            "(declare-datatypes ((R_{} 0)) (({ctor})))\n",
+            rec.name
+        ));
+    }
+    for decl in enums.values() {
+        let variants = decl
+            .variants
+            .iter()
+            .map(|(variant, payload)| {
+                if payload.is_empty() {
+                    format!("v_{variant}")
+                } else {
+                    let selectors = payload
+                        .iter()
+                        .enumerate()
+                        .map(|(i, ty)| match ty {
+                            Ty::Int(..) => format!("(s_{variant}_{i} Int)"),
+                            Ty::Bool => format!("(s_{variant}_{i} Bool)"),
+                            _ => format!("(s_{variant}_{i} Int)"),
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    format!("(v_{variant} {selectors})")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        out.push_str(&format!(
+            "(declare-datatypes ((E_{} 0)) (({variants})))\n",
+            decl.name
+        ));
+    }
+    out
+}
+
 pub(super) fn verify_module(module: Module, z3: Option<&str>) -> R<(Module, Vec<String>)> {
     let z3 = z3.ok_or_else(|| {
         Diagnostic::new(
@@ -2083,17 +2573,74 @@ pub(super) fn verify_module(module: Module, z3: Option<&str>) -> R<(Module, Vec<
         .iter()
         .map(|p| (p.name.clone(), p.clone()))
         .collect();
+    let records: Map<String, RecordDecl> = module
+        .records
+        .iter()
+        .map(|r| (r.name.clone(), r.clone()))
+        .collect();
+    let enums: Map<String, EnumDecl> = module
+        .enums
+        .iter()
+        .map(|e| (e.name.clone(), e.clone()))
+        .collect();
+    let datatypes = datatype_declarations(&records, &enums);
     let mut lines = vec![];
+    for rec in &module.records {
+        budget::phase(format!("{}: record invariant verification", rec.name))?;
+        let mut vc = Vc {
+            funs: &funs,
+            procs: &procs,
+            records: &records,
+            enums: &enums,
+            smt: SmtBuilder {
+                datatypes: datatypes.clone(),
+                ..Default::default()
+            },
+            current_fun: None,
+            current_measure: None,
+            rec_assumptions: vec![],
+            invariant_stack: vec![],
+        };
+        let mut state = State::default();
+        let mut assumptions = vec![];
+        for (fname, fty) in &rec.fields {
+            let sort = sort_of(fty)?;
+            let sym = vc.smt.fresh_const(&format!("rf_{fname}"), &sort);
+            let dom = vc.domain(fty, &sym)?;
+            if dom != "true" {
+                assumptions.push(dom);
+            }
+            state.vars.insert(
+                fname.clone(),
+                SVal {
+                    term: sym,
+                    ty: fty.clone(),
+                },
+            );
+        }
+        for inv in &rec.invariants {
+            let (_t, d) = vc.encode(inv, &state, None, &Map::new(), None)?;
+            check_defined(&mut vc, &assumptions, d, "record invariant definedness");
+        }
+        run_solver(&vc.smt, z3).map_err(|d| d.context(rec.name.clone()))?;
+        lines.push(format!("{}: verified record invariant", rec.name));
+    }
     // Verify pure functions first.
     for f in &module.funs {
         budget::phase(format!("{}: SMT verification", f.name))?;
         let mut vc = Vc {
             funs: &funs,
             procs: &procs,
-            smt: SmtBuilder::default(),
+            records: &records,
+            enums: &enums,
+            smt: SmtBuilder {
+                datatypes: datatypes.clone(),
+                ..Default::default()
+            },
             current_fun: None,
             current_measure: None,
             rec_assumptions: vec![],
+            invariant_stack: vec![],
         };
         verify_pure_function(&mut vc, f)?;
         run_solver(&vc.smt, z3).map_err(|d| d.context(f.name.clone()))?;
@@ -2105,10 +2652,16 @@ pub(super) fn verify_module(module: Module, z3: Option<&str>) -> R<(Module, Vec<
         let mut vc = Vc {
             funs: &funs,
             procs: &procs,
-            smt: SmtBuilder::default(),
+            records: &records,
+            enums: &enums,
+            smt: SmtBuilder {
+                datatypes: datatypes.clone(),
+                ..Default::default()
+            },
             current_fun: None,
             current_measure: None,
             rec_assumptions: vec![],
+            invariant_stack: vec![],
         };
         verify_proc(&mut vc, p).map_err(|d| d.context(p.name.clone()))?;
         run_solver(&vc.smt, z3).map_err(|d| d.context(p.name.clone()))?;

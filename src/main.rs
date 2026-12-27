@@ -11,6 +11,8 @@ enum Ty {
     Bool,
     Int(Option<N>, Option<N>),
     Array(Box<Ty>),
+    Record(String),
+    Enum(String),
 }
 impl Ty {
     fn range(&self) -> (Option<N>, Option<N>) {
@@ -44,13 +46,63 @@ impl std::fmt::Display for E {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         let a = &self.1;
         match self.0.as_str() {
-            s if a.is_empty() && !s.starts_with('@') => write!(f, "{s}"),
+            s if a.is_empty()
+                && !s.starts_with('@')
+                && !s.starts_with("record_new:")
+                && !s.starts_with("enum_new:") =>
+            {
+                write!(f, "{s}")
+            }
             "if" => write!(f, "(if {} then {} else {})", a[0], a[1], a[2]),
             "index" => write!(f, "({}[{}])", a[0], a[1]),
             "forall_b" => write!(f, "(forall {} in {}..{} :: {})", a[0], a[1], a[2], a[3]),
             "exists_b" => write!(f, "(exists {} in {}..{} :: {})", a[0], a[1], a[2], a[3]),
             "forall_u" => write!(f, "(forall {}: Integer :: {})", a[0], a[1]),
             "exists_u" => write!(f, "(exists {}: Integer :: {})", a[0], a[1]),
+            "field" => write!(f, "({}.{})", a[0], a[1]),
+            s if s.starts_with("record_new:") => {
+                let name = &s["record_new:".len()..];
+                let fields = a
+                    .chunks(2)
+                    .map(|pair| format!("{}: {}", pair[0], pair[1]))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                write!(f, "{name} {{ {fields} }}")
+            }
+            s if s.starts_with("enum_new:") => {
+                let mut parts = s["enum_new:".len()..].splitn(2, ':');
+                let name = parts.next().unwrap_or("");
+                let variant = parts.next().unwrap_or("");
+                if a.is_empty() {
+                    write!(f, "{name}::{variant}")
+                } else {
+                    write!(
+                        f,
+                        "{name}::{variant}({})",
+                        a.iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
+                }
+            }
+            "match" => {
+                write!(f, "(match {} {{", a[0])?;
+                for arm in &a[1..] {
+                    let rest = arm.0.strip_prefix("arm:").unwrap_or("");
+                    let mut parts = rest.splitn(2, ':');
+                    let variant = parts.next().unwrap_or("");
+                    let pats = parts.next().unwrap_or("");
+                    let pats = if pats.is_empty() {
+                        String::new()
+                    } else {
+                        format!("({pats})")
+                    };
+                    write!(f, " {variant}{pats} => {},", arm.1[0])?;
+                }
+                write!(f, " }})")
+            }
+            "arm:__never__" => unreachable!(),
             s if s.starts_with('@') => write!(
                 f,
                 "{}({})",
@@ -140,6 +192,19 @@ struct Proc {
 struct Module {
     funs: Vec<Fun>,
     procs: Vec<Proc>,
+    records: Vec<RecordDecl>,
+    enums: Vec<EnumDecl>,
+}
+#[derive(Clone, Debug)]
+struct RecordDecl {
+    name: String,
+    fields: Vec<(String, Ty)>,
+    invariants: Vec<E>,
+}
+#[derive(Clone, Debug)]
+struct EnumDecl {
+    name: String,
+    variants: Vec<(String, Vec<Ty>)>,
 }
 struct Parser {
     t: Vec<String>,
@@ -176,7 +241,7 @@ impl Parser {
     }
     fn name(&mut self) -> R<String> {
         let s = self.pop()?;
-        if !ident(&s)||"fn proc type entry Array Integer Bool true false if then else not and or in result require requires ensure ensures body var let while invariant decreases assert return reads modifies forall exists old length call break continue".split_whitespace().any(|w|w==s){return Err(format!("invalid name {s}").into())}
+        if !ident(&s)||"fn proc type entry Array Integer Bool true false if then else not and or in result require requires ensure ensures body var let while invariant decreases assert return reads modifies forall exists old length call break continue record enum match".split_whitespace().any(|w|w==s){return Err(format!("invalid name {s}").into())}
         Ok(s)
     }
     fn bound(&mut self) -> R<N> {
@@ -269,6 +334,100 @@ impl Parser {
             ))
         }
     }
+    fn record_literal_ahead(&self) -> bool {
+        if self.peek() != "{" {
+            return false;
+        }
+        let next = self.t.get(self.i + 1).map(String::as_str).unwrap_or("");
+        self.t.get(self.i + 2).map(String::as_str) == Some(":") || next == "}"
+    }
+    fn parse_expr_list(&mut self) -> R<Vec<E>> {
+        self.need("(")?;
+        let mut args = vec![];
+        if !self.take(")") {
+            loop {
+                args.push(self.expr(0)?);
+                if self.take(")") {
+                    break;
+                }
+                self.need(",")?;
+            }
+        }
+        Ok(args)
+    }
+    fn parse_match_expr(&mut self) -> R<E> {
+        let scrutinee = self.expr(0)?;
+        self.need("{")?;
+        let mut arms = vec![scrutinee];
+        loop {
+            if self.take("}") {
+                break;
+            }
+            let variant = self.name()?;
+            let mut pats = vec![];
+            if self.take("(") && !self.take(")") {
+                loop {
+                    pats.push(self.name()?);
+                    if self.take(")") {
+                        break;
+                    }
+                    self.need(",")?;
+                }
+            }
+            self.need("=>")?;
+            let body = self.expr(0)?;
+            arms.push(e(&format!("arm:{variant}:{}", pats.join(",")), vec![body]));
+            if self.take("}") {
+                break;
+            }
+            self.need(",")?;
+        }
+        Ok(e("match", arms))
+    }
+    fn parse_enum_new(&mut self, name: &str) -> R<E> {
+        self.pop()?;
+        let variant = self.name()?;
+        let args = if self.peek() == "(" {
+            self.parse_expr_list()?
+        } else {
+            vec![]
+        };
+        Ok(e(&format!("enum_new:{name}:{variant}"), args))
+    }
+    fn parse_record_new(&mut self, name: &str) -> R<E> {
+        self.need("{")?;
+        let mut args = vec![];
+        if !self.take("}") {
+            loop {
+                let field = self.name()?;
+                self.need(":")?;
+                let value = self.expr(0)?;
+                args.push(leaf(&field));
+                args.push(value);
+                if self.take("}") {
+                    break;
+                }
+                self.need(",")?;
+                if self.take("}") {
+                    break;
+                }
+            }
+        }
+        Ok(e(&format!("record_new:{name}"), args))
+    }
+    fn parse_call_expr(&mut self, name: &str) -> R<E> {
+        let mut a = vec![];
+        if !self.take(")") {
+            loop {
+                a.push(self.expr(0)?);
+                if self.take(")") {
+                    break;
+                }
+                self.need(",")?
+            }
+        }
+        Ok(e(&format!("@{name}"), a))
+    }
     fn expr_inner(&mut self, min: u8) -> R<E> {
         let s = self.pop()?;
         let mut x = match s.as_str() {
@@ -285,20 +444,11 @@ impl Parser {
                 e("if", vec![c, a, self.expr(0)?])
             }
             "forall" | "exists" => self.parse_quantifier(&s)?,
+            "match" => self.parse_match_expr()?,
             "-" | "not" => e(if s == "-" { "neg" } else { "not" }, vec![self.expr(6)?]),
-            _ if ident(&s) && self.take("(") => {
-                let mut a = vec![];
-                if !self.take(")") {
-                    loop {
-                        a.push(self.expr(0)?);
-                        if self.take(")") {
-                            break;
-                        }
-                        self.need(",")?
-                    }
-                }
-                e(&format!("@{s}"), a)
-            }
+            _ if ident(&s) && self.peek() == "::" => self.parse_enum_new(&s)?,
+            _ if ident(&s) && self.record_literal_ahead() => self.parse_record_new(&s)?,
+            _ if ident(&s) && self.take("(") => self.parse_call_expr(&s)?,
             _ if ident(&s) => leaf(&s),
             _ if s.parse::<N>().is_ok() => {
                 budget::integer(&s.parse::<N>().unwrap())?;
@@ -306,11 +456,19 @@ impl Parser {
             }
             _ => return Err(format!("bad expression {s}").into()),
         };
-        while self.take("[") {
-            let idx = self.expr(0)?;
-            self.need("]")?;
-            budget::charge(&x)?;
-            x = e("index", vec![x, idx]);
+        loop {
+            if self.take("[") {
+                let idx = self.expr(0)?;
+                self.need("]")?;
+                budget::charge(&x)?;
+                x = e("index", vec![x, idx]);
+            } else if self.take(".") {
+                let field = self.name()?;
+                budget::charge(&x)?;
+                x = e("field", vec![x, leaf(&field)]);
+            } else {
+                break;
+            }
         }
         loop {
             let prec = match self.peek() {
@@ -528,6 +686,91 @@ impl Parser {
         while !self.peek().is_empty() {
             budget::tick()?;
             let is_entry = self.take("entry");
+            if self.take("record") {
+                if is_entry {
+                    return Err("entry must be followed by fn or proc".into());
+                }
+                let name = self.name()?;
+                if module.funs.iter().any(|f| f.name == name)
+                    || module.procs.iter().any(|p| p.name == name)
+                    || module.records.iter().any(|r| r.name == name)
+                    || module.enums.iter().any(|e| e.name == name)
+                    || self.types.contains_key(&name)
+                {
+                    return Err(format!("duplicate {name}").into());
+                }
+                self.need("{")?;
+                let mut fields: Vec<(String, Ty)> = vec![];
+                let mut invariants = vec![];
+                loop {
+                    if self.take("}") {
+                        break;
+                    }
+                    if self.take("invariant") {
+                        invariants.push(self.expr(0)?);
+                        let _ = self.take(",");
+                        continue;
+                    }
+                    let field = self.name()?;
+                    if fields.iter().any(|(n, _)| n == &field) {
+                        return Err(format!("duplicate field {field}").into());
+                    }
+                    self.need(":")?;
+                    let ty = self.ty()?;
+                    fields.push((field, ty));
+                    let _ = self.take(",");
+                }
+                module.records.push(RecordDecl {
+                    name: name.clone(),
+                    fields,
+                    invariants,
+                });
+                self.types.insert(name.clone(), Ty::Record(name));
+                continue;
+            }
+            if self.take("enum") {
+                if is_entry {
+                    return Err("entry must be followed by fn or proc".into());
+                }
+                let name = self.name()?;
+                if module.funs.iter().any(|f| f.name == name)
+                    || module.procs.iter().any(|p| p.name == name)
+                    || module.records.iter().any(|r| r.name == name)
+                    || module.enums.iter().any(|e| e.name == name)
+                    || self.types.contains_key(&name)
+                {
+                    return Err(format!("duplicate {name}").into());
+                }
+                self.need("{")?;
+                let mut variants: Vec<(String, Vec<Ty>)> = vec![];
+                loop {
+                    if self.take("}") {
+                        break;
+                    }
+                    let variant = self.name()?;
+                    if variants.iter().any(|(n, _)| n == &variant) {
+                        return Err(format!("duplicate variant {variant}").into());
+                    }
+                    let mut payload = vec![];
+                    if self.take("(") && !self.take(")") {
+                        loop {
+                            payload.push(self.ty()?);
+                            if self.take(")") {
+                                break;
+                            }
+                            self.need(",")?;
+                        }
+                    }
+                    variants.push((variant, payload));
+                    let _ = self.take(",");
+                }
+                module.enums.push(EnumDecl {
+                    name: name.clone(),
+                    variants,
+                });
+                self.types.insert(name.clone(), Ty::Enum(name));
+                continue;
+            }
             if self.take("type") {
                 if is_entry {
                     return Err("entry must be followed by fn or proc".into());
@@ -685,12 +928,12 @@ fn parse_module(src: &str) -> R<Module> {
                     .count()
             } else if s.as_bytes()[0].is_ascii_digit() {
                 s.bytes().take_while(u8::is_ascii_digit).count()
-            } else if let Some(op) = ["==>", "->", "..", "==", "!=", "<=", ">=", ":=", "::"]
+            } else if let Some(op) = ["==>", "=>", "->", "..", "==", "!=", "<=", ">=", ":=", "::"]
                 .iter()
                 .find(|p| s.starts_with(**p))
             {
                 op.len()
-            } else if "()[]{},:=<>+-*/%;".contains(s.chars().next().unwrap()) {
+            } else if "()[]{},:=<>+-*/%;.".contains(s.chars().next().unwrap()) {
                 1
             } else {
                 return Err(format!("unexpected token {s}").into());

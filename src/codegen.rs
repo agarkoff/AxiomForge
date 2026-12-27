@@ -41,10 +41,11 @@ struct Runtime {
     array_get: FuncId,
     array_set: FuncId,
     fail: FuncId,
+    alloc: FuncId,
 }
 
 fn declare_runtime(module: &mut ObjectModule) -> R<Runtime> {
-    let unary = ["axiom_neg", "axiom_array_len"];
+    let unary = ["axiom_neg", "axiom_array_len", "axiom_alloc"];
     let binary = [
         "axiom_add",
         "axiom_sub",
@@ -113,6 +114,7 @@ fn declare_runtime(module: &mut ObjectModule) -> R<Runtime> {
         array_get: ids["axiom_array_get"],
         array_set,
         fail,
+        alloc: ids["axiom_alloc"],
     })
 }
 
@@ -121,12 +123,50 @@ fn truthy(b: &mut FunctionBuilder, value: Value) -> Value {
     b.ins().icmp(IntCC::NotEqual, value, zero)
 }
 
+struct Layout {
+    field_index: Map<String, usize>,
+    record_fields: Map<String, Vec<String>>,
+    variant_tag: Map<String, usize>,
+    variant_arity: Map<String, usize>,
+}
+
+fn build_layout(module: &Module) -> Layout {
+    let mut field_index = Map::new();
+    let mut record_fields = Map::new();
+    for rec in &module.records {
+        let fields = rec
+            .fields
+            .iter()
+            .map(|(f, _)| f.clone())
+            .collect::<Vec<_>>();
+        for (i, field) in fields.iter().enumerate() {
+            field_index.insert(field.clone(), i);
+        }
+        record_fields.insert(rec.name.clone(), fields);
+    }
+    let mut variant_tag = Map::new();
+    let mut variant_arity = Map::new();
+    for decl in &module.enums {
+        for (i, (variant, payload)) in decl.variants.iter().enumerate() {
+            variant_tag.insert(variant.clone(), i);
+            variant_arity.insert(variant.clone(), payload.len());
+        }
+    }
+    Layout {
+        field_index,
+        record_fields,
+        variant_tag,
+        variant_arity,
+    }
+}
+
 struct Cg<'a> {
     module: &'a mut ObjectModule,
     rt: &'a Runtime,
     func_ids: &'a Map<String, FuncId>,
     func_bool: &'a Map<String, bool>,
     array_bool: &'a Map<String, bool>,
+    layout: &'a Layout,
 }
 
 fn array_bool_map(args: &[(String, Ty)]) -> Map<String, bool> {
@@ -196,6 +236,12 @@ impl Cg<'_> {
                 a.1.is_empty() && self.array_bool.get(&a.0).copied().unwrap_or(false)
             }),
             "if" => self.bool_expr(&x.1[1], types),
+            "match" => {
+                x.1.get(1)
+                    .is_some_and(|arm| !arm.1.is_empty() && self.bool_expr(&arm.1[0], types))
+            }
+            "field" => false,
+            op if op.starts_with("record_new:") || op.starts_with("enum_new:") => false,
             op if op.starts_with('@') => self.func_bool.get(&op[1..]).copied().unwrap_or(false),
             op if x.1.is_empty() => {
                 if op.parse::<N>().is_ok() {
@@ -222,7 +268,7 @@ impl Cg<'_> {
         if op == "false" {
             return Ok(b.ins().iconst(I64, 0));
         }
-        if x.1.is_empty() {
+        if x.1.is_empty() && !op.starts_with("record_new:") && !op.starts_with("enum_new:") {
             if let Ok(n) = op.parse::<N>() {
                 return Ok(self.literal(b, &n));
             }
@@ -262,6 +308,138 @@ impl Cg<'_> {
                 let array = self.emit(b, &x.1[0], vals, types)?;
                 let index = self.emit(b, &x.1[1], vals, types)?;
                 Ok(self.call_rt(b, self.rt.array_get, &[array, index]))
+            }
+            "field" => {
+                if x.1.len() != 2 || !x.1[1].1.is_empty() {
+                    return Err("codegen: malformed field access".into());
+                }
+                let base = self.emit(b, &x.1[0], vals, types)?;
+                let field = &x.1[1].0;
+                let index = *self
+                    .layout
+                    .field_index
+                    .get(field)
+                    .ok_or_else(|| format!("codegen: unknown field {field}"))?;
+                let mem = MemFlagsData::trusted();
+                Ok(b.ins().load(I64, mem, base, (index * 8) as i32))
+            }
+            _ if op.starts_with("record_new:") => {
+                let name = &op["record_new:".len()..];
+                let fields = self
+                    .layout
+                    .record_fields
+                    .get(name)
+                    .cloned()
+                    .ok_or_else(|| format!("codegen: unknown record {name}"))?;
+                let mut source_fields: Map<String, &E> = Map::new();
+                for pair in x.1.chunks(2) {
+                    if pair.len() == 2 && pair[0].1.is_empty() {
+                        source_fields.insert(pair[0].0.clone(), &pair[1]);
+                    }
+                }
+                let mut field_vals = vec![];
+                for field in &fields {
+                    let expr = source_fields
+                        .get(field)
+                        .ok_or_else(|| format!("codegen: missing field {field}"))?;
+                    field_vals.push(self.emit(b, expr, vals, types)?);
+                }
+                let bytes = b.ins().iconst(I64, (fields.len() * 8).max(8) as i64);
+                let ptr = self.call_rt(b, self.rt.alloc, &[bytes]);
+                let mem = MemFlagsData::trusted();
+                for (i, value) in field_vals.iter().enumerate() {
+                    b.ins().store(mem, *value, ptr, (i * 8) as i32);
+                }
+                Ok(ptr)
+            }
+            _ if op.starts_with("enum_new:") => {
+                let rest = &op["enum_new:".len()..];
+                let (_name, variant) = rest
+                    .split_once(':')
+                    .ok_or("codegen: malformed enum constructor")?;
+                let tag = *self
+                    .layout
+                    .variant_tag
+                    .get(variant)
+                    .ok_or_else(|| format!("codegen: unknown variant {variant}"))?;
+                let arity = *self
+                    .layout
+                    .variant_arity
+                    .get(variant)
+                    .ok_or_else(|| format!("codegen: unknown variant {variant}"))?;
+                let mut payload = vec![];
+                for arg in &x.1 {
+                    payload.push(self.emit(b, arg, vals, types)?);
+                }
+                if payload.len() != arity {
+                    return Err("codegen: wrong enum payload arity".into());
+                }
+                let bytes = b.ins().iconst(I64, ((1 + arity) * 8) as i64);
+                let ptr = self.call_rt(b, self.rt.alloc, &[bytes]);
+                let mem = MemFlagsData::trusted();
+                let tag_val = b.ins().iconst(I64, tag as i64);
+                b.ins().store(mem, tag_val, ptr, 0);
+                for (i, value) in payload.iter().enumerate() {
+                    b.ins().store(mem, *value, ptr, ((1 + i) * 8) as i32);
+                }
+                Ok(ptr)
+            }
+            "match" => {
+                if x.1.len() < 2 {
+                    return Err("codegen: malformed match".into());
+                }
+                let scrutinee = self.emit(b, &x.1[0], vals, types)?;
+                let mem = MemFlagsData::trusted();
+                let tag = b.ins().load(I64, mem, scrutinee, 0);
+                let arms = &x.1[1..];
+                let done = b.create_block();
+                b.append_block_param(done, I64);
+                let mut arm_blocks = vec![];
+                for _ in arms {
+                    arm_blocks.push(b.create_block());
+                }
+                for (i, arm) in arms.iter().enumerate() {
+                    let rest = arm
+                        .0
+                        .strip_prefix("arm:")
+                        .ok_or("codegen: malformed match arm")?;
+                    let (variant, _) = rest.split_once(':').ok_or("codegen: malformed arm")?;
+                    if i + 1 < arms.len() {
+                        let next = b.create_block();
+                        let tag_idx = *self
+                            .layout
+                            .variant_tag
+                            .get(variant)
+                            .ok_or_else(|| format!("codegen: unknown variant {variant}"))?;
+                        let idx_val = b.ins().iconst(I64, tag_idx as i64);
+                        let cond = b.ins().icmp(IntCC::Equal, tag, idx_val);
+                        b.ins().brif(cond, arm_blocks[i], &[], next, &[]);
+                        b.switch_to_block(next);
+                    } else {
+                        b.ins().jump(arm_blocks[i], &[]);
+                    }
+                }
+                for (i, arm) in arms.iter().enumerate() {
+                    b.switch_to_block(arm_blocks[i]);
+                    let rest = arm
+                        .0
+                        .strip_prefix("arm:")
+                        .ok_or("codegen: malformed match arm")?;
+                    let (variant, pats_text) =
+                        rest.split_once(':').ok_or("codegen: malformed arm")?;
+                    let _ = variant;
+                    let mut inner = vals.clone();
+                    if !pats_text.is_empty() {
+                        for (k, pat) in pats_text.split(',').enumerate() {
+                            let value = b.ins().load(I64, mem, scrutinee, ((1 + k) * 8) as i32);
+                            inner.insert(pat.to_string(), value);
+                        }
+                    }
+                    let value = self.emit(b, &arm.1[0], &inner, types)?;
+                    b.ins().jump(done, &[value.into()]);
+                }
+                b.switch_to_block(done);
+                Ok(b.block_params(done)[0])
             }
             "forall_b" | "exists_b" => {
                 if x.1.len() != 4 || !x.1[0].1.is_empty() {
@@ -403,6 +581,7 @@ fn define_function(
     rt: &Runtime,
     func_ids: &Map<String, FuncId>,
     func_bool: &Map<String, bool>,
+    layout: &Layout,
     f: &Fun,
     id: FuncId,
 ) -> R<()> {
@@ -435,6 +614,7 @@ fn define_function(
                 func_ids,
                 func_bool,
                 array_bool: &array_bool,
+                layout,
             };
             cg.emit(&mut b, body, &vals, &types)?
         };
@@ -453,11 +633,13 @@ fn cg_target_config(module: &ObjectModule) -> cranelift_codegen::isa::TargetFron
     module.target_config()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn define_entry(
     module: &mut ObjectModule,
     rt: &Runtime,
     func_ids: &Map<String, FuncId>,
     func_bool: &Map<String, bool>,
+    layout: &Layout,
     f: &Fun,
     target_id: FuncId,
     entry_id: FuncId,
@@ -494,6 +676,7 @@ fn define_entry(
                 func_ids,
                 func_bool,
                 array_bool: &array_bool,
+                layout,
             };
             for (name, ty) in &f.args {
                 if let Ty::Int(lower, upper) = ty {
@@ -721,6 +904,7 @@ fn define_proc_function(
     rt: &Runtime,
     func_ids: &Map<String, FuncId>,
     func_bool: &Map<String, bool>,
+    layout: &Layout,
     p: &Proc,
     id: FuncId,
 ) -> R<()> {
@@ -754,6 +938,7 @@ fn define_proc_function(
                 func_ids,
                 func_bool,
                 array_bool: &array_bool,
+                layout,
             };
             let mut loops = vec![];
             emit_proc_stmts(&mut b, &mut cg, &p.body, &mut vars, &types, &mut loops)?
@@ -778,6 +963,7 @@ fn param_kind(ty: &Ty) -> u8 {
         Ty::Int(..) => 0,
         Ty::Array(elem) if elem.boolean() => 3,
         Ty::Array(_) => 2,
+        Ty::Record(_) | Ty::Enum(_) => 0,
     }
 }
 
@@ -786,15 +972,17 @@ fn result_kind(ty: Option<&Ty>) -> u8 {
         None => 2,
         Some(Ty::Bool) => 1,
         Some(Ty::Int(..)) => 0,
-        Some(Ty::Array(_)) => 2,
+        Some(Ty::Array(_) | Ty::Record(_) | Ty::Enum(_)) => 2,
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn define_proc_entry(
     module: &mut ObjectModule,
     rt: &Runtime,
     func_ids: &Map<String, FuncId>,
     func_bool: &Map<String, bool>,
+    layout: &Layout,
     p: &Proc,
     target_id: FuncId,
     entry_id: FuncId,
@@ -831,6 +1019,7 @@ fn define_proc_entry(
                 func_ids,
                 func_bool,
                 array_bool: &array_bool,
+                layout,
             };
             for (name, ty) in &p.args {
                 if let Ty::Int(lower, upper) = ty {
@@ -964,12 +1153,14 @@ fn emit_object(module_src: &Module, entry: EntryTarget<'_>) -> R<(Vec<u8>, Entry
     let entry_id = module
         .declare_function("axiom_entry", Linkage::Export, &entry_sig)
         .map_err(|e| format!("codegen: {e}"))?;
+    let layout = build_layout(module_src);
     for f in &module_src.funs {
         define_function(
             &mut module,
             &rt,
             &func_ids,
             &func_bool,
+            &layout,
             f,
             func_ids[&f.name],
         )?;
@@ -980,6 +1171,7 @@ fn emit_object(module_src: &Module, entry: EntryTarget<'_>) -> R<(Vec<u8>, Entry
             &rt,
             &func_ids,
             &func_bool,
+            &layout,
             p,
             func_ids[&p.name],
         )?;
@@ -990,6 +1182,7 @@ fn emit_object(module_src: &Module, entry: EntryTarget<'_>) -> R<(Vec<u8>, Entry
             &rt,
             &func_ids,
             &func_bool,
+            &layout,
             f,
             func_ids[&f.name],
             entry_id,
@@ -999,6 +1192,7 @@ fn emit_object(module_src: &Module, entry: EntryTarget<'_>) -> R<(Vec<u8>, Entry
             &rt,
             &func_ids,
             &func_bool,
+            &layout,
             p,
             func_ids[&p.name],
             entry_id,

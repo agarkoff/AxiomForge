@@ -1,0 +1,45 @@
+// Bank account with an invariant, an operation enum and exhaustive match.
+
+record Account {
+    balance: Integer,
+    owner: Integer,
+    invariant balance >= 0
+}
+
+enum Operation {
+    Deposit(Integer),
+    Withdraw(Integer)
+}
+
+proc apply(acc: Account, op: Operation) -> Account
+    require acc.balance >= 0
+    require match op {
+        Deposit(amount) => amount >= 0,
+        Withdraw(amount) => amount <= acc.balance
+    }
+    ensure result.owner == acc.owner
+    ensure result.balance == match op {
+        Deposit(amount) => acc.balance + amount,
+        Withdraw(amount) => acc.balance - amount
+    }
+{
+    return match op {
+        Deposit(amount) => Account { balance: acc.balance + amount, owner: acc.owner },
+        Withdraw(amount) => Account { balance: acc.balance - amount, owner: acc.owner }
+    };
+}
+
+entry proc run(balance: Integer, owner: Integer, kind: Integer, amount: Integer) -> Integer
+    require balance >= 0
+    require kind == 0 or kind == 1
+    require kind == 0 ==> amount >= 0
+    require kind == 1 ==> amount <= balance
+    ensure result >= 0
+{
+    let acc: Account = Account { balance: balance, owner: owner };
+    let op: Operation = if kind == 0
+        then Operation::Deposit(amount)
+        else Operation::Withdraw(amount);
+    let next: Account = call apply(acc, op);
+    return next.balance;
+}

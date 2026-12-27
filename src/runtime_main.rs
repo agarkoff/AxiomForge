@@ -556,6 +556,17 @@ pub extern "C" fn axiom_array_set(ptr: u64, index: u64, value: u64) -> u64 {
 pub extern "C" fn axiom_fail() -> u64 {
     fault("assertion failed");
 }
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_alloc(bytes: u64) -> u64 {
+    if bytes == 0 || bytes % 8 != 0 {
+        fault("invalid allocation size");
+    }
+    let words = (bytes / 8) as usize;
+    let mut storage = vec![0u64; words];
+    let ptr = storage.as_mut_ptr();
+    std::mem::forget(storage);
+    ptr as u64
+}
 
 fn parse_array_int(text: &str, min: &str, max: &str) -> Result<u64, (i32, String)> {
     let inner = text
