@@ -127,7 +127,14 @@ fn reader(
         Ok(bytes)
     })
 }
-pub fn supervise(args: &[String], limits: &Limits) -> R<()> {
+pub struct Captured {
+    pub success: bool,
+    pub status: String,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+}
+
+pub fn supervise_capture(args: &[String], limits: &Limits) -> R<Captured> {
     let start = Instant::now();
     let mut command = Command::new(std::env::current_exe().map_err(|e| e.to_string())?);
     command
@@ -198,18 +205,28 @@ pub fn supervise(args: &[String], limits: &Limits) -> R<()> {
     if timed_out {
         return Err(Diagnostic::budget("time"));
     }
+    Ok(Captured {
+        success: status.success(),
+        status: status.to_string(),
+        stdout: out,
+        stderr: err,
+    })
+}
+
+pub fn supervise(args: &[String], limits: &Limits) -> R<()> {
+    let captured = supervise_capture(args, limits)?;
     std::io::stderr()
-        .write_all(&err)
+        .write_all(&captured.stderr)
         .map_err(|e| e.to_string())?;
-    if !status.success() {
+    if !captured.success {
         return Err(format!(
-            "verification worker failed ({status}); no result accepted; memory cap {} MiB",
-            limits.memory_mb
+            "verification worker failed ({}); no result accepted; memory cap {} MiB",
+            captured.status, limits.memory_mb
         )
         .into());
     }
     std::io::stdout()
-        .write_all(&out)
+        .write_all(&captured.stdout)
         .map_err(|e| e.to_string())?;
     Ok(())
 }

@@ -1837,11 +1837,73 @@ fn parse_body_text(text: &str) -> R<E> {
         .ok_or("invalid verified body")?;
     f.body.ok_or_else(|| "invalid verified body".into())
 }
-fn compile_from_artifact(options: &Options, artifact: &str) -> R<()> {
-    let source_limit = options.limits.source_bytes;
-    let source = read_source(&options.path, source_limit)?;
+const ARTIFACT_MAGIC: &str = "AXIOM_VERIFIED_V1\n";
+const ARTIFACT_MARKER: &str = "__AXIOM_ARTIFACT_SHA256__ ";
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(bytes);
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+fn build_verified_artifact(source: &str, bodies: &str) -> Vec<u8> {
+    let header = format!(
+        "{ARTIFACT_MAGIC}source_len {}\nsource_sha256 {}\n",
+        source.len(),
+        sha256_hex(source.as_bytes())
+    );
+    let mut out = header.into_bytes();
+    out.extend_from_slice(source.as_bytes());
+    out.push(b'\n');
+    out.extend_from_slice(bodies.as_bytes());
+    out
+}
+fn parse_verified_artifact(bytes: &[u8]) -> R<(String, String)> {
+    fn take_line(input: &[u8]) -> R<(&[u8], &[u8])> {
+        let pos = input
+            .iter()
+            .position(|&b| b == b'\n')
+            .ok_or("truncated verified artifact header")?;
+        Ok((&input[..pos], &input[pos + 1..]))
+    }
+    let rest = bytes
+        .strip_prefix(ARTIFACT_MAGIC.as_bytes())
+        .ok_or("invalid verified artifact header")?;
+    let (len_line, rest) = take_line(rest)?;
+    let len_line = std::str::from_utf8(len_line).map_err(|_| "invalid artifact length")?;
+    let len_text = len_line
+        .strip_prefix("source_len ")
+        .ok_or("missing source length in artifact")?;
+    let source_len: usize = len_text
+        .parse()
+        .map_err(|_| "invalid source length in artifact")?;
+    let (hash_line, rest) = take_line(rest)?;
+    let hash_line = std::str::from_utf8(hash_line).map_err(|_| "invalid artifact hash")?;
+    let expected_source_hash = hash_line
+        .strip_prefix("source_sha256 ")
+        .ok_or("missing source hash in artifact")?;
+    if rest.len() < source_len + 1 {
+        return Err("truncated source snapshot in artifact".into());
+    }
+    let source_bytes = &rest[..source_len];
+    if sha256_hex(source_bytes) != expected_source_hash {
+        return Err("source snapshot hash mismatch in verified artifact".into());
+    }
+    if rest[source_len] != b'\n' {
+        return Err("malformed source snapshot separator in artifact".into());
+    }
+    let source = std::str::from_utf8(source_bytes)
+        .map_err(|_| "source snapshot in artifact is not UTF-8")?
+        .to_string();
+    let bodies = std::str::from_utf8(&rest[source_len + 1..])
+        .map_err(|_| "bodies in artifact are not UTF-8")?
+        .to_string();
+    Ok((source, bodies))
+}
+fn compile_from_artifact(options: &Options, source: &str, artifact: &str) -> R<()> {
     budget::source(source.len())?;
-    let mut module = parse_module(&source)?;
+    if source.len() > options.limits.source_bytes {
+        return Err("verified source snapshot exceeds source limit".into());
+    }
+    let mut module = parse_module(source)?;
     if imp::is_legacy_module(&module) {
         let mut bodies: Map<String, String> = Map::new();
         for line in artifact.lines() {
@@ -1898,14 +1960,57 @@ fn cli() -> R<()> {
             let mut worker_args = args.clone();
             worker_args.push("--emit-verified".into());
             worker_args.push(artifact.to_string_lossy().into_owned());
-            let supervised = worker::supervise(&worker_args, &options.limits);
-            if let Err(e) = supervised {
+            let captured = match worker::supervise_capture(&worker_args, &options.limits) {
+                Ok(captured) => captured,
+                Err(e) => {
+                    let _ = std::fs::remove_file(&artifact);
+                    return Err(e);
+                }
+            };
+            use std::io::Write as _;
+            std::io::stderr()
+                .write_all(&captured.stderr)
+                .map_err(|e| e.to_string())?;
+            if !captured.success {
                 let _ = std::fs::remove_file(&artifact);
-                return Err(e);
+                return Err(format!(
+                    "verification worker failed ({}); no result accepted; memory cap {} MiB",
+                    captured.status, options.limits.memory_mb
+                )
+                .into());
             }
-            let text = std::fs::read_to_string(&artifact).map_err(|e| e.to_string());
+            let stdout = String::from_utf8_lossy(&captured.stdout);
+            let mut expected_hash = None;
+            for line in stdout.lines() {
+                if let Some(hash) = line.strip_prefix(ARTIFACT_MARKER) {
+                    if expected_hash.replace(hash.trim().to_string()).is_some() {
+                        let _ = std::fs::remove_file(&artifact);
+                        return Err("duplicate artifact hash marker from worker".into());
+                    }
+                } else {
+                    println!("{line}");
+                }
+            }
+            let expected_hash = match expected_hash {
+                Some(hash) => hash,
+                None => {
+                    let _ = std::fs::remove_file(&artifact);
+                    return Err("worker did not report verified artifact hash".into());
+                }
+            };
+            let artifact_bytes = match std::fs::read(&artifact) {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    let _ = std::fs::remove_file(&artifact);
+                    return Err(e.to_string().into());
+                }
+            };
             let _ = std::fs::remove_file(&artifact);
-            return compile_from_artifact(&options, &text?);
+            if sha256_hex(&artifact_bytes) != expected_hash {
+                return Err("verified artifact hash mismatch; refusing to compile".into());
+            }
+            let (source, bodies) = parse_verified_artifact(&artifact_bytes)?;
+            return compile_from_artifact(&options, &source, &bodies);
         }
         return worker::supervise(&args, &options.limits);
     }
@@ -1921,19 +2026,23 @@ fn cli() -> R<()> {
     );
     let source_limit = options.limits.source_bytes;
     let _scope = budget::Scope::new(options.limits);
-    let result = || -> R<Vec<String>> {
+    let result = || -> R<(Vec<String>, Option<String>)> {
         let source = read_source(&options.path, source_limit)?;
         budget::source(source.len())?;
         let verified = verify_module(&source, options.explicit, options.z3.as_deref())?;
-        if let Some(path) = &options.emit_verified {
-            let mut text = String::new();
+        let marker = if let Some(path) = &options.emit_verified {
+            let mut bodies = String::new();
             for f in &verified.funs {
                 let body = f.body.as_ref().ok_or("internal: missing verified body")?;
-                text.push_str(&format!("{}\t{}\n", f.name, body));
+                bodies.push_str(&format!("{}\t{}\n", f.name, body));
             }
-            std::fs::write(path, text).map_err(|e| e.to_string())?;
-        }
-        Ok(verified.lines)
+            let artifact = build_verified_artifact(&source, &bodies);
+            std::fs::write(path, &artifact).map_err(|e| e.to_string())?;
+            Some(format!("{ARTIFACT_MARKER}{}", sha256_hex(&artifact)))
+        } else {
+            None
+        };
+        Ok((verified.lines, marker))
     }();
     if options.stats {
         let s = budget::stats();
@@ -1942,8 +2051,12 @@ fn cli() -> R<()> {
             s.candidates, s.steps, s.nodes, s.calls, s.elapsed_ms
         );
     }
-    for line in result? {
+    let (lines, marker) = result?;
+    for line in lines {
         println!("{line}")
+    }
+    if let Some(marker) = marker {
+        println!("{marker}")
     }
     Ok(())
 }

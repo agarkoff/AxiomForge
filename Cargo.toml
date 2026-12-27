@@ -5,6 +5,7 @@ edition = "2024"
 
 [dependencies]
 num-bigint = "0.4"
+sha2 = "0.10"
 cranelift-codegen = "0.139.1"
 cranelift-frontend = "0.139.1"
 cranelift-module = "0.139.1"

@@ -219,6 +219,29 @@ fn linear_equations() {
     );
 }
 #[test]
+fn verified_artifact_roundtrip_and_tamper_detection() {
+    let source = "entry fn f() -> Integer\n    ensure result == 1\n    body 1\n";
+    let bodies = "f\t1\n";
+    let artifact = build_verified_artifact(source, bodies);
+    let (parsed_source, parsed_bodies) = parse_verified_artifact(&artifact).unwrap();
+    assert_eq!(parsed_source, source);
+    assert_eq!(parsed_bodies, bodies);
+    let digest = sha256_hex(&artifact);
+    let mut changed = artifact.clone();
+    changed.push(b' ');
+    assert_ne!(sha256_hex(&changed), digest);
+    let mut bad_source = artifact.clone();
+    let source_pos = artifact
+        .windows(source.len())
+        .position(|w| w == source.as_bytes())
+        .unwrap();
+    bad_source[source_pos] = b'x';
+    assert!(parse_verified_artifact(&bad_source).is_err());
+    let truncated = &artifact[..ARTIFACT_MAGIC.len() + 2];
+    assert!(parse_verified_artifact(truncated).is_err());
+}
+
+#[test]
 fn entry_is_declared_in_source() {
     run("entry fn f()->Integer ensure result==1 body 1", true, None).unwrap();
     reject(
