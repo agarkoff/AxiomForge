@@ -1522,6 +1522,7 @@ struct Check {
 #[derive(Default)]
 struct SmtBuilder {
     datatypes: String,
+    extra_decls: BTreeSet<String>,
     decls: Map<String, String>,
     obligations: Vec<Check>,
     fresh: usize,
@@ -1542,6 +1543,15 @@ impl SmtBuilder {
     fn fresh_bound(&mut self, prefix: &str) -> String {
         self.fresh += 1;
         format!("ax_{prefix}_{}", self.fresh)
+    }
+    fn slice_data(&mut self, elem: &Ty, base_data: &str, lo: &str, hi: &str) -> R<String> {
+        let key = arr_key(elem);
+        let data_sort = array_sort(elem)?;
+        let name = format!("ax_slice_data_{key}");
+        self.extra_decls.insert(format!(
+            "(declare-fun {name} ({data_sort} Int Int) {data_sort})"
+        ));
+        Ok(format!("({name} {base_data} {lo} {hi})"))
     }
     fn obligation(&mut self, label: impl Into<String>, assumptions: &[String], goal: String) {
         if goal == "true" {
@@ -1997,8 +2007,7 @@ impl Vc<'_> {
             let bounds = format!("(and (<= 0 {lo}) (<= {lo} {hi}) (<= {hi} {}))", arr.len);
             def = and_s(def, bounds);
             let key = arr_key(&arr.elem);
-            let data_sort = array_sort(&arr.elem)?;
-            let data = self.smt.fresh_const("slice_data", &data_sort);
+            let data = self.smt.slice_data(&arr.elem, &arr.elems, &lo, &hi)?;
             let term = format!("(mkarr_{key} (- {hi} {lo}) {data})");
             return Ok((term, def));
         }
@@ -3532,12 +3541,17 @@ fn run_solver(smt: &SmtBuilder, z3: &str) -> R<()> {
     for (name, sort) in &smt.decls {
         declarations += &format!("(declare-const {name} {sort})\n");
     }
+    let mut extra_decls = String::new();
+    for decl in &smt.extra_decls {
+        extra_decls += decl;
+        extra_decls.push('\n');
+    }
     for ob in &smt.obligations {
         budget::tick()?;
         let ms = budget::remaining_ms()?.clamp(100, 5000);
         let secs = ms.div_ceil(1000).max(1);
         let mut script = format!(
-            "(set-option :timeout {ms})\n(set-option :memory_max_size {})\n{}{declarations}",
+            "(set-option :timeout {ms})\n(set-option :memory_max_size {})\n{}{extra_decls}{declarations}",
             budget::memory_mb(),
             smt.datatypes
         );

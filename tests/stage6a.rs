@@ -496,3 +496,44 @@ fn rejects_bad_slices_generic_constructors_and_updates() {
         assert!(err.contains(needle), "{name}: {err}");
     }
 }
+
+#[test]
+fn slice_smt_abstraction_is_deterministic() {
+    let Some(z3) = z3() else {
+        return;
+    };
+    let temp = Temp::new();
+    let source = "\
+fn same_slice(a: Array<Integer>, lo: Integer, hi: Integer) -> Bool
+    require 0 <= lo and lo < hi and hi <= length(a)
+    ensure result == (slice(a, lo, hi)[0] == slice(a, lo, hi)[0])
+    body slice(a, lo, hi)[0] == slice(a, lo, hi)[0]
+
+entry fn first_of_slice(a: Array<Integer>, lo: Integer, hi: Integer) -> Integer
+    require 0 <= lo and lo < hi and hi <= length(a)
+    ensure result == slice(a, lo, hi)[0]
+    body slice(a, lo, hi)[0]
+";
+    let checked = check_source(&temp, "slice_det", source, &z3);
+    assert!(checked.status.success(), "{}", stderr_text(&checked));
+    let summary = stdout_text(&checked);
+    assert!(summary.contains("same_slice: verified"), "{summary}");
+    assert!(summary.contains("first_of_slice: verified"), "{summary}");
+
+    let exe = compile_source(&temp, "slice_det_exe", source, &z3);
+    let out = run(&exe, &["[5,7,9]", "1", "3"]);
+    assert!(out.status.success(), "{}", stderr_text(&out));
+    assert_eq!(stdout_text(&out), "7");
+    for args in [
+        vec!["[5,7,9]", "2", "2"],
+        vec!["[5,7,9]", "1", "4"],
+        vec!["[5,7,9]", "1"],
+    ] {
+        let out = run(&exe, &args);
+        assert!(
+            matches!(out.status.code(), Some(2) | Some(3)),
+            "{args:?}: {:?}",
+            out.status.code()
+        );
+    }
+}
