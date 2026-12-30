@@ -31,11 +31,14 @@ pub(super) struct Options {
     pub(super) limits: budget::Limits,
     pub(super) stats: bool,
     pub(super) format: OutputFormat,
+    pub(super) cache: Option<String>,
+    pub(super) no_cache: bool,
+    pub(super) refresh: bool,
 }
 
 impl Options {
     pub(super) fn parse(args: &[String]) -> R<Self> {
-        let usage = "axiom check|compile FILE [--z3 PATH] [--out PATH] [--time-ms N] [--memory-mb N] [--candidates N] [--steps N] [--nodes N] [--stats] [--format=text|json]";
+        let usage = "axiom check|compile FILE [--z3 PATH] [--out PATH] [--time-ms N] [--memory-mb N] [--candidates N] [--steps N] [--nodes N] [--stats] [--format=text|json] [--cache DIR] [--no-cache] [--refresh]";
         let mut a = args.iter();
         let command = match a.next().ok_or(usage)?.as_str() {
             "check" => Command::Check,
@@ -52,11 +55,17 @@ impl Options {
             limits: budget::Limits::default(),
             stats: false,
             format: OutputFormat::Text,
+            cache: None,
+            no_cache: false,
+            refresh: false,
         };
         while let Some(k) = a.next() {
             match k.as_str() {
                 "--no-synth" => {}
                 "--stats" => o.stats = true,
+                "--cache" => o.cache = Some(a.next().ok_or(usage)?.clone()),
+                "--no-cache" => o.no_cache = true,
+                "--refresh" => o.refresh = true,
                 "--z3" => o.z3 = Some(a.next().ok_or(usage)?.clone()),
                 "--out" => o.out = Some(a.next().ok_or(usage)?.clone()),
                 "--emit-verified" => o.emit_verified = Some(a.next().ok_or(usage)?.clone()),
@@ -92,5 +101,9 @@ impl Options {
             return Err("compile requires --out PATH".into());
         }
         Ok(o)
+    }
+
+    pub(super) fn cache_config(&self) -> axiom::cache::CacheConfig {
+        axiom::cache::CacheConfig::resolve(self.cache.as_deref(), self.no_cache, self.refresh)
     }
 }

@@ -20,6 +20,7 @@ pub(super) fn run(mut options: Options) -> R<()> {
             .map_err(|_| "missing resource supervisor")?,
     );
     let source_limit = options.limits.source_bytes;
+    let _cache = options.cache_config();
     let _scope = budget::Scope::new(options.limits);
     let result = || -> R<(Vec<String>, Option<String>)> {
         let loaded = modules::load_program(&options.path, source_limit)
