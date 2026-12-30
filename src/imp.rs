@@ -2,6 +2,7 @@
 //! The generated verification conditions are discharged by an SMT solver (Z3).
 use super::*;
 use crate::outcome::{Counterexample, Obligation as OblKind};
+use crate::proofs::{ProofKind, ProvenObligation};
 use crate::registry;
 use std::collections::BTreeSet;
 use std::io::Write;
@@ -370,7 +371,7 @@ fn check_expr(
             )?;
             join_types(&a, &b).ok_or_else(|| "if branches must have matching types".into())
         }
-        "index" => {
+        op if is_index_op(op) => {
             if x.1.len() != 2 {
                 return Err("index expects array and index".into());
             }
@@ -1020,6 +1021,7 @@ fn check_stmts(
                 array,
                 index,
                 value,
+                ..
             } => {
                 let env = env_of(vars);
                 let (arr_ty, _) = vars
@@ -1844,6 +1846,14 @@ struct Check {
     obligation: OblKind,
     assumptions: Vec<String>,
     goal: String,
+    sites: Vec<(u64, ProofKind)>,
+}
+
+#[derive(Clone)]
+struct PendingSite {
+    node_id: u64,
+    kind: ProofKind,
+    condition: String,
 }
 
 #[derive(Default)]
@@ -1880,7 +1890,13 @@ impl SmtBuilder {
         ));
         Ok(format!("({name} {base_data} {lo} {hi})"))
     }
-    fn obligation(&mut self, label: impl Into<String>, assumptions: &[String], goal: String) {
+    fn obligation(
+        &mut self,
+        label: impl Into<String>,
+        assumptions: &[String],
+        goal: String,
+        sites: Vec<(u64, ProofKind)>,
+    ) {
         if goal == "true" {
             return;
         }
@@ -1895,6 +1911,7 @@ impl SmtBuilder {
                 .cloned()
                 .collect(),
             goal,
+            sites,
         });
     }
 }
@@ -1907,11 +1924,28 @@ struct Vc<'a> {
     smt: SmtBuilder,
     current_fun: Option<String>,
     current_measure: Option<String>,
+    current_symbol: String,
+    pending_sites: Vec<PendingSite>,
     rec_assumptions: Vec<String>,
     invariant_stack: Vec<String>,
 }
 
 impl Vc<'_> {
+    fn take_sites(&mut self, goal: &str) -> Vec<(u64, ProofKind)> {
+        let mut taken = Vec::new();
+        self.pending_sites.retain(|site| {
+            if goal.contains(&site.condition) {
+                taken.push((site.node_id, site.kind));
+                false
+            } else {
+                true
+            }
+        });
+        taken.sort();
+        taken.dedup();
+        taken
+    }
+
     fn record_invariants(
         &mut self,
         name: &str,
@@ -2187,7 +2221,7 @@ impl Vc<'_> {
                 }
                 Err("cannot infer match type".into())
             }
-            "index" => {
+            op if is_index_op(op) => {
                 let base = self.infer_ty(&x.1[0], state, bound, result)?;
                 match base {
                     Ty::Array(elem) | Ty::Slice(elem) | Ty::List(elem) => Ok(*elem),
@@ -2523,7 +2557,7 @@ impl Vc<'_> {
                 let (a, da) = enc(self, &x.1[0])?;
                 Ok((format!("(not {a})"), da))
             }
-            "index" => {
+            op if is_index_op(op) => {
                 if x.1.len() != 2 {
                     return Err("index expects two arguments".into());
                 }
@@ -2538,10 +2572,17 @@ impl Vc<'_> {
                 }
                 let (arr, da) = self.array_val(&x.1[0], state, old, bound)?;
                 let (idx, di) = enc(self, &x.1[1])?;
-                let def = and_s(
-                    and_s(da, di),
-                    format!("(and (<= 0 {idx}) (< {idx} {}))", arr.len),
-                );
+                let bounds = format!("(and (<= 0 {idx}) (< {idx} {}))", arr.len);
+                if matches!(base_ty, Ty::Array(_) | Ty::Slice(_))
+                    && let Some(node_id) = index_node_id(op)
+                {
+                    self.pending_sites.push(PendingSite {
+                        node_id,
+                        kind: ProofKind::BoundsRead,
+                        condition: bounds.clone(),
+                    });
+                }
+                let def = and_s(and_s(da, di), bounds);
                 Ok((format!("(select {} {idx})", arr.elems), def))
             }
             "forall_b" | "exists_b" => {
@@ -3186,14 +3227,17 @@ fn array_elem_domain_formula(vc: &mut Vc, elem: &Ty, len: &str, elems: &str) -> 
 }
 
 fn check_defined(vc: &mut Vc, ctx: &[String], def: String, label: &str) {
+    let sites = vc.take_sites(&def);
     if def != "true" {
-        vc.smt.obligation(format!("{label}: definedness"), ctx, def);
+        vc.smt
+            .obligation(format!("{label}: definedness"), ctx, def, sites);
     }
 }
 
 fn check_goal(vc: &mut Vc, ctx: &[String], goal: String, label: &str) {
+    let sites = vc.take_sites(&goal);
     if goal != "true" {
-        vc.smt.obligation(label.to_string(), ctx, goal);
+        vc.smt.obligation(label.to_string(), ctx, goal, sites);
     }
 }
 
@@ -3955,6 +3999,7 @@ fn exec_stmts(
                     array,
                     index,
                     value,
+                    node,
                 } => {
                     let arr = path
                         .state
@@ -3967,12 +4012,15 @@ fn exec_stmts(
                     check_defined(vc, &ctx, di.clone(), "array index definedness");
                     check_defined(vc, &ctx, dv.clone(), "array value definedness");
                     let ctx2 = add_ctx(&ctx, &[di, dv]);
-                    check_goal(
-                        vc,
-                        &ctx2,
-                        format!("(and (<= 0 {idx}) (< {idx} {}))", arr.len),
-                        "array index bounds",
-                    );
+                    let bounds = format!("(and (<= 0 {idx}) (< {idx} {}))", arr.len);
+                    if *node != 0 {
+                        vc.pending_sites.push(PendingSite {
+                            node_id: *node,
+                            kind: ProofKind::BoundsWrite,
+                            condition: bounds.clone(),
+                        });
+                    }
+                    check_goal(vc, &ctx2, bounds, "array index bounds");
                     check_domain(vc, &ctx2, &arr.elem, &val, "array element domain")?;
                     let mut st = path.state.clone();
                     let new_elems = format!("(store {} {idx} {val})", arr.elems);
@@ -4671,7 +4719,11 @@ struct DataFeatures {
 }
 
 fn scan_feature_expr(x: &E, features: &mut DataFeatures) {
-    match x.0.as_str() {
+    let op = x.0.as_str();
+    if is_index_op(op) {
+        features.list_ops = true;
+    }
+    match op {
         "@json_parse" | "@json_encode" => features.json = true,
         "@split" | "@join" => {
             features.list = true;
@@ -4688,7 +4740,7 @@ fn scan_feature_expr(x: &E, features: &mut DataFeatures) {
             features.map = true;
             features.map_ops = true;
         }
-        "@length" | "index" => features.list_ops = true,
+        "@length" => features.list_ops = true,
         "@text_index_of" => features.text_find = true,
         s if s.starts_with("enum_new:Json:") => features.json = true,
         _ => {}
@@ -4940,7 +4992,22 @@ fn datatype_declarations(
     Ok(out)
 }
 
-pub(super) fn verify_module(module: Module, z3: Option<&str>) -> R<(Module, Vec<String>)> {
+fn collect_proven(vc: &Vc, out: &mut Vec<ProvenObligation>) {
+    for check in &vc.smt.obligations {
+        for &(node_id, kind) in &check.sites {
+            out.push(ProvenObligation {
+                symbol: vc.current_symbol.clone(),
+                node_id,
+                kind,
+            });
+        }
+    }
+}
+
+pub(super) fn verify_module(
+    module: Module,
+    z3: Option<&str>,
+) -> R<(Module, Vec<String>, Vec<ProvenObligation>)> {
     let z3 = z3.ok_or_else(|| {
         Diagnostic::new(
             Kind::NotApplicable,
@@ -4963,6 +5030,7 @@ pub(super) fn verify_module(module: Module, z3: Option<&str>) -> R<(Module, Vec<
     let datatypes =
         datatype_declarations(&module, &records, &enums).map_err(|d| d.coerce_kind(Kind::Type))?;
     let mut lines = vec![];
+    let mut proven = vec![];
     for rec in &module.records {
         budget::phase(format!("{}: record invariant verification", rec.name))?;
         let mut vc = Vc {
@@ -4976,6 +5044,8 @@ pub(super) fn verify_module(module: Module, z3: Option<&str>) -> R<(Module, Vec<
             },
             current_fun: None,
             current_measure: None,
+            current_symbol: rec.name.clone(),
+            pending_sites: vec![],
             rec_assumptions: vec![],
             invariant_stack: vec![],
         };
@@ -5014,6 +5084,7 @@ pub(super) fn verify_module(module: Module, z3: Option<&str>) -> R<(Module, Vec<
         }
         run_solver(&vc.smt, z3)
             .map_err(|d| locate_verify(d, &rec.loc, &rec.name).context(rec.name.clone()))?;
+        collect_proven(&vc, &mut proven);
         lines.push(format!("{}: verified record invariant", rec.name));
     }
     // Verify pure functions first.
@@ -5030,6 +5101,8 @@ pub(super) fn verify_module(module: Module, z3: Option<&str>) -> R<(Module, Vec<
             },
             current_fun: None,
             current_measure: None,
+            current_symbol: f.name.clone(),
+            pending_sites: vec![],
             rec_assumptions: vec![],
             invariant_stack: vec![],
         };
@@ -5037,6 +5110,7 @@ pub(super) fn verify_module(module: Module, z3: Option<&str>) -> R<(Module, Vec<
             .map_err(|d| locate_verify(d, &f.loc, &f.name).context(f.name.clone()))?;
         run_solver(&vc.smt, z3)
             .map_err(|d| locate_verify(d, &f.loc, &f.name).context(f.name.clone()))?;
+        collect_proven(&vc, &mut proven);
         let body = f.body.as_ref().ok_or("missing body")?;
         lines.push(format!("{}: verified {body}", f.name));
     }
@@ -5057,6 +5131,8 @@ pub(super) fn verify_module(module: Module, z3: Option<&str>) -> R<(Module, Vec<
             },
             current_fun: None,
             current_measure: None,
+            current_symbol: p.name.clone(),
+            pending_sites: vec![],
             rec_assumptions: vec![],
             invariant_stack: vec![],
         };
@@ -5064,7 +5140,8 @@ pub(super) fn verify_module(module: Module, z3: Option<&str>) -> R<(Module, Vec<
             .map_err(|d| locate_verify(d, &p.loc, &p.name).context(p.name.clone()))?;
         run_solver(&vc.smt, z3)
             .map_err(|d| locate_verify(d, &p.loc, &p.name).context(p.name.clone()))?;
+        collect_proven(&vc, &mut proven);
         lines.push(format!("{}: verified proc", p.name));
     }
-    Ok((module, lines))
+    Ok((module, lines, proven))
 }

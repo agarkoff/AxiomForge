@@ -353,6 +353,15 @@ pub fn json_string(s: &str) -> String {
 }
 
 pub fn document(status: &str, diagnostics: &[Diagnostic], budget: Option<&str>) -> String {
+    document_with_elision(status, diagnostics, budget, None)
+}
+
+pub fn document_with_elision(
+    status: &str,
+    diagnostics: &[Diagnostic],
+    budget: Option<&str>,
+    elision: Option<&str>,
+) -> String {
     let diagnostics = diagnostics
         .iter()
         .map(Diagnostic::json)
@@ -366,6 +375,10 @@ pub fn document(status: &str, diagnostics: &[Diagnostic], budget: Option<&str>) 
     if let Some(budget) = budget {
         out.push_str(",\"budget\":");
         out.push_str(budget);
+    }
+    if let Some(elision) = elision {
+        out.push_str(",\"elision\":");
+        out.push_str(elision);
     }
     out.push('}');
     out

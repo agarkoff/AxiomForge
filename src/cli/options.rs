@@ -30,12 +30,13 @@ pub(super) struct Options {
     pub(super) meta: Option<String>,
     pub(super) limits: budget::Limits,
     pub(super) stats: bool,
+    pub(super) release: bool,
     pub(super) format: OutputFormat,
 }
 
 impl Options {
     pub(super) fn parse(args: &[String]) -> R<Self> {
-        let usage = "axiom check|compile FILE [--z3 PATH] [--out PATH] [--time-ms N] [--memory-mb N] [--candidates N] [--steps N] [--nodes N] [--stats] [--format=text|json]";
+        let usage = "axiom check|compile FILE [--z3 PATH] [--out PATH] [--release] [--time-ms N] [--memory-mb N] [--candidates N] [--steps N] [--nodes N] [--stats] [--format=text|json]";
         let mut a = args.iter();
         let command = match a.next().ok_or(usage)?.as_str() {
             "check" => Command::Check,
@@ -51,12 +52,14 @@ impl Options {
             meta: None,
             limits: budget::Limits::default(),
             stats: false,
+            release: false,
             format: OutputFormat::Text,
         };
         while let Some(k) = a.next() {
             match k.as_str() {
                 "--no-synth" => {}
                 "--stats" => o.stats = true,
+                "--release" | "--elide-checks" => o.release = true,
                 "--z3" => o.z3 = Some(a.next().ok_or(usage)?.clone()),
                 "--out" => o.out = Some(a.next().ok_or(usage)?.clone()),
                 "--emit-verified" => o.emit_verified = Some(a.next().ok_or(usage)?.clone()),

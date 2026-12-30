@@ -4,13 +4,34 @@
 //! graph and constant dependencies, mangles imported declarations, inlines
 //! constants, and turns the program into one verifiable `Module`.
 use super::*;
+use crate::proofs::{ProofEntry, ProofKind, ProofSet};
 use crate::registry;
 use std::collections::{BTreeMap as Map, BTreeSet};
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 
-const SOURCE_ARTIFACT_MAGIC: &str = "AXIOM_VERIFIED_V2\n";
+const SOURCE_ARTIFACT_MAGIC: &str = "AXIOM_VERIFIED_V3\n";
+
+pub(super) fn snapshot_sha256(program: &LoadedProgram) -> String {
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(b"AXIOM_SOURCE_SNAPSHOT_V1\n");
+    bytes.extend_from_slice(&(program.root as u64).to_le_bytes());
+    bytes.extend_from_slice(&(program.modules.len() as u64).to_le_bytes());
+    for module in &program.modules {
+        bytes.extend_from_slice(&(module.name.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(module.name.as_bytes());
+        bytes.extend_from_slice(&(module.imports.len() as u64).to_le_bytes());
+        for (alias, target) in &module.imports {
+            bytes.extend_from_slice(&(alias.len() as u64).to_le_bytes());
+            bytes.extend_from_slice(alias.as_bytes());
+            bytes.extend_from_slice(&(*target as u64).to_le_bytes());
+        }
+        bytes.extend_from_slice(&(module.source.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(module.source.as_bytes());
+    }
+    super::sha256_hex(&bytes)
+}
 
 #[derive(Clone, Debug)]
 pub(super) struct SourceModule {
@@ -211,7 +232,7 @@ fn encode_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
     out.push(b'\n');
 }
 
-pub(super) fn encode_artifact(program: &LoadedProgram, bodies: &str) -> Vec<u8> {
+pub(super) fn encode_artifact(program: &LoadedProgram, bodies: &str, proofs: &ProofSet) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(SOURCE_ARTIFACT_MAGIC.as_bytes());
     out.extend_from_slice(format!("root {}\n", program.root).as_bytes());
@@ -239,6 +260,26 @@ pub(super) fn encode_artifact(program: &LoadedProgram, bodies: &str) -> Vec<u8> 
     }
     out.extend_from_slice(format!("bodies {}\n", bodies.len()).as_bytes());
     encode_bytes(&mut out, bodies.as_bytes());
+    out.extend_from_slice(
+        format!(
+            "proofs {} {}\n",
+            proofs.entries().len(),
+            proofs.snapshot_sha256()
+        )
+        .as_bytes(),
+    );
+    for entry in proofs.entries() {
+        out.extend_from_slice(
+            format!(
+                "proof {} {} {} {}\n",
+                entry.symbol,
+                entry.node_id,
+                entry.kind.as_str(),
+                entry.snapshot_sha256
+            )
+            .as_bytes(),
+        );
+    }
     out
 }
 
@@ -273,14 +314,23 @@ impl<'a> Reader<'a> {
     }
 }
 
-pub(super) fn decode_artifact(bytes: &[u8]) -> R<(LoadedProgram, String)> {
+fn proof_artifact_error(message: impl Into<String>) -> Diagnostic {
+    Diagnostic::new(
+        super::outcome::Kind::Internal,
+        format!("invalid proofs section: {}", message.into()),
+    )
+}
+
+pub(super) fn decode_artifact(bytes: &[u8]) -> R<(LoadedProgram, String, ProofSet)> {
+    if !bytes.starts_with(SOURCE_ARTIFACT_MAGIC.as_bytes()) {
+        return Err(Diagnostic::module(
+            "incompatible verified artifact header: expected AXIOM_VERIFIED_V3",
+        ));
+    }
     let mut reader = Reader {
         bytes,
         pos: SOURCE_ARTIFACT_MAGIC.len(),
     };
-    if !bytes.starts_with(SOURCE_ARTIFACT_MAGIC.as_bytes()) {
-        return Err(Diagnostic::from("invalid verified artifact header"));
-    }
     let root_line = reader.line()?;
     let root: usize = root_line
         .strip_prefix("root ")
@@ -365,13 +415,62 @@ pub(super) fn decode_artifact(bytes: &[u8]) -> R<(LoadedProgram, String)> {
     let bodies = std::str::from_utf8(bodies_bytes)
         .map_err(|_| "bodies in artifact are not UTF-8")?
         .to_string();
+    let proofs_line = reader
+        .line()
+        .map_err(|error| proof_artifact_error(error.to_string()))?;
+    let parts: Vec<&str> = proofs_line.split_whitespace().collect();
+    let ["proofs", count, snapshot] = parts.as_slice() else {
+        return Err(proof_artifact_error("missing proofs header"));
+    };
+    let count: usize = count
+        .parse()
+        .map_err(|_| proof_artifact_error("invalid proof count"))?;
+    if count > 1_000_000 {
+        return Err(proof_artifact_error("proof count exceeds limits"));
+    }
+    let valid_snapshot =
+        snapshot.len() == 64 && snapshot.bytes().all(|byte| byte.is_ascii_hexdigit());
+    if !valid_snapshot {
+        return Err(proof_artifact_error("invalid snapshot hash"));
+    }
+    let snapshot = snapshot.to_string();
+    let mut entries = Vec::with_capacity(count);
+    for _ in 0..count {
+        let line = reader
+            .line()
+            .map_err(|error| proof_artifact_error(error.to_string()))?;
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        let ["proof", symbol, node_id, kind, entry_snapshot] = parts.as_slice() else {
+            return Err(proof_artifact_error("malformed proof entry"));
+        };
+        if symbol.is_empty() || node_id.len() > 20 {
+            return Err(proof_artifact_error("malformed proof identity"));
+        }
+        let node_id: u64 = node_id
+            .parse()
+            .map_err(|_| proof_artifact_error("invalid proof node id"))?;
+        let kind =
+            ProofKind::parse(kind).ok_or_else(|| proof_artifact_error("unknown proof kind"))?;
+        let valid_entry_snapshot = entry_snapshot.len() == 64
+            && entry_snapshot.bytes().all(|byte| byte.is_ascii_hexdigit());
+        if !valid_entry_snapshot {
+            return Err(proof_artifact_error("invalid entry snapshot hash"));
+        }
+        entries.push(ProofEntry {
+            symbol: (*symbol).to_string(),
+            node_id,
+            kind,
+            snapshot_sha256: (*entry_snapshot).to_string(),
+        });
+    }
+    let proofs = ProofSet::from_decoded(snapshot, entries)?;
     if reader.pos != bytes.len() {
         return Err(Diagnostic::from("trailing data in verified artifact"));
     }
     if root >= modules.len() {
         return Err(Diagnostic::from("artifact root is out of range"));
     }
-    Ok((LoadedProgram { modules, root }, bodies))
+    Ok((LoadedProgram { modules, root }, bodies, proofs))
 }
 
 struct RawInfo {
@@ -1052,10 +1151,12 @@ fn translate_stmts(
                 array,
                 index: idx_expr,
                 value,
+                ..
             } => Stmt::IndexAssign {
                 array: array.clone(),
                 index: translate_expr(idx_expr, index, raws, const_exprs, &scope)?,
                 value: translate_expr(value, index, raws, const_exprs, &scope)?,
+                node: 0,
             },
             Stmt::If {
                 cond,
@@ -1140,6 +1241,69 @@ fn translate_stmts(
         out.push(translated);
     }
     Ok(out)
+}
+
+fn assign_expr_node_ids(x: &mut E, next: &mut u64) {
+    if x.0 == "index" {
+        let id = *next;
+        *next += 1;
+        x.0 = format!("index#{id}");
+    }
+    for child in &mut x.1 {
+        assign_expr_node_ids(child, next);
+    }
+}
+
+fn assign_stmt_node_ids(stmts: &mut [Stmt], next: &mut u64) {
+    for stmt in stmts {
+        match stmt {
+            Stmt::Let { init, .. } => assign_expr_node_ids(init, next),
+            Stmt::Assign { value, .. } => assign_expr_node_ids(value, next),
+            Stmt::IndexAssign {
+                index, value, node, ..
+            } => {
+                *node = *next;
+                *next += 1;
+                assign_expr_node_ids(index, next);
+                assign_expr_node_ids(value, next);
+            }
+            Stmt::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                assign_expr_node_ids(cond, next);
+                assign_stmt_node_ids(then_body, next);
+                assign_stmt_node_ids(else_body, next);
+            }
+            Stmt::While { cond, body, .. } => {
+                assign_expr_node_ids(cond, next);
+                assign_stmt_node_ids(body, next);
+            }
+            Stmt::Assert(cond) => assign_expr_node_ids(cond, next),
+            Stmt::Return(Some(value)) => assign_expr_node_ids(value, next),
+            Stmt::Block(body) => assign_stmt_node_ids(body, next),
+            Stmt::Call { args, .. } => {
+                for arg in args {
+                    assign_expr_node_ids(arg, next);
+                }
+            }
+            Stmt::Return(None) | Stmt::Break | Stmt::Continue => {}
+        }
+    }
+}
+
+fn assign_node_ids(module: &mut Module) {
+    for f in &mut module.funs {
+        if let Some(body) = &mut f.body {
+            let mut next = 1;
+            assign_expr_node_ids(body, &mut next);
+        }
+    }
+    for p in &mut module.procs {
+        let mut next = 1;
+        assign_stmt_node_ids(&mut p.body, &mut next);
+    }
 }
 
 pub(super) fn link_program(program: &LoadedProgram) -> R<LinkedProgram> {
@@ -1328,6 +1492,7 @@ pub(super) fn link_program(program: &LoadedProgram) -> R<LinkedProgram> {
             span: raw.parsed.span,
         })
         .collect();
+    assign_node_ids(&mut combined);
     Ok(LinkedProgram {
         module: combined,
         modules,

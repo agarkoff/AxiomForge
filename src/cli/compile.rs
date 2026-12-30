@@ -6,6 +6,7 @@ use crate::budget;
 use crate::codegen;
 use crate::modules;
 use crate::outcome::{self, Diagnostic, Kind};
+use crate::proofs::{ElisionMode, ElisionStats, ProofSet};
 use crate::worker;
 
 pub(super) fn run(args: &[String], options: &Options) -> R<()> {
@@ -122,15 +123,21 @@ pub(super) fn run(args: &[String], options: &Options) -> R<()> {
     if sha256_hex(&artifact_bytes) != expected_hash {
         return Err("verified artifact hash mismatch; refusing to compile".into());
     }
-    let (program, bodies) = modules::decode_artifact(&artifact_bytes)?;
-    compile_from_artifact(options, &program, &bodies)?;
+    let (program, bodies, proofs) = modules::decode_artifact(&artifact_bytes)?;
+    let elision = compile_from_artifact(options, &program, &bodies, &proofs)?;
     if options.format.is_json() {
         let budget_json = if options.stats {
             meta_stats.as_ref().map(|s| s.json())
         } else {
             None
         };
-        let document = outcome::document("ok", &[], budget_json.as_deref());
+        let elision_json = options.stats.then(|| elision.json());
+        let document = outcome::document_with_elision(
+            "ok",
+            &[],
+            budget_json.as_deref(),
+            elision_json.as_deref(),
+        );
         write_stdout_json(&document);
     }
     Ok(())
@@ -140,7 +147,8 @@ fn compile_from_artifact(
     options: &Options,
     program: &modules::LoadedProgram,
     _bodies: &str,
-) -> R<()> {
+    proofs: &ProofSet,
+) -> R<ElisionStats> {
     let total_source: usize = program.modules.iter().map(|m| m.source.len()).sum();
     budget::source(total_source)?;
     if total_source > options.limits.source_bytes {
@@ -158,9 +166,20 @@ fn compile_from_artifact(
         .out
         .as_deref()
         .ok_or("compile requires --out PATH")?;
-    let entry = codegen::compile(&module, out)?;
+    let mode = if options.release {
+        ElisionMode::Release
+    } else {
+        ElisionMode::Guards
+    };
+    if mode == ElisionMode::Release {
+        proofs.validate_snapshot(&modules::snapshot_sha256(program))?;
+    }
+    let (entry, stats) = codegen::compile(&module, out, proofs, mode)?;
     if !options.format.is_json() {
         println!("compiled {entry} -> {out}");
     }
-    Ok(())
+    if options.stats && !options.format.is_json() {
+        eprintln!("elision: {}", stats.text());
+    }
+    Ok(stats)
 }

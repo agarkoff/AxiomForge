@@ -139,6 +139,9 @@ fn alloc_raw_words(words: usize) -> *mut u64 {
 }
 fn alloc_array_values(values: Vec<u64>) -> u64 {
     let len = values.len();
+    if len as u128 > SMALL_MAX as u128 {
+        fault("array length is too large");
+    }
     let boxed = values.into_boxed_slice();
     let data = Box::into_raw(boxed) as *mut u64;
     let header = Box::into_raw(Box::new(AxiomArray {
