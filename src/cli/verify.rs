@@ -30,7 +30,7 @@ pub(super) fn run(mut options: Options) -> R<()> {
             .map_err(|error| modules::annotate_program_error(error, &loaded))?;
         let metas = linked.modules;
         let (verified_module, lines, proven) =
-            imp::verify_module(linked.module, options.z3.as_deref())
+            imp::verify_module(linked.module, options.z3.as_deref(), options.strict_proofs)
                 .map_err(|error| modules::annotate_diagnostic(error, &metas))?;
         let marker = if let Some(path) = &options.emit_verified {
             let mut bodies = String::new();
