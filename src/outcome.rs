@@ -1,5 +1,6 @@
 //! Machine-readable verification decisions. Message text never selects a branch.
 use super::{Env, N};
+use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Position {
@@ -352,7 +353,110 @@ pub fn json_string(s: &str) -> String {
     format!("\"{}\"", json_escape(s))
 }
 
+/// Additive `cache` object of the `axiom.diagnostics.v1` report.
+/// Present only when proof-cache accounting applies to the run.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CacheReport {
+    pub enabled: bool,
+    pub hits: u64,
+    pub misses: u64,
+    pub writes: u64,
+    pub reused_refuted: u64,
+    pub verified_hits: u64,
+}
+
+impl CacheReport {
+    pub fn json(&self) -> String {
+        format!(
+            "{{\"enabled\":{},\"hits\":{},\"misses\":{},\"writes\":{},\"reused_refuted\":{},\"verified_hits\":{}}}",
+            self.enabled,
+            self.hits,
+            self.misses,
+            self.writes,
+            self.reused_refuted,
+            self.verified_hits
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ElisionMode {
+    #[default]
+    Guards,
+    /// Reserved for the `--release` compile slice (check-elision S1–S3).
+    #[allow(dead_code)]
+    Release,
+}
+
+impl ElisionMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Guards => "guards",
+            Self::Release => "release",
+        }
+    }
+}
+
+/// Additive `elision` object of the `axiom.diagnostics.v1` report.
+/// Present only in reports where guard-elision statistics apply.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ElisionReport {
+    pub mode: ElisionMode,
+    pub guards_total: u64,
+    pub guards_elided: u64,
+    pub by_kind: BTreeMap<String, u64>,
+    pub proofs_digest: String,
+}
+
+impl Default for ElisionReport {
+    fn default() -> Self {
+        Self {
+            mode: ElisionMode::Guards,
+            guards_total: 0,
+            guards_elided: 0,
+            by_kind: BTreeMap::new(),
+            proofs_digest: String::new(),
+        }
+    }
+}
+
+impl ElisionReport {
+    pub fn json(&self) -> String {
+        let by_kind = self
+            .by_kind
+            .iter()
+            .map(|(kind, count)| format!("{}:{}", json_string(kind), count))
+            .collect::<Vec<_>>()
+            .join(",");
+        format!(
+            "{{\"mode\":{},\"guards_total\":{},\"guards_elided\":{},\"by_kind\":{{{}}},\"proofs_digest\":{}}}",
+            json_string(self.mode.as_str()),
+            self.guards_total,
+            self.guards_elided,
+            by_kind,
+            json_string(&self.proofs_digest)
+        )
+    }
+}
+
+/// Optional additive top-level objects of an `axiom.diagnostics.v1` document.
+/// Omitted fields leave the existing schema bytes unchanged.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ReportExtras<'a> {
+    pub cache: Option<&'a CacheReport>,
+    pub elision: Option<&'a ElisionReport>,
+}
+
 pub fn document(status: &str, diagnostics: &[Diagnostic], budget: Option<&str>) -> String {
+    document_with(status, diagnostics, budget, &ReportExtras::default())
+}
+
+pub fn document_with(
+    status: &str,
+    diagnostics: &[Diagnostic],
+    budget: Option<&str>,
+    extras: &ReportExtras<'_>,
+) -> String {
     let diagnostics = diagnostics
         .iter()
         .map(Diagnostic::json)
@@ -366,6 +470,14 @@ pub fn document(status: &str, diagnostics: &[Diagnostic], budget: Option<&str>) 
     if let Some(budget) = budget {
         out.push_str(",\"budget\":");
         out.push_str(budget);
+    }
+    if let Some(cache) = extras.cache {
+        out.push_str(",\"cache\":");
+        out.push_str(&cache.json());
+    }
+    if let Some(elision) = extras.elision {
+        out.push_str(",\"elision\":");
+        out.push_str(&elision.json());
     }
     out.push('}');
     out
@@ -409,5 +521,86 @@ mod tests {
     fn json_escapes_control_characters() {
         assert_eq!(json_string("a\"b\\c\n"), "\"a\\\"b\\\\c\\n\"");
         assert_eq!(json_string("\u{1}"), "\"\\u0001\"");
+    }
+
+    #[test]
+    fn document_omits_absent_additive_reports() {
+        assert_eq!(
+            document("ok", &[], None),
+            "{\"schema\":\"axiom.diagnostics.v1\",\"status\":\"ok\",\"diagnostics\":[]}"
+        );
+        assert_eq!(
+            document("ok", &[], Some("{\"steps\":0}")),
+            "{\"schema\":\"axiom.diagnostics.v1\",\"status\":\"ok\",\"diagnostics\":[],\"budget\":{\"steps\":0}}"
+        );
+    }
+
+    #[test]
+    fn cache_report_has_stable_json_fields() {
+        let report = CacheReport {
+            enabled: true,
+            hits: 14,
+            misses: 2,
+            writes: 2,
+            reused_refuted: 0,
+            verified_hits: 3,
+        };
+        assert_eq!(
+            report.json(),
+            "{\"enabled\":true,\"hits\":14,\"misses\":2,\"writes\":2,\"reused_refuted\":0,\"verified_hits\":3}"
+        );
+    }
+
+    #[test]
+    fn elision_report_serializes_mode_counts_and_sorted_kinds() {
+        let report = ElisionReport {
+            mode: ElisionMode::Release,
+            guards_total: 9,
+            guards_elided: 7,
+            by_kind: [
+                ("BoundsWrite".to_string(), 1),
+                ("BoundsRead".to_string(), 6),
+            ]
+            .into_iter()
+            .collect::<BTreeMap<_, _>>(),
+            proofs_digest: "abc\"def".to_string(),
+        };
+        assert_eq!(
+            report.json(),
+            "{\"mode\":\"release\",\"guards_total\":9,\"guards_elided\":7,\"by_kind\":{\"BoundsRead\":6,\"BoundsWrite\":1},\"proofs_digest\":\"abc\\\"def\"}"
+        );
+        assert_eq!(ElisionReport::default().mode.as_str(), "guards");
+    }
+
+    #[test]
+    fn document_with_appends_additive_reports_in_fixed_order() {
+        let cache = CacheReport {
+            enabled: true,
+            hits: 1,
+            ..CacheReport::default()
+        };
+        let elision = ElisionReport {
+            mode: ElisionMode::Guards,
+            guards_total: 2,
+            guards_elided: 0,
+            by_kind: BTreeMap::new(),
+            proofs_digest: "digest".to_string(),
+        };
+        let extras = ReportExtras {
+            cache: Some(&cache),
+            elision: Some(&elision),
+        };
+        assert_eq!(
+            document_with("ok", &[], Some("{\"steps\":4}"), &extras),
+            "{\"schema\":\"axiom.diagnostics.v1\",\"status\":\"ok\",\"diagnostics\":[],\"budget\":{\"steps\":4},\"cache\":{\"enabled\":true,\"hits\":1,\"misses\":0,\"writes\":0,\"reused_refuted\":0,\"verified_hits\":0},\"elision\":{\"mode\":\"guards\",\"guards_total\":2,\"guards_elided\":0,\"by_kind\":{},\"proofs_digest\":\"digest\"}}"
+        );
+        let only_elision = ReportExtras {
+            cache: None,
+            elision: Some(&elision),
+        };
+        assert_eq!(
+            document_with("ok", &[], None, &only_elision),
+            "{\"schema\":\"axiom.diagnostics.v1\",\"status\":\"ok\",\"diagnostics\":[],\"elision\":{\"mode\":\"guards\",\"guards_total\":2,\"guards_elided\":0,\"by_kind\":{},\"proofs_digest\":\"digest\"}}"
+        );
     }
 }
