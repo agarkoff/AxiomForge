@@ -1,0 +1,829 @@
+// Verified event-driven banking handler for stage 6b.
+//
+// Model:
+//   State  = BankState (two accounts + logical clock + processed counter)
+//   Event  = typed incoming event (immediate operation, schedule/cancel/timeout/abort,
+//            due timer, tick, status)
+//   Effect = typed observable result (business effect or idempotent replay)
+//   step   = contract-checked transition (state, event) -> (new_state, effect)
+//
+// Idempotency table: seen[op] == 1 means operation op has reached a terminal
+// result (applied, rejected, cancelled, timed out or aborted).
+// Timer table (explicit pending event queue): timers[op*7 .. op*7+6] =
+//   [active, due_ms, kind, from, to, amount, reserved].
+//
+// The loop reads a deterministic fixed-width transcript from stdin. Time is
+// supplied by explicit tick events (mock clock), so traces are reproducible.
+
+record BankState {
+    main_balance: Integer,
+    reserve_balance: Integer,
+    now_ms: Integer,
+    processed_count: Integer,
+    invariant main_balance >= 0
+    invariant reserve_balance >= 0
+    invariant now_ms >= 0
+    invariant processed_count >= 0
+}
+
+record Effect {
+    kind: Integer,
+    op: Integer,
+    a: Integer,
+    b: Integer,
+    c: Integer,
+    invariant kind >= 1 and kind <= 13
+    invariant op >= 0
+}
+
+record Transition {
+    state: BankState,
+    effect: Effect
+}
+
+enum Event {
+    Deposit(Integer, Integer, Integer),
+    Withdraw(Integer, Integer, Integer),
+    Transfer(Integer, Integer, Integer, Integer),
+    Status,
+    Schedule(Integer, Integer, Integer, Integer, Integer, Integer),
+    Cancel(Integer),
+    Timeout(Integer),
+    Abort(Integer),
+    Due(Integer, Integer, Integer, Integer, Integer),
+    Tick(Integer)
+}
+
+// Effect.kind:
+//   1 Deposited(op, account, amount)  -> a=account, b=amount
+//   2 Withdrawn(op, account, amount)  -> a=account, b=amount
+//   3 Transferred(op, from, to, amount) -> a=from, b=to, c=amount
+//   4 Duplicate(op)
+//   5 Rejected(op, reason)
+//   6 Scheduled(op, due)
+//   7 AlreadyScheduled(op)
+//   8 Cancelled(op)
+//   9 TimedOut(op)
+//  10 Aborted(op)
+//  11 Status
+//  12 Tick(now)
+
+fn balance_of(s: BankState, account: Integer) -> Integer
+    ensure account == 0 ==> result == s.main_balance
+    ensure account != 0 ==> result == s.reserve_balance
+    body if account == 0 then s.main_balance else s.reserve_balance
+
+fn can_apply(s: BankState, kind: Integer, from: Integer, to: Integer, amount: Integer) -> Bool
+    ensure result == (if kind == 1 then
+        (from == 0 or from == 1) and amount > 0
+    else if kind == 2 then
+        (from == 0 or from == 1) and amount > 0 and amount <= balance_of(s, from)
+    else if kind == 3 then
+        (from == 0 or from == 1) and (to == 0 or to == 1) and from != to and amount > 0 and amount <= balance_of(s, from)
+    else
+        false)
+    body if kind == 1 then
+        (from == 0 or from == 1) and amount > 0
+    else if kind == 2 then
+        (from == 0 or from == 1) and amount > 0 and amount <= balance_of(s, from)
+    else if kind == 3 then
+        (from == 0 or from == 1) and (to == 0 or to == 1) and from != to and amount > 0 and amount <= balance_of(s, from)
+    else
+        false
+
+// Apply a validated financial operation to the two-account state.
+proc apply_checked(s: BankState, kind: Integer, from: Integer, to: Integer, amount: Integer) -> BankState
+    require can_apply(s, kind, from, to, amount)
+    ensure result.now_ms == s.now_ms
+    ensure result.processed_count == s.processed_count
+    ensure kind == 1 ==> (
+        from == 0 ==> result.main_balance == s.main_balance + amount and result.reserve_balance == s.reserve_balance
+    ) and (
+        from == 1 ==> result.reserve_balance == s.reserve_balance + amount and result.main_balance == s.main_balance
+    )
+    ensure kind == 2 ==> (
+        from == 0 ==> result.main_balance == s.main_balance - amount and result.reserve_balance == s.reserve_balance
+    ) and (
+        from == 1 ==> result.reserve_balance == s.reserve_balance - amount and result.main_balance == s.main_balance
+    )
+    ensure kind == 3 ==> result.main_balance + result.reserve_balance == s.main_balance + s.reserve_balance
+{
+    if kind == 1 {
+        if from == 0 {
+            return BankState {
+                main_balance: s.main_balance + amount,
+                reserve_balance: s.reserve_balance,
+                now_ms: s.now_ms,
+                processed_count: s.processed_count
+            };
+        } else {
+            return BankState {
+                main_balance: s.main_balance,
+                reserve_balance: s.reserve_balance + amount,
+                now_ms: s.now_ms,
+                processed_count: s.processed_count
+            };
+        }
+    } else if kind == 2 {
+        if from == 0 {
+            return BankState {
+                main_balance: s.main_balance - amount,
+                reserve_balance: s.reserve_balance,
+                now_ms: s.now_ms,
+                processed_count: s.processed_count
+            };
+        } else {
+            return BankState {
+                main_balance: s.main_balance,
+                reserve_balance: s.reserve_balance - amount,
+                now_ms: s.now_ms,
+                processed_count: s.processed_count
+            };
+        }
+    } else {
+        if from == 0 {
+            return BankState {
+                main_balance: s.main_balance - amount,
+                reserve_balance: s.reserve_balance + amount,
+                now_ms: s.now_ms,
+                processed_count: s.processed_count
+            };
+        } else {
+            return BankState {
+                main_balance: s.main_balance + amount,
+                reserve_balance: s.reserve_balance - amount,
+                now_ms: s.now_ms,
+                processed_count: s.processed_count
+            };
+        }
+    }
+}
+
+proc step(s: BankState, ev: Event, seen: Array<Integer>, timers: Array<Integer>) -> Transition
+    require length(seen) >= 1
+    require length(timers) == length(seen) * 7
+    require match ev {
+        Deposit(op, acct, amount) => 0 < op and op < length(seen),
+        Withdraw(op, acct, amount) => 0 < op and op < length(seen),
+        Transfer(op, from, to, amount) => 0 < op and op < length(seen),
+        Status => true,
+        Schedule(due, op, kind, from, to, amount) => 0 < op and op < length(seen),
+        Cancel(op) => 0 < op and op < length(seen),
+        Timeout(op) => 0 < op and op < length(seen),
+        Abort(op) => 0 < op and op < length(seen),
+        Due(op, kind, from, to, amount) =>
+            0 < op and op < length(seen) and timers[op * 7] == 1 and timers[op * 7 + 1] <= s.now_ms,
+        Tick(now) => now >= s.now_ms
+    }
+    modifies seen, timers
+    ensure match ev {
+        Deposit(op, acct, amount) => old(seen[op]) == 1 ==> (
+            result.effect.kind == 4 and result.effect.op == op and
+            result.state.main_balance == s.main_balance and
+            result.state.reserve_balance == s.reserve_balance and
+            result.state.processed_count == s.processed_count
+        ),
+        Withdraw(op, acct, amount) => old(seen[op]) == 1 ==> (
+            result.effect.kind == 4 and result.effect.op == op and
+            result.state.main_balance == s.main_balance and
+            result.state.reserve_balance == s.reserve_balance and
+            result.state.processed_count == s.processed_count
+        ),
+        Transfer(op, from, to, amount) => old(seen[op]) == 1 ==> (
+            result.effect.kind == 4 and result.effect.op == op and
+            result.state.main_balance == s.main_balance and
+            result.state.reserve_balance == s.reserve_balance and
+            result.state.processed_count == s.processed_count
+        ),
+        Status => result.state.main_balance == s.main_balance and result.state.reserve_balance == s.reserve_balance and result.effect.kind == 11,
+        Schedule(due, op, kind, from, to, amount) => old(seen[op]) == 1 ==> (
+            result.effect.kind == 4 and result.effect.op == op and
+            result.state.main_balance == s.main_balance and
+            result.state.reserve_balance == s.reserve_balance and
+            result.state.processed_count == s.processed_count
+        ),
+        Cancel(op) => old(seen[op]) == 1 ==> (
+            result.effect.kind == 4 and result.effect.op == op and
+            result.state.main_balance == s.main_balance and
+            result.state.reserve_balance == s.reserve_balance and
+            result.state.processed_count == s.processed_count
+        ),
+        Timeout(op) => old(seen[op]) == 1 ==> (
+            result.effect.kind == 4 and result.effect.op == op and
+            result.state.main_balance == s.main_balance and
+            result.state.reserve_balance == s.reserve_balance and
+            result.state.processed_count == s.processed_count
+        ),
+        Abort(op) => old(seen[op]) == 1 ==> (
+            result.effect.kind == 4 and result.effect.op == op and
+            result.state.main_balance == s.main_balance and
+            result.state.reserve_balance == s.reserve_balance and
+            result.state.processed_count == s.processed_count
+        ),
+        Due(op, kind, from, to, amount) => old(seen[op]) == 1 ==> (
+            result.effect.kind == 4 and result.effect.op == op and
+            result.state.main_balance == s.main_balance and
+            result.state.reserve_balance == s.reserve_balance and
+            result.state.processed_count == s.processed_count
+        ),
+        Tick(now) => result.state.main_balance == s.main_balance and result.state.reserve_balance == s.reserve_balance and result.state.now_ms == now and result.state.processed_count == s.processed_count and result.effect.kind == 12 and result.effect.a == now
+    }
+{
+    let ev_kind: Integer = match ev {
+        Deposit(a1, a2, a3) => 1,
+        Withdraw(a1, a2, a3) => 2,
+        Transfer(a1, a2, a3, a4) => 3,
+        Status => 4,
+        Schedule(a1, a2, a3, a4, a5, a6) => 5,
+        Cancel(a1) => 6,
+        Timeout(a1) => 7,
+        Abort(a1) => 8,
+        Due(a1, a2, a3, a4, a5) => 9,
+        Tick(a1) => 10
+    };
+    let op: Integer = match ev {
+        Deposit(v, a2, a3) => v,
+        Withdraw(v, a2, a3) => v,
+        Transfer(v, a2, a3, a4) => v,
+        Status => 0,
+        Schedule(a1, v, a3, a4, a5, a6) => v,
+        Cancel(v) => v,
+        Timeout(v) => v,
+        Abort(v) => v,
+        Due(v, a2, a3, a4, a5) => v,
+        Tick(a1) => 0
+    };
+    let due: Integer = match ev {
+        Deposit(a1, a2, a3) => 0,
+        Withdraw(a1, a2, a3) => 0,
+        Transfer(a1, a2, a3, a4) => 0,
+        Status => 0,
+        Schedule(v, a2, a3, a4, a5, a6) => v,
+        Cancel(a1) => 0,
+        Timeout(a1) => 0,
+        Abort(a1) => 0,
+        Due(a1, a2, a3, a4, a5) => 0,
+        Tick(a1) => 0
+    };
+    let kind: Integer = match ev {
+        Deposit(a1, a2, a3) => 0,
+        Withdraw(a1, a2, a3) => 0,
+        Transfer(a1, a2, a3, a4) => 0,
+        Status => 0,
+        Schedule(a1, a2, v, a4, a5, a6) => v,
+        Cancel(a1) => 0,
+        Timeout(a1) => 0,
+        Abort(a1) => 0,
+        Due(a1, v, a3, a4, a5) => v,
+        Tick(a1) => 0
+    };
+    let from: Integer = match ev {
+        Deposit(a1, v, a3) => v,
+        Withdraw(a1, v, a3) => v,
+        Transfer(a1, v, a3, a4) => v,
+        Status => 0,
+        Schedule(a1, a2, a3, v, a5, a6) => v,
+        Cancel(a1) => 0,
+        Timeout(a1) => 0,
+        Abort(a1) => 0,
+        Due(a1, a2, v, a4, a5) => v,
+        Tick(a1) => 0
+    };
+    let to: Integer = match ev {
+        Deposit(a1, a2, a3) => 0,
+        Withdraw(a1, a2, a3) => 0,
+        Transfer(a1, a2, v, a4) => v,
+        Status => 0,
+        Schedule(a1, a2, a3, a4, v, a6) => v,
+        Cancel(a1) => 0,
+        Timeout(a1) => 0,
+        Abort(a1) => 0,
+        Due(a1, a2, a3, v, a5) => v,
+        Tick(a1) => 0
+    };
+    let amount: Integer = match ev {
+        Deposit(a1, a2, v) => v,
+        Withdraw(a1, a2, v) => v,
+        Transfer(a1, a2, a3, v) => v,
+        Status => 0,
+        Schedule(a1, a2, a3, a4, a5, v) => v,
+        Cancel(a1) => 0,
+        Timeout(a1) => 0,
+        Abort(a1) => 0,
+        Due(a1, a2, a3, a4, v) => v,
+        Tick(a1) => 0
+    };
+    let tick_now: Integer = match ev {
+        Deposit(a1, a2, a3) => 0,
+        Withdraw(a1, a2, a3) => 0,
+        Transfer(a1, a2, a3, a4) => 0,
+        Status => 0,
+        Schedule(a1, a2, a3, a4, a5, a6) => 0,
+        Cancel(a1) => 0,
+        Timeout(a1) => 0,
+        Abort(a1) => 0,
+        Due(a1, a2, a3, a4, a5) => 0,
+        Tick(v) => v
+    };
+
+    if ev_kind == 1 {
+        if seen[op] == 1 {
+            return Transition {
+                state: s,
+                effect: Effect { kind: 4, op: op, a: 0, b: 0, c: 0 }
+            };
+        } else if can_apply(s, 1, from, 0, amount) {
+            let next: BankState = call apply_checked(s, 1, from, 0, amount);
+            seen[op] := 1;
+            return Transition {
+                state: BankState {
+                    main_balance: next.main_balance,
+                    reserve_balance: next.reserve_balance,
+                    now_ms: s.now_ms,
+                    processed_count: s.processed_count + 1
+                },
+                effect: Effect { kind: 1, op: op, a: from, b: amount, c: 0 }
+            };
+        } else {
+            seen[op] := 1;
+            return Transition {
+                state: BankState {
+                    main_balance: s.main_balance,
+                    reserve_balance: s.reserve_balance,
+                    now_ms: s.now_ms,
+                    processed_count: s.processed_count + 1
+                },
+                effect: Effect { kind: 5, op: op, a: 3, b: 0, c: 0 }
+            };
+        }
+    }
+    if ev_kind == 2 {
+        if seen[op] == 1 {
+            return Transition {
+                state: s,
+                effect: Effect { kind: 4, op: op, a: 0, b: 0, c: 0 }
+            };
+        } else if can_apply(s, 2, from, 0, amount) {
+            let next: BankState = call apply_checked(s, 2, from, 0, amount);
+            seen[op] := 1;
+            return Transition {
+                state: BankState {
+                    main_balance: next.main_balance,
+                    reserve_balance: next.reserve_balance,
+                    now_ms: s.now_ms,
+                    processed_count: s.processed_count + 1
+                },
+                effect: Effect { kind: 2, op: op, a: from, b: amount, c: 0 }
+            };
+        } else {
+            seen[op] := 1;
+            return Transition {
+                state: BankState {
+                    main_balance: s.main_balance,
+                    reserve_balance: s.reserve_balance,
+                    now_ms: s.now_ms,
+                    processed_count: s.processed_count + 1
+                },
+                effect: Effect { kind: 5, op: op, a: 2, b: 0, c: 0 }
+            };
+        }
+    }
+    if ev_kind == 3 {
+        if seen[op] == 1 {
+            return Transition {
+                state: s,
+                effect: Effect { kind: 4, op: op, a: 0, b: 0, c: 0 }
+            };
+        } else if can_apply(s, 3, from, to, amount) {
+            let next: BankState = call apply_checked(s, 3, from, to, amount);
+            seen[op] := 1;
+            return Transition {
+                state: BankState {
+                    main_balance: next.main_balance,
+                    reserve_balance: next.reserve_balance,
+                    now_ms: s.now_ms,
+                    processed_count: s.processed_count + 1
+                },
+                effect: Effect { kind: 3, op: op, a: from, b: to, c: amount }
+            };
+        } else {
+            seen[op] := 1;
+            return Transition {
+                state: BankState {
+                    main_balance: s.main_balance,
+                    reserve_balance: s.reserve_balance,
+                    now_ms: s.now_ms,
+                    processed_count: s.processed_count + 1
+                },
+                effect: Effect { kind: 5, op: op, a: 2, b: 0, c: 0 }
+            };
+        }
+    }
+    if ev_kind == 4 {
+        return Transition {
+            state: s,
+            effect: Effect { kind: 11, op: 0, a: 0, b: 0, c: 0 }
+        };
+    }
+    if ev_kind == 5 {
+        if seen[op] == 1 {
+            return Transition {
+                state: s,
+                effect: Effect { kind: 4, op: op, a: 0, b: 0, c: 0 }
+            };
+        } else if timers[op * 7] == 1 {
+            return Transition {
+                state: s,
+                effect: Effect { kind: 7, op: op, a: 0, b: 0, c: 0 }
+            };
+        } else {
+            timers[op * 7] := 1;
+            timers[op * 7 + 1] := due;
+            timers[op * 7 + 2] := kind;
+            timers[op * 7 + 3] := from;
+            timers[op * 7 + 4] := to;
+            timers[op * 7 + 5] := amount;
+            timers[op * 7 + 6] := 0;
+            return Transition {
+                state: s,
+                effect: Effect { kind: 6, op: op, a: due, b: 0, c: 0 }
+            };
+        }
+    }
+    if ev_kind == 6 {
+        if seen[op] == 1 {
+            return Transition {
+                state: s,
+                effect: Effect { kind: 4, op: op, a: 0, b: 0, c: 0 }
+            };
+        } else if timers[op * 7] == 1 {
+            timers[op * 7] := 0;
+            seen[op] := 1;
+            return Transition {
+                state: BankState {
+                    main_balance: s.main_balance,
+                    reserve_balance: s.reserve_balance,
+                    now_ms: s.now_ms,
+                    processed_count: s.processed_count + 1
+                },
+                effect: Effect { kind: 8, op: op, a: 0, b: 0, c: 0 }
+            };
+        } else {
+            seen[op] := 1;
+            return Transition {
+                state: BankState {
+                    main_balance: s.main_balance,
+                    reserve_balance: s.reserve_balance,
+                    now_ms: s.now_ms,
+                    processed_count: s.processed_count + 1
+                },
+                effect: Effect { kind: 5, op: op, a: 4, b: 0, c: 0 }
+            };
+        }
+    }
+    if ev_kind == 7 {
+        if seen[op] == 1 {
+            return Transition {
+                state: s,
+                effect: Effect { kind: 4, op: op, a: 0, b: 0, c: 0 }
+            };
+        } else if timers[op * 7] == 1 {
+            timers[op * 7] := 0;
+            seen[op] := 1;
+            return Transition {
+                state: BankState {
+                    main_balance: s.main_balance,
+                    reserve_balance: s.reserve_balance,
+                    now_ms: s.now_ms,
+                    processed_count: s.processed_count + 1
+                },
+                effect: Effect { kind: 9, op: op, a: 0, b: 0, c: 0 }
+            };
+        } else {
+            seen[op] := 1;
+            return Transition {
+                state: BankState {
+                    main_balance: s.main_balance,
+                    reserve_balance: s.reserve_balance,
+                    now_ms: s.now_ms,
+                    processed_count: s.processed_count + 1
+                },
+                effect: Effect { kind: 5, op: op, a: 4, b: 0, c: 0 }
+            };
+        }
+    }
+    if ev_kind == 8 {
+        if seen[op] == 1 {
+            return Transition {
+                state: s,
+                effect: Effect { kind: 4, op: op, a: 0, b: 0, c: 0 }
+            };
+        } else if timers[op * 7] == 1 {
+            timers[op * 7] := 0;
+            seen[op] := 1;
+            return Transition {
+                state: BankState {
+                    main_balance: s.main_balance,
+                    reserve_balance: s.reserve_balance,
+                    now_ms: s.now_ms,
+                    processed_count: s.processed_count + 1
+                },
+                effect: Effect { kind: 10, op: op, a: 0, b: 0, c: 0 }
+            };
+        } else {
+            seen[op] := 1;
+            return Transition {
+                state: BankState {
+                    main_balance: s.main_balance,
+                    reserve_balance: s.reserve_balance,
+                    now_ms: s.now_ms,
+                    processed_count: s.processed_count + 1
+                },
+                effect: Effect { kind: 5, op: op, a: 4, b: 0, c: 0 }
+            };
+        }
+    }
+    if ev_kind == 9 {
+        if seen[op] == 1 {
+            timers[op * 7] := 0;
+            return Transition {
+                state: s,
+                effect: Effect { kind: 4, op: op, a: 0, b: 0, c: 0 }
+            };
+        } else if can_apply(s, kind, from, to, amount) {
+            let next: BankState = call apply_checked(s, kind, from, to, amount);
+            timers[op * 7] := 0;
+            seen[op] := 1;
+            let due_effect: Effect = if kind == 1 then
+                Effect { kind: 1, op: op, a: from, b: amount, c: 0 }
+            else if kind == 2 then
+                Effect { kind: 2, op: op, a: from, b: amount, c: 0 }
+            else
+                Effect { kind: 3, op: op, a: from, b: to, c: amount };
+            return Transition {
+                state: BankState {
+                    main_balance: next.main_balance,
+                    reserve_balance: next.reserve_balance,
+                    now_ms: s.now_ms,
+                    processed_count: s.processed_count + 1
+                },
+                effect: due_effect
+            };
+        } else {
+            timers[op * 7] := 0;
+            seen[op] := 1;
+            return Transition {
+                state: BankState {
+                    main_balance: s.main_balance,
+                    reserve_balance: s.reserve_balance,
+                    now_ms: s.now_ms,
+                    processed_count: s.processed_count + 1
+                },
+                effect: Effect { kind: 5, op: op, a: 2, b: 0, c: 0 }
+            };
+        }
+    }
+    return Transition {
+        state: BankState {
+            main_balance: s.main_balance,
+            reserve_balance: s.reserve_balance,
+            now_ms: tick_now,
+            processed_count: s.processed_count
+        },
+        effect: Effect { kind: 12, op: 0, a: tick_now, b: 0, c: 0 }
+    };
+}
+
+fn int_field(line: Text, lo: Integer, hi: Integer) -> Option<Integer>
+    require 0 <= lo and lo <= hi and hi <= length(line)
+    ensure true
+    body match parse_int(trim(slice(line, lo, hi))) {
+        Ok(value) => Some(value),
+        Err(error) => None
+    }
+
+proc emit(t: Transition)
+    effects console
+    ensure true
+{
+    let effect: Effect = t.effect;
+    if effect.kind == 1 {
+        call println("OK deposit acct=" + int_to_text(effect.a) + " amount=" + int_to_text(effect.b));
+    } else if effect.kind == 2 {
+        call println("OK withdraw acct=" + int_to_text(effect.a) + " amount=" + int_to_text(effect.b));
+    } else if effect.kind == 3 {
+        call println("OK transfer from=" + int_to_text(effect.a) + " to=" + int_to_text(effect.b) + " amount=" + int_to_text(effect.c));
+    } else if effect.kind == 4 {
+        call println("DUPLICATE op=" + int_to_text(effect.op));
+    } else if effect.kind == 5 {
+        call println("REJECTED op=" + int_to_text(effect.op) + " reason=" + int_to_text(effect.a));
+    } else if effect.kind == 6 {
+        call println("SCHEDULED op=" + int_to_text(effect.op) + " due=" + int_to_text(effect.a));
+    } else if effect.kind == 7 {
+        call println("ALREADY_SCHEDULED op=" + int_to_text(effect.op));
+    } else if effect.kind == 8 {
+        call println("CANCELLED op=" + int_to_text(effect.op));
+    } else if effect.kind == 9 {
+        call println("TIMEOUT op=" + int_to_text(effect.op));
+    } else if effect.kind == 10 {
+        call println("ABORTED op=" + int_to_text(effect.op));
+    } else if effect.kind == 11 {
+        call println("STATUS main=" + int_to_text(t.state.main_balance) + " reserve=" + int_to_text(t.state.reserve_balance) + " processed=" + int_to_text(t.state.processed_count) + " now=" + int_to_text(t.state.now_ms));
+    } else {
+        call println("TICK now=" + int_to_text(effect.a));
+    }
+}
+
+entry proc run_loop(seen: Array<Integer>, timers: Array<Integer>)
+    effects console
+    require length(seen) >= 1
+    require length(timers) == length(seen) * 7
+    modifies seen, timers
+    ensure true
+{
+    var state: BankState := BankState {
+        main_balance: 0,
+        reserve_balance: 0,
+        now_ms: 0,
+        processed_count: 0
+    };
+    var more: Bool := true;
+    while more
+        invariant length(seen) >= 1
+        invariant length(timers) == length(seen) * 7
+        invariant state.main_balance >= 0
+        invariant state.reserve_balance >= 0
+        invariant state.now_ms >= 0
+        invariant state.processed_count >= 0
+    {
+        let input: Option<Text> = call read_line();
+        more := match input {
+            Some(line) => true,
+            None => false
+        };
+        if more {
+            let line: Text = match input {
+                Some(text) => text,
+                None => ""
+            };
+            var handled: Bool := false;
+            if length(line) == 38 and starts_with(line, "deposit ") {
+                let p_op: Option<Integer> = int_field(line, 8, 16);
+                let p_acct: Option<Integer> = int_field(line, 17, 25);
+                let p_amount: Option<Integer> = int_field(line, 26, 38);
+                let op: Integer = match p_op { Some(v) => v, None => 0 };
+                let acct: Integer = match p_acct { Some(v) => v, None => -1 };
+                let amount: Integer = match p_amount { Some(v) => v, None => 0 };
+                if op > 0 and op < length(seen) and (acct == 0 or acct == 1) and amount > 0 {
+                    let ev: Event = Event::Deposit(op, acct, amount);
+                    let tr: Transition = call step(state, ev, seen, timers);
+                    state := tr.state;
+                    call emit(tr);
+                } else {
+                    call println("ERR invalid deposit");
+                }
+                handled := true;
+            } else if length(line) == 39 and starts_with(line, "withdraw ") {
+                let p_op: Option<Integer> = int_field(line, 9, 17);
+                let p_acct: Option<Integer> = int_field(line, 18, 26);
+                let p_amount: Option<Integer> = int_field(line, 27, 39);
+                let op: Integer = match p_op { Some(v) => v, None => 0 };
+                let acct: Integer = match p_acct { Some(v) => v, None => -1 };
+                let amount: Integer = match p_amount { Some(v) => v, None => 0 };
+                if op > 0 and op < length(seen) and (acct == 0 or acct == 1) and amount > 0 {
+                    let ev: Event = Event::Withdraw(op, acct, amount);
+                    let tr: Transition = call step(state, ev, seen, timers);
+                    state := tr.state;
+                    call emit(tr);
+                } else {
+                    call println("ERR invalid withdraw");
+                }
+                handled := true;
+            } else if length(line) == 48 and starts_with(line, "transfer ") {
+                let p_op: Option<Integer> = int_field(line, 9, 17);
+                let p_from: Option<Integer> = int_field(line, 18, 26);
+                let p_to: Option<Integer> = int_field(line, 27, 35);
+                let p_amount: Option<Integer> = int_field(line, 36, 48);
+                let op: Integer = match p_op { Some(v) => v, None => 0 };
+                let from: Integer = match p_from { Some(v) => v, None => -1 };
+                let to: Integer = match p_to { Some(v) => v, None => -1 };
+                let amount: Integer = match p_amount { Some(v) => v, None => 0 };
+                if op > 0 and op < length(seen) and (from == 0 or from == 1) and (to == 0 or to == 1) and from != to and amount > 0 {
+                    let ev: Event = Event::Transfer(op, from, to, amount);
+                    let tr: Transition = call step(state, ev, seen, timers);
+                    state := tr.state;
+                    call emit(tr);
+                } else {
+                    call println("ERR invalid transfer");
+                }
+                handled := true;
+            } else if length(line) == 6 and line == "status" {
+                let ev: Event = Event::Status;
+                let tr: Transition = call step(state, ev, seen, timers);
+                state := tr.state;
+                call emit(tr);
+                handled := true;
+            } else if length(line) == 70 and starts_with(line, "schedule ") {
+                let p_due: Option<Integer> = int_field(line, 9, 21);
+                let p_op: Option<Integer> = int_field(line, 22, 30);
+                let p_kind: Option<Integer> = int_field(line, 31, 39);
+                let p_from: Option<Integer> = int_field(line, 40, 48);
+                let p_to: Option<Integer> = int_field(line, 49, 57);
+                let p_amount: Option<Integer> = int_field(line, 58, 70);
+                let due: Integer = match p_due { Some(v) => v, None => -1 };
+                let op: Integer = match p_op { Some(v) => v, None => 0 };
+                let kind: Integer = match p_kind { Some(v) => v, None => 0 };
+                let from: Integer = match p_from { Some(v) => v, None => -1 };
+                let to: Integer = match p_to { Some(v) => v, None => -1 };
+                let amount: Integer = match p_amount { Some(v) => v, None => 0 };
+                if due >= 0 and due >= state.now_ms and op > 0 and op < length(seen)
+                    and kind >= 1 and kind <= 3
+                    and (from == 0 or from == 1) and (to == 0 or to == 1)
+                    and (kind != 3 or from != to) and amount > 0
+                {
+                    let ev: Event = Event::Schedule(due, op, kind, from, to, amount);
+                    let tr: Transition = call step(state, ev, seen, timers);
+                    state := tr.state;
+                    call emit(tr);
+                } else {
+                    call println("ERR invalid schedule");
+                }
+                handled := true;
+            } else if length(line) == 15 and starts_with(line, "cancel ") {
+                let p_op: Option<Integer> = int_field(line, 7, 15);
+                let op: Integer = match p_op { Some(v) => v, None => 0 };
+                if op > 0 and op < length(seen) {
+                    let ev: Event = Event::Cancel(op);
+                    let tr: Transition = call step(state, ev, seen, timers);
+                    state := tr.state;
+                    call emit(tr);
+                } else {
+                    call println("ERR invalid cancel");
+                }
+                handled := true;
+            } else if length(line) == 16 and starts_with(line, "timeout ") {
+                let p_op: Option<Integer> = int_field(line, 8, 16);
+                let op: Integer = match p_op { Some(v) => v, None => 0 };
+                if op > 0 and op < length(seen) {
+                    let ev: Event = Event::Timeout(op);
+                    let tr: Transition = call step(state, ev, seen, timers);
+                    state := tr.state;
+                    call emit(tr);
+                } else {
+                    call println("ERR invalid timeout");
+                }
+                handled := true;
+            } else if length(line) == 14 and starts_with(line, "abort ") {
+                let p_op: Option<Integer> = int_field(line, 6, 14);
+                let op: Integer = match p_op { Some(v) => v, None => 0 };
+                if op > 0 and op < length(seen) {
+                    let ev: Event = Event::Abort(op);
+                    let tr: Transition = call step(state, ev, seen, timers);
+                    state := tr.state;
+                    call emit(tr);
+                } else {
+                    call println("ERR invalid abort");
+                }
+                handled := true;
+            } else if length(line) == 17 and starts_with(line, "tick ") {
+                let p_now: Option<Integer> = int_field(line, 5, 17);
+                let now: Integer = match p_now { Some(v) => v, None => -1 };
+                if now >= state.now_ms {
+                    let ev: Event = Event::Tick(now);
+                    let tr: Transition = call step(state, ev, seen, timers);
+                    state := tr.state;
+                    call emit(tr);
+                    var i: Integer := 1;
+                    while i < length(seen)
+                        invariant 1 <= i and i <= length(seen)
+                        invariant length(seen) >= 1
+                        invariant length(timers) == length(seen) * 7
+                        invariant state.main_balance >= 0
+                        invariant state.reserve_balance >= 0
+                        invariant state.now_ms >= 0
+                        invariant state.processed_count >= 0
+                    {
+                        if timers[i * 7] == 1 and timers[i * 7 + 1] <= state.now_ms {
+                            let kind: Integer = timers[i * 7 + 2];
+                            let from: Integer = timers[i * 7 + 3];
+                            let to: Integer = timers[i * 7 + 4];
+                            let amount: Integer = timers[i * 7 + 5];
+                            let dev: Event = Event::Due(i, kind, from, to, amount);
+                            let dtr: Transition = call step(state, dev, seen, timers);
+                            state := dtr.state;
+                            call emit(dtr);
+                        }
+                        i := i + 1;
+                    }
+                } else {
+                    call println("ERR invalid tick");
+                }
+                handled := true;
+            }
+            if not handled {
+                call println("ERR unknown command");
+            }
+        }
+    }
+    call println("BYE");
+}
