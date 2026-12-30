@@ -748,6 +748,11 @@ impl Parser {
             _ if s == "Some" || s == "Ok" || s == "Err" => {
                 Err(format!("{s} expects one argument").into())
             }
+            _ if is_reserved_keyword(s)
+                && !matches!(s, "true" | "false" | "result" | "old" | "length") =>
+            {
+                Err(format!("bad expression {s}").into())
+            }
             _ if ident(s) && self.aliases.contains(s) && self.peek() == "." => {
                 self.pop()?;
                 let member = self.name()?;
@@ -832,8 +837,10 @@ impl Parser {
         Ok(x)
     }
     fn expr_inner(&mut self, min: u8) -> R<E> {
+        let index = self.i;
         let s = self.pop()?;
-        let x = self.parse_primary(&s)?;
+        let span = self.spans.get(index).copied().unwrap_or(self.eof);
+        let x = self.parse_primary(&s).map_err(|e| e.with_span(span))?;
         let x = self.parse_postfix(x)?;
         self.parse_binary(x, min)
     }
@@ -1015,11 +1022,13 @@ impl Parser {
         }
         Err(format!("expected assignment to {name}").into())
     }
-    fn module(&mut self) -> R<Module> {
+    fn module_with_recovery(&mut self, recover: bool) -> R<(Module, Vec<Diagnostic>)> {
         let mut module = Module::default();
         let mut entry_seen = false;
+        let mut errors = Vec::new();
         while !self.peek().is_empty() {
             let decl_start = self.i;
+            let item: R<()> = (|| {
             budget::tick()?;
             if self.take("import") {
                 let name = self.name()?;
@@ -1044,7 +1053,7 @@ impl Parser {
                 }
                 let loc = Box::new(Loc::named(self.span_since(decl_start), &name));
                 module.imports.push(ImportDecl { name, alias, loc });
-                continue;
+                return Ok(());
             }
             if self.take("const") {
                 let name = self.name()?;
@@ -1070,7 +1079,7 @@ impl Parser {
                     expr,
                     loc,
                 });
-                continue;
+                return Ok(());
             }
             if self.take("service") {
                 let name = self.name()?;
@@ -1121,7 +1130,7 @@ impl Parser {
                     key,
                     loc,
                 });
-                continue;
+                return Ok(());
             }
             let is_entry = self.take("entry");
             let is_extern = self.take("extern");
@@ -1183,7 +1192,7 @@ impl Parser {
                     loc,
                 });
                 self.types.insert(name.clone(), Ty::Record(name));
-                continue;
+                return Ok(());
             }
             if self.take("enum") {
                 if is_entry {
@@ -1232,7 +1241,7 @@ impl Parser {
                     loc,
                 });
                 self.types.insert(name.clone(), Ty::Enum(name));
-                continue;
+                return Ok(());
             }
             if self.take("type") {
                 if is_entry {
@@ -1256,7 +1265,7 @@ impl Parser {
                 }
                 module.aliases.push((name.clone(), t.clone()));
                 self.types.insert(name, t);
-                continue;
+                return Ok(());
             }
             let is_proc = self.take("proc");
             if !is_proc {
@@ -1381,7 +1390,7 @@ impl Parser {
                     external: is_extern,
                     loc,
                 });
-                continue;
+                return Ok(());
             }
             self.need("->")?;
             let out = self.ty()?;
@@ -1441,8 +1450,40 @@ impl Parser {
                 entry: is_entry,
                 loc,
             });
+            Ok(())
+            })();
+            match item {
+                Ok(()) => {}
+                Err(error) => {
+                    if !recover {
+                        return Err(error);
+                    }
+                    if matches!(error.kind, Kind::Budget | Kind::Internal) {
+                        return Err(error);
+                    }
+                    let original_span = error.span();
+                    let span = original_span.unwrap_or_else(|| self.current_span());
+                    let diagnostic = error
+                        .coerce_kind(Kind::Syntax)
+                        .with_span(span)
+                        .context(format!("token {}", self.i + 1));
+                    errors.push(diagnostic);
+                    if let Some(span) = original_span
+                        && let Some(index) = self
+                            .spans
+                            .iter()
+                            .position(|item| item.start.byte == span.start.byte)
+                        && index < self.i
+                        && is_item_start(&self.t[index])
+                    {
+                        self.i = index;
+                    }
+                    self.recover_item(decl_start);
+                }
+            }
         }
-        if module.funs.is_empty()
+        if errors.is_empty()
+            && module.funs.is_empty()
             && module.procs.is_empty()
             && module.consts.is_empty()
             && module.records.is_empty()
@@ -1453,11 +1494,31 @@ impl Parser {
         {
             return Err("no functions".into());
         }
-        Ok(module)
+        Ok((module, errors))
+    }
+    fn recover_item(&mut self, decl_start: usize) {
+        if self.i < self.t.len() && !(self.i > decl_start && is_item_start(&self.t[self.i])) {
+            self.i += 1;
+        }
+        while self.i < self.t.len() && !is_item_start(&self.t[self.i]) {
+            self.i += 1;
+        }
     }
 }
 fn ident(s: &str) -> bool {
     s.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+}
+fn is_item_start(token: &str) -> bool {
+    matches!(
+        token,
+        "import" | "const" | "service" | "entry" | "extern" | "record" | "enum" | "type" | "fn"
+            | "proc"
+    )
+}
+fn is_reserved_keyword(s: &str) -> bool {
+    "fn proc type entry extern Array Integer Bool Text String Slice Option Result true false if then else not and or in result require requires ensure ensures var let while invariant decreases assert return reads modifies effects forall exists old length call break continue record enum match import as const"
+        .split_whitespace()
+        .any(|w| w == s)
 }
 fn encode_ty(ty: &Ty) -> String {
     match ty {
@@ -1602,7 +1663,10 @@ fn source_full_span(src: &str) -> Span {
         end: end_position(src),
     }
 }
-fn lex_source(src: &str) -> R<(Vec<String>, Vec<Span>, Span)> {
+fn lex_source_mode(
+    src: &str,
+    recover: bool,
+) -> R<(Vec<String>, Vec<Span>, Span, Vec<Diagnostic>)> {
     budget::source(src.len()).map_err(|e| {
         if e.has_span() {
             e
@@ -1612,6 +1676,7 @@ fn lex_source(src: &str) -> R<(Vec<String>, Vec<Span>, Span)> {
     })?;
     let mut t = vec![];
     let mut spans = vec![];
+    let mut errors = Vec::new();
     let mut i = 0usize;
     let mut line = 1u32;
     let mut column = 1u32;
@@ -1655,6 +1720,7 @@ fn lex_source(src: &str) -> R<(Vec<String>, Vec<Span>, Span)> {
             let mut j = 1usize;
             let mut text = String::new();
             let mut closed = false;
+            let mut unterminated_escape = false;
             while j < rest.len() {
                 let ch = rest[j..].chars().next().expect("string char");
                 if ch == '"' {
@@ -1667,7 +1733,7 @@ fn lex_source(src: &str) -> R<(Vec<String>, Vec<Span>, Span)> {
                         let mut end_line = line;
                         let mut end_col = column;
                         advance_position(&rest[..j], &mut end_line, &mut end_col);
-                        return Err(Diagnostic::lex(
+                        let diagnostic = Diagnostic::lex(
                             "unterminated string escape",
                             Span {
                                 start: start_pos,
@@ -1677,7 +1743,14 @@ fn lex_source(src: &str) -> R<(Vec<String>, Vec<Span>, Span)> {
                                     byte: i + j,
                                 },
                             },
-                        ));
+                        );
+                        if !recover {
+                            return Err(diagnostic);
+                        }
+                        errors.push(diagnostic);
+                        unterminated_escape = true;
+                        j = rest.len();
+                        break;
                     };
                     let consumed = 1 + esc.len_utf8();
                     j += consumed;
@@ -1692,7 +1765,7 @@ fn lex_source(src: &str) -> R<(Vec<String>, Vec<Span>, Span)> {
                             let mut end_line = line;
                             let mut end_col = column;
                             advance_position(&rest[..j], &mut end_line, &mut end_col);
-                            return Err(Diagnostic::lex(
+                            let diagnostic = Diagnostic::lex(
                                 format!("unknown escape \\{other}"),
                                 Span {
                                     start: start_pos,
@@ -1702,7 +1775,12 @@ fn lex_source(src: &str) -> R<(Vec<String>, Vec<Span>, Span)> {
                                         byte: i + j,
                                     },
                                 },
-                            ));
+                            );
+                            if !recover {
+                                return Err(diagnostic);
+                            }
+                            errors.push(diagnostic);
+                            text.push(other);
                         }
                     }
                 } else {
@@ -1711,7 +1789,12 @@ fn lex_source(src: &str) -> R<(Vec<String>, Vec<Span>, Span)> {
                 }
             }
             if !closed {
-                return Err(Diagnostic::lex(
+                if unterminated_escape {
+                    advance_position(rest, &mut line, &mut column);
+                    i += rest.len();
+                    break;
+                }
+                let diagnostic = Diagnostic::lex(
                     "unterminated string literal",
                     Span {
                         start: start_pos,
@@ -1721,7 +1804,14 @@ fn lex_source(src: &str) -> R<(Vec<String>, Vec<Span>, Span)> {
                             byte: i + rest.len(),
                         },
                     },
-                ));
+                );
+                if !recover {
+                    return Err(diagnostic);
+                }
+                errors.push(diagnostic);
+                advance_position(rest, &mut line, &mut column);
+                i += rest.len();
+                break;
             }
             let mut end_line = line;
             let mut end_col = column;
@@ -1777,14 +1867,21 @@ fn lex_source(src: &str) -> R<(Vec<String>, Vec<Span>, Span)> {
             let mut end_line = line;
             let mut end_col = column;
             advance_position(&rest[..c.len_utf8()], &mut end_line, &mut end_col);
-            return Err(pos_error(
+            let diagnostic = pos_error(
                 format!("unexpected token {rest}"),
                 Position {
                     line: end_line,
                     column: end_col,
                     byte: i + c.len_utf8(),
                 },
-            ));
+            );
+            if !recover {
+                return Err(diagnostic);
+            }
+            errors.push(diagnostic);
+            advance_position(&rest[..c.len_utf8()], &mut line, &mut column);
+            i += c.len_utf8();
+            continue;
         };
         let mut end_line = line;
         let mut end_col = column;
@@ -1814,10 +1911,14 @@ fn lex_source(src: &str) -> R<(Vec<String>, Vec<Span>, Span)> {
             byte: i,
         },
     };
-    Ok((t, spans, eof))
+    Ok((t, spans, eof, errors))
 }
 fn parse_module(src: &str) -> R<Module> {
-    let (t, spans, eof) = lex_source(src)?;
+    parse_module_mode(src, false).map(|(module, _)| module)
+}
+
+fn parse_module_mode(src: &str, recover: bool) -> R<(Module, Vec<Diagnostic>)> {
+    let (t, spans, eof, lex_errors) = lex_source_mode(src, recover)?;
     let mut aliases = BTreeSet::new();
     for k in 0..t.len() {
         if t[k] == "import" && k + 1 < t.len() {
@@ -1846,8 +1947,8 @@ fn parse_module(src: &str) -> R<Module> {
         aliases,
         nesting: 0,
     };
-    match p.module() {
-        Ok(mut module) => {
+    match p.module_with_recovery(recover) {
+        Ok((mut module, parser_errors)) => {
             module.span = if p.spans.is_empty() {
                 eof
             } else {
@@ -1856,12 +1957,31 @@ fn parse_module(src: &str) -> R<Module> {
                     end: p.spans.last().expect("last span").end,
                 }
             };
-            Ok(module)
+            let mut errors = lex_errors;
+            errors.extend(parser_errors);
+            Ok((module, errors))
         }
         Err(m) => {
             let span = p.current_span();
             let m = m.coerce_kind(Kind::Syntax).with_span(span);
             Err(m.context(format!("token {}", p.i + 1)))
+        }
+    }
+}
+
+fn parse_module_all(src: &str) -> (Module, Vec<Diagnostic>) {
+    match parse_module_mode(src, true) {
+        Ok(result) => result,
+        Err(error) => {
+            let span = error
+                .span()
+                .filter(|span| !span.is_empty())
+                .unwrap_or_else(|| source_full_span(src));
+            let module = Module {
+                span: source_full_span(src),
+                ..Default::default()
+            };
+            (module, vec![error.with_span(span)])
         }
     }
 }

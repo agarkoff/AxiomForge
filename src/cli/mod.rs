@@ -25,7 +25,11 @@ pub(crate) fn main(args: Vec<String>) -> i32 {
     if let Err(m) = run(args) {
         if json_mode {
             let budget = if want_stats {
-                Some(budget::stats().json())
+                let mut stats = budget::stats();
+                if stats.phase.is_empty() {
+                    stats.phase = "verify".into();
+                }
+                Some(stats.json())
             } else {
                 None
             };

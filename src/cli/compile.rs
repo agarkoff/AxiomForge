@@ -60,6 +60,9 @@ pub(super) fn run(args: &[String], options: &Options) -> R<()> {
             std::io::stdout().flush().map_err(|e| e.to_string())?;
             std::process::exit(1);
         }
+        if options.all_errors && !options.format.is_json() && !captured.stderr.is_empty() {
+            std::process::exit(1);
+        }
         let message = format!(
             "verification worker failed ({}); no result accepted; memory cap {} MiB",
             captured.status, options.limits.memory_mb
