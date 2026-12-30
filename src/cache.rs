@@ -650,6 +650,7 @@ enum DeclKind {
     Defun,
 }
 
+#[derive(Clone)]
 struct DeclInfo {
     kind: DeclKind,
     params: Vec<String>,
@@ -691,12 +692,86 @@ fn parse_decl(command: &SExpr, name_out: &mut String, info_out: &mut DeclInfo) -
     true
 }
 
-fn is_set_option(command: &SExpr) -> bool {
+fn is_resource_option(command: &SExpr) -> bool {
     matches!(
         command,
         SExpr::List(items)
             if items.first().and_then(SExpr::as_atom) == Some("set-option")
+                && matches!(
+                    items.get(1).and_then(SExpr::as_atom),
+                    Some(":timeout" | ":memory_max_size")
+                )
     )
+}
+
+// Name-independent structural key used to order assertions before assigning
+// canonical names, so reordering equivalent assertions does not change the key.
+fn erased_key(expr: &SExpr, decls: &HashMap<String, DeclInfo>, bound: &[String]) -> String {
+    match expr {
+        SExpr::Atom(name) => {
+            if bound.iter().any(|b| b == name) || decls.contains_key(name) {
+                "_".into()
+            } else {
+                name.clone()
+            }
+        }
+        SExpr::Str(inner) => format!("\"{inner}\""),
+        SExpr::List(items) => {
+            let head = items.first().and_then(SExpr::as_atom);
+            if matches!(head, Some("forall" | "exists"))
+                && items.len() == 3
+                && let SExpr::List(bindings) = &items[1]
+            {
+                let mut inner_bound = bound.to_vec();
+                let mut parts = Vec::with_capacity(bindings.len());
+                for binding in bindings {
+                    if let SExpr::List(parts_b) = binding
+                        && let Some(name) = parts_b.first().and_then(SExpr::as_atom)
+                    {
+                        inner_bound.push(name.to_string());
+                        let mut rendered = vec!["_".to_string()];
+                        for extra in parts_b.iter().skip(1) {
+                            rendered.push(erased_key(extra, decls, bound));
+                        }
+                        parts.push(format!("({})", rendered.join(" ")));
+                    } else {
+                        parts.push(erased_key(binding, decls, bound));
+                    }
+                }
+                let body = erased_key(&items[2], decls, &inner_bound);
+                return format!("({} ({}) {})", head.unwrap(), parts.join(" "), body);
+            }
+            if head == Some("let")
+                && items.len() == 3
+                && let SExpr::List(bindings) = &items[1]
+            {
+                let mut inner_bound = bound.to_vec();
+                let mut parts = Vec::with_capacity(bindings.len());
+                for binding in bindings {
+                    if let SExpr::List(parts_b) = binding
+                        && let Some(name) = parts_b.first().and_then(SExpr::as_atom)
+                    {
+                        let value = parts_b
+                            .get(1)
+                            .map(|value| erased_key(value, decls, bound))
+                            .unwrap_or_else(|| "true".into());
+                        parts.push(format!("(_ {value})"));
+                        inner_bound.push(name.to_string());
+                    } else {
+                        parts.push(erased_key(binding, decls, bound));
+                    }
+                }
+                let body = erased_key(&items[2], decls, &inner_bound);
+                return format!("(let ({}) {body})", parts.join(" "));
+            }
+            let rendered = items
+                .iter()
+                .map(|item| erased_key(item, decls, bound))
+                .collect::<Vec<_>>()
+                .join(" ");
+            format!("({rendered})")
+        }
+    }
 }
 
 struct NameAssigner<'a> {
@@ -885,12 +960,90 @@ impl Renamer<'_> {
     }
 }
 
+fn collect_datatype_command_symbols(command: &SExpr, out: &mut Vec<String>) {
+    let SExpr::List(items) = command else {
+        return;
+    };
+    let Some(head) = items.first().and_then(SExpr::as_atom) else {
+        return;
+    };
+    match head {
+        "declare-sort" | "define-sort" => {
+            if let Some(name) = items.get(1).and_then(SExpr::as_atom) {
+                out.push(name.to_string());
+            }
+        }
+        "declare-datatype" => {
+            if let Some(name) = items.get(1).and_then(SExpr::as_atom) {
+                out.push(name.to_string());
+            }
+            if let Some(SExpr::List(ctors)) = items.get(2) {
+                for ctor in ctors {
+                    match ctor {
+                        SExpr::Atom(name) => out.push(name.clone()),
+                        SExpr::List(parts) => {
+                            if let Some(name) = parts.first().and_then(SExpr::as_atom) {
+                                out.push(name.to_string());
+                            }
+                            for selector in parts.iter().skip(1) {
+                                if let SExpr::List(sel) = selector
+                                    && let Some(name) = sel.first().and_then(SExpr::as_atom)
+                                {
+                                    out.push(name.to_string());
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        "declare-datatypes" => {
+            if let Some(SExpr::List(sorts)) = items.get(1) {
+                for sort in sorts {
+                    if let SExpr::List(parts) = sort
+                        && let Some(name) = parts.first().and_then(SExpr::as_atom)
+                    {
+                        out.push(name.to_string());
+                    }
+                }
+            }
+            if let Some(SExpr::List(defs)) = items.get(2) {
+                for def in defs {
+                    let SExpr::List(ctors) = def else {
+                        continue;
+                    };
+                    for ctor in ctors {
+                        match ctor {
+                            SExpr::Atom(name) => out.push(name.clone()),
+                            SExpr::List(parts) => {
+                                if let Some(name) = parts.first().and_then(SExpr::as_atom) {
+                                    out.push(name.to_string());
+                                }
+                                for selector in parts.iter().skip(1) {
+                                    if let SExpr::List(sel) = selector
+                                        && let Some(name) = sel.first().and_then(SExpr::as_atom)
+                                    {
+                                        out.push(name.to_string());
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 pub fn canonicalize_query(query: &str) -> CacheResult<String> {
     let commands = SexprParser::parse(query)?;
     let mut decls: HashMap<String, DeclInfo> = HashMap::new();
     let mut commands_without_options = Vec::with_capacity(commands.len());
     for command in commands {
-        if is_set_option(&command) {
+        if is_resource_option(&command) {
             continue;
         }
         let mut name = String::new();
@@ -905,18 +1058,56 @@ pub fn canonicalize_query(query: &str) -> CacheResult<String> {
         commands_without_options.push(command);
     }
 
+    let mut dt_symbols = Vec::new();
+    for command in &commands_without_options {
+        collect_datatype_command_symbols(command, &mut dt_symbols);
+    }
+    let mut dt_map: HashMap<String, String> = HashMap::new();
+    for symbol in &dt_symbols {
+        if !dt_map.contains_key(symbol) {
+            let canonical = format!("vc_d{}", dt_map.len());
+            dt_map.insert(symbol.clone(), canonical);
+        }
+    }
+    let mut sort_decls = decls.clone();
+    for symbol in &dt_symbols {
+        sort_decls
+            .entry(symbol.clone())
+            .or_insert_with(|| DeclInfo {
+                kind: DeclKind::Const,
+                params: Vec::new(),
+                body: None,
+            });
+    }
+
+    let mut ordered_non_decls: Vec<&SExpr> = commands_without_options
+        .iter()
+        .filter(|command| {
+            let mut name = String::new();
+            let mut info = DeclInfo {
+                kind: DeclKind::Fun,
+                params: Vec::new(),
+                body: None,
+            };
+            !parse_decl(command, &mut name, &mut info)
+        })
+        .collect();
+    ordered_non_decls.sort_by(|a, b| {
+        let ka = erased_key(a, &sort_decls, &[]);
+        let kb = erased_key(b, &sort_decls, &[]);
+        ka.cmp(&kb)
+    });
+
     let mut assigner = NameAssigner::new(&decls);
     let mut bound = Vec::new();
-    for command in &commands_without_options {
-        let mut decl_name = String::new();
-        let mut decl_info = DeclInfo {
-            kind: DeclKind::Fun,
-            params: Vec::new(),
-            body: None,
-        };
-        if !parse_decl(command, &mut decl_name, &mut decl_info) {
-            assigner.assign_expr(command, &mut bound);
-        }
+    for command in &ordered_non_decls {
+        assigner.assign_expr(command, &mut bound);
+    }
+    for (name, canonical) in &dt_map {
+        assigner
+            .map
+            .entry(name.clone())
+            .or_insert_with(|| canonical.clone());
     }
 
     let mut renamer = Renamer {
@@ -934,7 +1125,6 @@ pub fn canonicalize_query(query: &str) -> CacheResult<String> {
         let head = items.first().and_then(SExpr::as_atom);
         if let Some(head) = head {
             match head {
-                "set-option" => continue,
                 "assert" => {
                     let mut env = Vec::new();
                     assertions.push(renamer.expr(command, &mut env).render());
@@ -952,11 +1142,13 @@ pub fn canonicalize_query(query: &str) -> CacheResult<String> {
                     let Some(canonical) = assigner.map.get(name) else {
                         continue;
                     };
+                    let mut env = Vec::new();
+                    let sort = renamer.expr(&items[2], &mut env);
                     declarations.push(
                         SExpr::List(vec![
                             SExpr::Atom("declare-const".into()),
                             SExpr::Atom(canonical.clone()),
-                            items[2].clone(),
+                            sort,
                         ])
                         .render(),
                     );
@@ -973,7 +1165,10 @@ pub fn canonicalize_query(query: &str) -> CacheResult<String> {
                         SExpr::Atom("declare-fun".into()),
                         SExpr::Atom(canonical.clone()),
                     ];
-                    declaration.extend(items[2..].iter().cloned());
+                    for extra in &items[2..] {
+                        let mut env = Vec::new();
+                        declaration.push(renamer.expr(extra, &mut env));
+                    }
                     declarations.push(SExpr::List(declaration).render());
                     continue;
                 }
@@ -995,7 +1190,10 @@ pub fn canonicalize_query(query: &str) -> CacheResult<String> {
                                 renamer.next_bound += 1;
                                 env.push((param.to_string(), bound_name.clone()));
                                 let mut rebuilt = vec![SExpr::Atom(bound_name)];
-                                rebuilt.extend(parts.iter().skip(1).cloned());
+                                for extra in parts.iter().skip(1) {
+                                    let mut extra_env = Vec::new();
+                                    rebuilt.push(renamer.expr(extra, &mut extra_env));
+                                }
                                 params.push(SExpr::List(rebuilt));
                             } else {
                                 params.push(binding.clone());
@@ -1003,12 +1201,14 @@ pub fn canonicalize_query(query: &str) -> CacheResult<String> {
                         }
                     }
                     let body = renamer.expr(&items[4], &mut env);
+                    let mut sort_env = Vec::new();
+                    let return_sort = renamer.expr(&items[3], &mut sort_env);
                     declarations.push(
                         SExpr::List(vec![
                             SExpr::Atom(head.to_string()),
                             SExpr::Atom(canonical.clone()),
                             SExpr::List(params),
-                            items[3].clone(),
+                            return_sort,
                             body,
                         ])
                         .render(),
@@ -1022,9 +1222,10 @@ pub fn canonicalize_query(query: &str) -> CacheResult<String> {
             head,
             Some("declare-datatype" | "declare-datatypes" | "declare-sort" | "define-sort")
         ) {
-            // Datatype declarations stay in the declaration section with
-            // normalized whitespace.
-            declarations.push(command.render());
+            // Datatype/sort declarations are canonicalized through the same
+            // symbol map so renaming a source type does not change the key.
+            let mut env = Vec::new();
+            declarations.push(renamer.expr(command, &mut env).render());
         } else {
             let mut env = Vec::new();
             others.push(renamer.expr(command, &mut env).render());

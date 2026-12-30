@@ -642,10 +642,17 @@ pub extern "C" fn axiom_ge(a: u64, b: u64) -> u64 {
 }
 
 #[repr(C)]
+// Layout is shared with the Cranelift-generated code for proven index
+// elision (len at offset 0, data at offset 8). Keep it explicit.
+#[repr(C)]
 struct AxiomArray {
     len: u64,
     data: *mut u64,
 }
+const _: () = {
+    assert!(core::mem::offset_of!(AxiomArray, len) == 0);
+    assert!(core::mem::offset_of!(AxiomArray, data) == 8);
+};
 
 fn make_array(values: Vec<u64>) -> u64 {
     alloc_array_values(values)
@@ -1659,6 +1666,8 @@ struct AxiomDesc {
     kind: u8,
     a: u32,
     b: u32,
+    lo: &'static str,
+    hi: &'static str,
     fields: &'static [u32],
     field_names: &'static [&'static str],
     variants: &'static [&'static [u32]],
@@ -1669,6 +1678,23 @@ fn desc_of(id: u32) -> &'static AxiomDesc {
     AXIOM_DESCS
         .get(id as usize)
         .unwrap_or_else(|| fault("invalid type descriptor"))
+}
+
+fn desc_int_value(d: &AxiomDesc, text: &str) -> Result<Big, String> {
+    let value = Big::parse(text).map_err(|error| format!("invalid Integer: {error}"))?;
+    if !d.lo.is_empty() {
+        let lo = Big::parse(d.lo).map_err(|error| format!("invalid lower bound: {error}"))?;
+        if value.cmp(&lo) == Ordering::Less {
+            return Err(format!("Integer {text} is below {}", d.lo));
+        }
+    }
+    if !d.hi.is_empty() {
+        let hi = Big::parse(d.hi).map_err(|error| format!("invalid upper bound: {error}"))?;
+        if value.cmp(&hi) == Ordering::Greater {
+            return Err(format!("Integer {text} is above {}", d.hi));
+        }
+    }
+    Ok(value)
 }
 
 fn deep_copy(desc_id: u32, value: u64) -> u64 {
@@ -2303,7 +2329,8 @@ fn json_to_value(desc_id: u32, value: &JVal) -> u64 {
         },
         1 => match value {
             JVal::Num(text) | JVal::Str(text) => {
-                let parsed = Big::parse(text).unwrap_or_else(|_| fault("invalid integer from effect"));
+                let parsed = desc_int_value(d, text)
+                    .unwrap_or_else(|error| fault(&format!("invalid integer from effect: {error}")));
                 encode_big(parsed)
             }
             _ => fault("external effect expected Integer"),

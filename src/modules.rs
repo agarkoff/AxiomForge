@@ -322,8 +322,18 @@ fn proof_artifact_error(message: impl Into<String>) -> Diagnostic {
 }
 
 pub(super) fn decode_artifact(bytes: &[u8]) -> R<(LoadedProgram, String, ProofSet)> {
+    decode_artifact_inner(bytes).map_err(|mut diagnostic| {
+        if !matches!(diagnostic.kind, super::outcome::Kind::Internal) {
+            diagnostic.set_kind(super::outcome::Kind::Internal);
+        }
+        diagnostic
+    })
+}
+
+fn decode_artifact_inner(bytes: &[u8]) -> R<(LoadedProgram, String, ProofSet)> {
     if !bytes.starts_with(SOURCE_ARTIFACT_MAGIC.as_bytes()) {
-        return Err(Diagnostic::module(
+        return Err(Diagnostic::new(
+            super::outcome::Kind::Internal,
             "incompatible verified artifact header: expected AXIOM_VERIFIED_V3",
         ));
     }
@@ -611,8 +621,10 @@ fn build_raws(program: &LoadedProgram) -> R<Vec<RawInfo>> {
                 .context(format!("module {} ({})", source.name, chains[index])));
         }
         if !is_root && !parsed.services.is_empty() {
-            return Err(Diagnostic::from("service is only allowed in the root module")
-                .context(format!("module {} ({})", source.name, chains[index])));
+            return Err(
+                Diagnostic::from("service is only allowed in the root module")
+                    .context(format!("module {} ({})", source.name, chains[index])),
+            );
         }
         if parsed.imports.len() != source.imports.len() {
             return Err(Diagnostic::from(format!(

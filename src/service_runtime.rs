@@ -8,7 +8,7 @@
 // atomic state+effect commit and effect delivery.
 use std::fs::{File, OpenOptions};
 use std::io::Read;
-use std::net::{TcpListener, TcpStream};
+use std::net::{TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 
 unsafe extern "C" {
@@ -74,9 +74,7 @@ fn validate_json(desc_id: u32, value: &JVal) -> Result<(), String> {
             _ => Err("expected Bool".into()),
         },
         1 => match value {
-            JVal::Num(text) | JVal::Str(text) => Big::parse(text)
-                .map(|_| ())
-                .map_err(|error| format!("invalid Integer: {error}")),
+            JVal::Num(text) | JVal::Str(text) => desc_int_value(d, text).map(|_| ()),
             _ => Err("expected Integer".into()),
         },
         2 => match value {
@@ -180,7 +178,7 @@ fn canonical_key(value: &JVal) -> Result<String, String> {
         },
         1 => match value {
             JVal::Num(text) | JVal::Str(text) => {
-                let parsed = Big::parse(text).map_err(|error| format!("invalid key: {error}"))?;
+                let parsed = desc_int_value(d, text).map_err(|error| format!("invalid key: {error}"))?;
                 Ok(parsed.text())
             }
             _ => Err("key must be Integer".into()),
@@ -202,7 +200,8 @@ fn key_json_from_path(segment: &str) -> Result<(String, JVal), String> {
             _ => Err("key must be true or false".into()),
         },
         1 => {
-            let parsed = Big::parse(&decoded).map_err(|error| format!("invalid key: {error}"))?;
+            let parsed = desc_int_value(key_desc(), &decoded)
+                .map_err(|error| format!("invalid key: {error}"))?;
             let canonical = parsed.text();
             Ok((canonical.clone(), JVal::Num(canonical)))
         }
@@ -430,6 +429,12 @@ impl Store {
         drop(file);
         std::fs::rename(&tmp, path)
             .map_err(|error| format!("cannot atomically replace store: {error}"))?;
+        #[cfg(unix)]
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            let _ = File::open(parent).and_then(|dir| dir.sync_all());
+        }
         Ok(())
     }
 
@@ -547,41 +552,94 @@ fn now_suffix() -> String {
     format!("{nanos:x}-{:x}", counter)
 }
 
-fn api_invoke(store: &mut Store, body: &JVal, store_path: &Path) -> (u16, JVal) {
+struct StoreLock {
+    file: File,
+}
+
+impl StoreLock {
+    fn acquire(store_path: &Path) -> Result<Self, String> {
+        if let Some(parent) = store_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)
+                .map_err(|error| format!("cannot create store directory: {error}"))?;
+        }
+        let mut lock_name = store_path.as_os_str().to_os_string();
+        lock_name.push(".lock");
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(PathBuf::from(lock_name))
+            .map_err(|error| format!("cannot open store lock: {error}"))?;
+        file.lock()
+            .map_err(|error| format!("cannot lock store: {error}"))?;
+        Ok(Self { file })
+    }
+}
+
+impl Drop for StoreLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
+fn update_store<T>(
+    store_path: &Path,
+    update: impl FnOnce(&mut Store) -> (T, bool),
+) -> Result<T, String> {
+    let _lock = StoreLock::acquire(store_path)?;
+    let mut store = Store::load(store_path)?;
+    let (value, save) = update(&mut store);
+    if save {
+        store.save(store_path)?;
+    }
+    Ok(value)
+}
+
+fn read_store<T>(store_path: &Path, read: impl FnOnce(&Store) -> T) -> Result<T, String> {
+    update_store(store_path, |store| (read(store), false))
+}
+
+// Returns (http status, body, whether the store changed and must be saved).
+fn api_invoke(store: &mut Store, body: &JVal) -> (u16, JVal, bool) {
     let Some(key_json) = jget(body, "key") else {
-        return (400, error_json("request is missing key"));
+        return (400, error_json("request is missing key"), false);
     };
     let Some(event_json) = jget(body, "event") else {
-        return (400, error_json("request is missing event"));
+        return (400, error_json("request is missing event"), false);
     };
     if let Err(error) = validate_json(KEY_DESC, key_json) {
-        return (400, error_json(format!("invalid key: {error}")));
+        return (400, error_json(format!("invalid key: {error}")), false);
     }
     let key = match canonical_key(key_json) {
         Ok(key) => key,
-        Err(error) => return (400, error_json(error)),
+        Err(error) => return (400, error_json(error), false),
     };
     if let Err(error) = validate_json(EVENT_DESC, event_json) {
         store.stats.errors += 1;
-        return (400, error_json(format!("invalid event: {error}")));
+        return (400, error_json(format!("invalid event: {error}")), true);
     }
     let op_id = match jget(body, "op_id") {
         None | Some(JVal::Null) => format!("auto-{}", now_suffix()),
         Some(JVal::Str(text)) if !text.is_empty() && text.len() <= 256 => text.clone(),
-        _ => return (400, error_json("op_id must be a non-empty string up to 256 bytes")),
+        _ => {
+            return (
+                400,
+                error_json("op_id must be a non-empty string up to 256 bytes"),
+                false,
+            );
+        }
     };
     if let Some(existing) = store.operation(&op_id) {
         if existing.key != key {
-            return (409, error_json("op_id was already used for another key"));
+            return (409, error_json("op_id was already used for another key"), false);
         }
         let mut response = existing.response.clone();
         response = with_field(response, "status", JVal::Str("replayed".into()));
         response = with_field(response, "replayed", JVal::Bool(true));
         store.stats.replayed += 1;
-        if let Err(error) = store.save(store_path) {
-            return (500, error_json(error));
-        }
-        return (200, response);
+        return (200, response, true);
     }
     let prior_state = store
         .aggregate(&key)
@@ -591,12 +649,12 @@ fn api_invoke(store: &mut Store, body: &JVal, store_path: &Path) -> (u16, JVal) 
         Ok(result) => result,
         Err(status) => {
             store.stats.errors += 1;
-            let (code, message) = match status {
-                2 => (400, "event is outside its input domain"),
-                3 => (422, "handler precondition rejected the event"),
-                _ => (500, "native handler failed"),
+            let response = match status {
+                2 => error_json("event is outside its input domain"),
+                3 => error_json("handler precondition rejected the event"),
+                _ => error_json("native handler failed"),
             };
-            return (code, error_json(message));
+            return (if status == 2 { 400 } else if status == 3 { 422 } else { 500 }, response, true);
         }
     };
     let mut candidate = store.clone();
@@ -657,11 +715,8 @@ fn api_invoke(store: &mut Store, body: &JVal, store_path: &Path) -> (u16, JVal) 
             response: response.clone(),
         },
     );
-    if let Err(error) = candidate.save(store_path) {
-        return (500, error_json(error));
-    }
     *store = candidate;
-    (200, response)
+    (200, response, true)
 }
 
 fn public_state(store: &Store, key_json: JVal, key: &str) -> JVal {
@@ -769,7 +824,7 @@ fn read_http_request(stream: &mut TcpStream) -> Result<(String, String, Vec<u8>)
     Ok((method, target, body))
 }
 
-fn handle_http(stream: &mut TcpStream, store: &mut Store, store_path: &Path) {
+fn handle_http(stream: &mut TcpStream, store_path: &Path) {
     let (method, target, body) = match read_http_request(stream) {
         Ok(request) => request,
         Err(error) => {
@@ -790,23 +845,33 @@ fn handle_http(stream: &mut TcpStream, store: &mut Store, store_path: &Path) {
                 ("handler", JVal::Str(SERVICE_HANDLER.into())),
             ]),
         ),
-        ("GET", "/stats") => (200, store.stats_json()),
+        ("GET", "/stats") => match read_store(store_path, |store| store.stats_json()) {
+            Ok(value) => (200, value),
+            Err(error) => (500, error_json(error)),
+        },
         ("GET", "/events") => {
             let pending_only = query.is_some_and(|q| q.split('&').any(|part| part == "pending=1"));
-            (200, events_json(store, pending_only))
+            match read_store(store_path, |store| events_json(store, pending_only)) {
+                Ok(value) => (200, value),
+                Err(error) => (500, error_json(error)),
+            }
         }
         ("GET", "/state") => {
-            let key_text = query
-                .and_then(|q| {
-                    q.split('&')
-                        .find_map(|part| part.strip_prefix("key="))
-                });
+            let key_text = query.and_then(|q| {
+                q.split('&')
+                    .find_map(|part| part.strip_prefix("key="))
+            });
             let Some(encoded) = key_text else {
                 let _ = http_respond(stream, 400, &error_json("missing key"));
                 return;
             };
             match key_json_from_path(encoded) {
-                Ok((key, key_json)) => (200, public_state(store, key_json, &key)),
+                Ok((key, key_json)) => match read_store(store_path, |store| {
+                    public_state(store, key_json, &key)
+                }) {
+                    Ok(value) => (200, value),
+                    Err(error) => (500, error_json(error)),
+                },
                 Err(error) => (400, error_json(error)),
             }
         }
@@ -816,7 +881,12 @@ fn handle_http(stream: &mut TcpStream, store: &mut Store, store_path: &Path) {
                 (400, error_json("missing key"))
             } else {
                 match key_json_from_path(encoded) {
-                    Ok((key, key_json)) => (200, public_state(store, key_json, &key)),
+                    Ok((key, key_json)) => match read_store(store_path, |store| {
+                        public_state(store, key_json, &key)
+                    }) {
+                        Ok(value) => (200, value),
+                        Err(error) => (500, error_json(error)),
+                    },
                     Err(error) => (400, error_json(error)),
                 }
             }
@@ -829,7 +899,13 @@ fn handle_http(stream: &mut TcpStream, store: &mut Store, store_path: &Path) {
                     return;
                 }
             };
-            api_invoke(store, &parsed, store_path)
+            match update_store(store_path, |store| {
+                let (status, response, save) = api_invoke(store, &parsed);
+                ((status, response), save)
+            }) {
+                Ok(value) => value,
+                Err(error) => (500, error_json(error)),
+            }
         }
         (_, "/health" | "/stats" | "/events" | "/state" | "/invoke") => {
             (405, error_json("method not allowed"))
@@ -847,7 +923,6 @@ fn serve_api(addr: &str, store_path: &Path) -> Result<(), String> {
         .map_err(|error| format!("cannot read bound address: {error}"))?;
     println!("listening {actual}");
     let _ = std::io::stdout().flush();
-    let mut store = Store::load(store_path)?;
     for incoming in listener.incoming() {
         let mut stream = match incoming {
             Ok(stream) => stream,
@@ -856,8 +931,12 @@ fn serve_api(addr: &str, store_path: &Path) -> Result<(), String> {
                 continue;
             }
         };
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
-        handle_http(&mut stream, &mut store, store_path);
+        let store_path = store_path.to_path_buf();
+        std::thread::spawn(move || {
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+            handle_http(&mut stream, &store_path);
+        });
     }
     Ok(())
 }
@@ -882,8 +961,19 @@ fn deliver_http(url: &str, payload: &JVal) -> Result<(), String> {
         Some((authority, path)) => (authority, format!("/{path}")),
         None => (rest, "/".to_string()),
     };
-    let mut stream = TcpStream::connect(authority)
+    let address = authority
+        .to_socket_addrs()
+        .map_err(|error| format!("cannot resolve effect sink {authority}: {error}"))?
+        .next()
+        .ok_or_else(|| format!("effect sink {authority} has no address"))?;
+    let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(5))
         .map_err(|error| format!("cannot connect effect sink {authority}: {error}"))?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .map_err(|error| format!("cannot set effect sink read timeout: {error}"))?;
+    stream
+        .set_write_timeout(Some(Duration::from_secs(10)))
+        .map_err(|error| format!("cannot set effect sink write timeout: {error}"))?;
     let body = json_stringify(payload);
     let request = format!(
         "POST {path} HTTP/1.1\r\nHost: {authority}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -918,10 +1008,17 @@ fn deliver_payload(sink: &str, payload: &JVal) -> Result<(), String> {
     }
 }
 
-fn publish_once(store: &mut Store, store_path: &Path, sink: &str) -> Result<usize, String> {
+fn publish_once(store_path: &Path, sink: &str) -> Result<usize, String> {
     let mut delivered = 0;
     loop {
-        let Some(entry) = store.outbox.iter().find(|entry| !entry.sent).cloned() else {
+        let entry = read_store(store_path, |store| {
+            store
+                .outbox
+                .iter()
+                .find(|entry| !entry.sent)
+                .cloned()
+        })?;
+        let Some(entry) = entry else {
             break;
         };
         let payload = obj(vec![
@@ -931,15 +1028,21 @@ fn publish_once(store: &mut Store, store_path: &Path, sink: &str) -> Result<usiz
             ("effect", entry.effect.clone()),
         ]);
         if let Err(error) = deliver_payload(sink, &payload) {
-            store.stats.effect_delivery_failures += 1;
-            let _ = store.save(store_path);
+            let _ = update_store(store_path, |store| {
+                store.stats.effect_delivery_failures += 1;
+                ((), true)
+            });
             return Err(error);
         }
-        if let Some(slot) = store.outbox.iter_mut().find(|candidate| candidate.id == entry.id) {
-            slot.sent = true;
-        }
-        store.stats.effects_sent += 1;
-        store.save(store_path)?;
+        update_store(store_path, |store| {
+            if let Some(slot) = store.outbox.iter_mut().find(|candidate| candidate.id == entry.id)
+                && !slot.sent
+            {
+                slot.sent = true;
+                store.stats.effects_sent += 1;
+            }
+            ((), true)
+        })?;
         delivered += 1;
     }
     Ok(delivered)
@@ -950,9 +1053,8 @@ fn run_publisher(store_path: &Path, args: &[String]) -> Result<(), String> {
         .unwrap_or_else(|_| "axiom-effects.jsonl".to_string());
     let once = args.iter().any(|arg| arg == "--once")
         || std::env::var_os("AXIOM_PUBLISHER_ONCE").is_some();
-    let mut store = Store::load(store_path)?;
     loop {
-        match publish_once(&mut store, store_path, &sink) {
+        match publish_once(store_path, &sink) {
             Ok(delivered) if once => {
                 println!(
                     "published {}",
@@ -983,7 +1085,6 @@ impl JsonText for JVal {
 }
 
 fn run_consumer(store_path: &Path) -> Result<(), String> {
-    let mut store = Store::load(store_path)?;
     let stdin = std::io::stdin();
     let mut reader = std::io::BufReader::new(stdin.lock());
     let mut line = String::new();
@@ -1002,7 +1103,11 @@ fn run_consumer(store_path: &Path) -> Result<(), String> {
         let envelope = JParser::new(trimmed)
             .parse()
             .map_err(|error| format!("invalid event envelope: {error}"))?;
-        let (status, response) = api_invoke(&mut store, &envelope, store_path);
+        let (status, response) = update_store(store_path, |store| {
+            let (status, response, save) = api_invoke(store, &envelope);
+            ((status, response), save)
+        })
+        .unwrap_or_else(|error| (500, error_json(error)));
         println!("{}", json_stringify(&response));
         let _ = std::io::stdout().flush();
         if status >= 500 {

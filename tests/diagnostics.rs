@@ -364,6 +364,28 @@ fn assert_pos_parse(diag: &Json, source: &str) {
 }
 
 #[test]
+fn eof_after_line_comment_points_to_the_end_of_source() {
+    let Some(z3) = z3() else { return };
+    let temp = Temp::new("comment-eof");
+    let source =
+        "entry fn f() -> Integer\n    ensure result == 1\n    body 1 +\n// trailing comment";
+    let path = temp.write("comment.ax", source);
+    let p = path.to_str().unwrap();
+    let out = cli(&["check", p, "--z3", &z3, "--format=json"]);
+    assert!(!out.status.success());
+    let value = doc(&out);
+    let diag = &value.get("diagnostics").arr()[0];
+    assert_schema(diag);
+    assert_position(diag, source);
+    let span = diag.get("span");
+    assert_eq!(
+        span.get("start").get("byte").num(),
+        source.len().to_string()
+    );
+    assert_eq!(span.get("end").get("byte").num(), source.len().to_string());
+}
+
+#[test]
 fn type_error_json_has_type_code_symbol_and_span() {
     let temp = Temp::new("type");
     let source = "entry fn f() -> Integer\n    ensure result == 1\n    body true\n";

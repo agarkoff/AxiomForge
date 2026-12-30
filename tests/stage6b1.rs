@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
+use std::time::{Duration, Instant};
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -353,7 +354,10 @@ entry fn main() -> Integer
     body 0
 "#;
     let error = check_source_error(&temp, "entry_conflict", entry_and_service, &z3);
-    assert!(error.contains("service module cannot also declare entry"), "{error}");
+    assert!(
+        error.contains("service module cannot also declare entry"),
+        "{error}"
+    );
 
     let missing_handler = r#"
 record State { n: Integer, invariant n >= 0 }
@@ -385,7 +389,10 @@ fn deposit_service_idempotency_concurrency_recovery_and_delivery() {
 
     let (status, body) = invoke(&addr, "1", "open-1", "{\"Open\":[7,1000]}");
     assert_eq!(status, 200, "{body}");
-    assert!(body.contains("\"state\":{\"owner\":7,\"balance\":1000,\"status\":0}"), "{body}");
+    assert!(
+        body.contains("\"state\":{\"owner\":7,\"balance\":1000,\"status\":0}"),
+        "{body}"
+    );
 
     let (_, replay) = invoke(&addr, "1", "open-1", "{\"Open\":[7,1000]}");
     assert!(replay.contains("\"status\":\"replayed\""), "{replay}");
@@ -435,7 +442,10 @@ fn deposit_service_idempotency_concurrency_recovery_and_delivery() {
 
     let (status, body) = invoke(&addr, "1", "too-much", "{\"Withdraw\":[999999]}");
     assert_eq!(status, 200, "{body}");
-    assert!(body.contains("\"Reply\":[\"insufficient_funds\"]"), "{body}");
+    assert!(
+        body.contains("\"Reply\":[\"insufficient_funds\"]"),
+        "{body}"
+    );
     assert!(body.contains("\"effect_ids\":[]"), "{body}");
     let (_, state) = http_request(&addr, "GET", "/state/1", None);
     assert!(state.contains("\"balance\":1190"), "{state}");
@@ -465,7 +475,11 @@ fn deposit_service_idempotency_concurrency_recovery_and_delivery() {
     assert!(replay.contains("\"status\":\"replayed\""), "{replay}");
     assert!(replay.contains("\"balance\":1000"), "{replay}");
     let (_, stats) = http_request(&addr, "GET", "/stats", None);
-    assert_eq!(json_number(&stats, "operations").unwrap(), operations_before, "{stats}");
+    assert_eq!(
+        json_number(&stats, "operations").unwrap(),
+        operations_before,
+        "{stats}"
+    );
     service.stop();
 
     let publish = Command::new(&exe)
@@ -480,13 +494,24 @@ fn deposit_service_idempotency_concurrency_recovery_and_delivery() {
         stdout_text(&publish),
         stderr_text(&publish)
     );
-    assert!(stdout_text(&publish).contains("\"delivered\":43"), "{publish:?}");
+    assert!(
+        stdout_text(&publish).contains("\"delivered\":43"),
+        "{publish:?}"
+    );
     let log = fs::read_to_string(&effects).unwrap();
     let lines: Vec<&str> = log.lines().collect();
     assert_eq!(lines.len(), 43);
-    assert!(lines[0].contains("\"effect_id\":\"effect-0\""), "{}", lines[0]);
+    assert!(
+        lines[0].contains("\"effect_id\":\"effect-0\""),
+        "{}",
+        lines[0]
+    );
     assert!(lines[0].contains("\"Opened\":[1000]"), "{}", lines[0]);
-    assert!(lines.last().unwrap().contains("\"Closed\":[1190]"), "{:?}", lines.last());
+    assert!(
+        lines.last().unwrap().contains("\"Closed\":[1190]"),
+        "{:?}",
+        lines.last()
+    );
 
     let publish_again = Command::new(&exe)
         .args(["publisher", "--once"])
@@ -500,14 +525,157 @@ fn deposit_service_idempotency_concurrency_recovery_and_delivery() {
 }
 
 #[test]
+fn service_abi_enforces_bounded_integer_domains_in_events_and_keys() {
+    let Some(z3) = z3() else {
+        return;
+    };
+    let temp = Temp::new();
+    let source = r#"
+record State {
+    n: Integer,
+    invariant n >= 0
+}
+
+enum Event {
+    Add(Integer[1..10]),
+    Ping
+}
+
+enum Effect {
+    Reply(Text)
+}
+
+record Transition {
+    state: Option<State>,
+    effects: List<Effect>
+}
+
+proc handle(state: Option<State>, event: Event) -> Transition
+    ensure true
+{
+    return Transition { state: state, effects: list_singleton(Effect::Reply("ok")) };
+}
+
+service Bounded {
+    handler: handle
+    key: Integer[1..2]
+}
+"#;
+    let exe = compile_service(&temp, "bounded", source, &z3);
+    let data = temp.file("bounded-store.json");
+    let service = Service::start(&exe, &data, "api", &[]);
+    let addr = service.addr.clone();
+
+    let (status, body) = invoke(&addr, "1", "op-valid", "{\"Add\":[5]}");
+    assert_eq!(status, 200, "{body}");
+
+    let (status, body) = invoke(&addr, "3", "op-bad-key", "{\"Add\":[5]}");
+    assert_eq!(status, 400, "{body}");
+    assert!(body.contains("invalid key"), "{body}");
+
+    let (status, body) = invoke(&addr, "1", "op-high", "{\"Add\":[11]}");
+    assert_eq!(status, 400, "{body}");
+    assert!(body.contains("invalid event"), "{body}");
+
+    let (status, body) = invoke(&addr, "1", "op-low", "{\"Add\":[0]}");
+    assert_eq!(status, 400, "{body}");
+    assert!(body.contains("invalid event"), "{body}");
+
+    let (status, body) = invoke(&addr, "1", "op-ping", "{\"Ping\":[]}");
+    assert_eq!(status, 200, "{body}");
+}
+
+#[test]
+fn service_rejects_wrong_payload_for_reserved_reply_effect() {
+    let Some(z3) = z3() else {
+        return;
+    };
+    let temp = Temp::new();
+    let source = r#"
+record State { n: Integer, invariant n >= 0 }
+enum Event { Ping }
+enum Effect { Reply(Integer) }
+record Transition { state: Option<State>, effects: List<Effect> }
+proc handle(state: Option<State>, event: Event) -> Transition
+    ensure true
+{
+    return Transition { state: state, effects: list_singleton(Effect::Reply(1)) };
+}
+service Bad { handler: handle key: Integer }
+"#;
+    let error = check_source_error(&temp, "bad_reply", source, &z3);
+    assert!(error.contains("reserved effect Reply"), "{error}");
+}
+
+#[test]
+fn concurrent_api_and_publisher_processes_share_store_without_lost_updates() {
+    let Some(z3) = z3() else {
+        return;
+    };
+    let temp = Temp::new();
+    let source = fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("prototype/deposits/service.ax"),
+    )
+    .unwrap();
+    let exe = compile_service(&temp, "deposit", &source, &z3);
+    let data = temp.file("deposit-store.json");
+    let effects = temp.file("effects.jsonl");
+    let service = Service::start(&exe, &data, "api", &[]);
+    let addr = service.addr.clone();
+
+    let mut publisher = Command::new(&exe)
+        .arg("publisher")
+        .env("AXIOM_SERVICE_DATA", &data)
+        .env("AXIOM_EFFECT_SINK", &effects)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    thread::sleep(Duration::from_millis(250));
+
+    let (status, body) = invoke(&addr, "1", "open-pub", "{\"Open\":[7,500]}");
+    assert_eq!(status, 200, "{body}");
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        let delivered = fs::read_to_string(&effects)
+            .map(|text| text.lines().count())
+            .unwrap_or(0);
+        if delivered >= 1 {
+            break;
+        }
+        if Instant::now() > deadline {
+            let _ = publisher.kill();
+            let _ = publisher.wait();
+            panic!("publisher did not deliver effect from concurrently running API");
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    let _ = publisher.kill();
+    let _ = publisher.wait();
+
+    let (_, state) = http_request(&addr, "GET", "/state/1", None);
+    assert!(state.contains("\"balance\":500"), "{state}");
+    let (status, body) = invoke(&addr, "1", "topup-pub", "{\"TopUp\":[25]}");
+    assert_eq!(status, 200, "{body}");
+    let (_, state) = http_request(&addr, "GET", "/state/1", None);
+    assert!(state.contains("\"balance\":525"), "{state}");
+}
+
+#[test]
 fn service_consumer_role_reuses_idempotency() {
     let Some(z3) = z3() else {
         return;
     };
     let temp = Temp::new();
-    let exe = compile_service(&temp, "deposit", &fs::read_to_string(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("prototype/deposits/service.ax"),
-    ).unwrap(), &z3);
+    let exe = compile_service(
+        &temp,
+        "deposit",
+        &fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("prototype/deposits/service.ax"),
+        )
+        .unwrap(),
+        &z3,
+    );
     let data = temp.file("consumer-store.json");
     let input = "{\"key\":3,\"op_id\":\"evt-1\",\"event\":{\"Open\":[9,100]}}\n{\"key\":3,\"op_id\":\"evt-1\",\"event\":{\"Open\":[9,100]}}\n{\"key\":3,\"op_id\":\"evt-2\",\"event\":{\"TopUp\":[25]}}\n";
     let mut child = Command::new(&exe)

@@ -38,10 +38,59 @@ pub(super) struct ProcSig {
     pub result: Option<ParamTy>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(super) enum BuiltinFn {
+    Old,
+    Length,
+    Slice,
+    StartsWith,
+    EndsWith,
+    TextIndexOf,
+    Split,
+    Join,
+    Concat,
+    Trim,
+    IntToText,
+    ParseInt,
+    ParseBool,
+    ListEmpty,
+    ListSingleton,
+    ListPrepend,
+    ListAppend,
+    MapEmpty,
+    MapPut,
+    MapGet,
+    MapContains,
+    MapSize,
+    JsonParse,
+    JsonEncode,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(super) enum BuiltinProc {
+    ReadLine,
+    Print,
+    Println,
+    PrintlnInt,
+    PrintlnBool,
+    ReadFile,
+    WriteFile,
+    NowMs,
+    SleepMs,
+    RandomBounded,
+    SchedulerNew,
+    SchedulerSchedule,
+    SchedulerCancel,
+    SchedulerNextDue,
+    SchedulerTake,
+}
+
 #[derive(Debug)]
 pub(super) struct Builtin {
     pub name: &'static str,
     pub kind: BuiltinKind,
+    pub fn_id: Option<BuiltinFn>,
+    pub proc_id: Option<BuiltinProc>,
     pub signature: &'static str,
     pub effect: Option<&'static str>,
     pub contracts: &'static [&'static str],
@@ -52,6 +101,7 @@ pub(super) struct Builtin {
 }
 
 const fn func(
+    fn_id: BuiltinFn,
     name: &'static str,
     signature: &'static str,
     contracts: &'static [&'static str],
@@ -62,6 +112,8 @@ const fn func(
     Builtin {
         name,
         kind: BuiltinKind::Function,
+        fn_id: Some(fn_id),
+        proc_id: None,
         signature,
         effect: None,
         contracts,
@@ -73,6 +125,7 @@ const fn func(
 }
 
 const fn special(
+    fn_id: BuiltinFn,
     name: &'static str,
     signature: &'static str,
     docs: &'static str,
@@ -82,6 +135,8 @@ const fn special(
     Builtin {
         name,
         kind: BuiltinKind::Special,
+        fn_id: Some(fn_id),
+        proc_id: None,
         signature,
         effect: None,
         contracts: &[],
@@ -94,6 +149,7 @@ const fn special(
 
 #[allow(clippy::too_many_arguments)]
 const fn proc(
+    proc_id: BuiltinProc,
     name: &'static str,
     signature: &'static str,
     params: &'static [ParamTy],
@@ -107,6 +163,8 @@ const fn proc(
     Builtin {
         name,
         kind: BuiltinKind::Proc,
+        fn_id: None,
+        proc_id: Some(proc_id),
         signature,
         effect: Some(effect),
         contracts,
@@ -119,6 +177,7 @@ const fn proc(
 
 pub(super) const BUILTINS: &[Builtin] = &[
     func(
+        BuiltinFn::Length,
         "length",
         "length(value: Text | Array<T> | Slice<T> | List<T>) -> Integer",
         &["0 <= result"],
@@ -127,6 +186,7 @@ pub(super) const BUILTINS: &[Builtin] = &[
         "6a",
     ),
     func(
+        BuiltinFn::Slice,
         "slice",
         "slice(value: Text | Array<T> | Slice<T>, lo: Integer, hi: Integer) -> Text | Slice<T>",
         &["0 <= lo <= hi <= length(value)"],
@@ -135,6 +195,7 @@ pub(super) const BUILTINS: &[Builtin] = &[
         "6a",
     ),
     func(
+        BuiltinFn::StartsWith,
         "starts_with",
         "starts_with(text: Text, prefix: Text) -> Bool",
         &[],
@@ -143,6 +204,7 @@ pub(super) const BUILTINS: &[Builtin] = &[
         "6a",
     ),
     func(
+        BuiltinFn::EndsWith,
         "ends_with",
         "ends_with(text: Text, suffix: Text) -> Bool",
         &[],
@@ -151,6 +213,7 @@ pub(super) const BUILTINS: &[Builtin] = &[
         "6a.2",
     ),
     func(
+        BuiltinFn::TextIndexOf,
         "text_index_of",
         "text_index_of(text: Text, pattern: Text) -> Integer",
         &["result >= -1", "result <= length(text)"],
@@ -159,6 +222,7 @@ pub(super) const BUILTINS: &[Builtin] = &[
         "6a.2",
     ),
     func(
+        BuiltinFn::Split,
         "split",
         "split(text: Text, separator: Text) -> List<Text>",
         &["length(result) >= 1"],
@@ -167,6 +231,7 @@ pub(super) const BUILTINS: &[Builtin] = &[
         "6a.2",
     ),
     func(
+        BuiltinFn::Join,
         "join",
         "join(parts: List<Text>, separator: Text) -> Text",
         &["join(split(text, separator), separator) == text"],
@@ -175,6 +240,7 @@ pub(super) const BUILTINS: &[Builtin] = &[
         "6a.2",
     ),
     func(
+        BuiltinFn::Concat,
         "concat",
         "concat(left: Text, right: Text) -> Text",
         &[],
@@ -183,6 +249,7 @@ pub(super) const BUILTINS: &[Builtin] = &[
         "6a",
     ),
     func(
+        BuiltinFn::Trim,
         "trim",
         "trim(text: Text) -> Text",
         &[],
@@ -191,6 +258,7 @@ pub(super) const BUILTINS: &[Builtin] = &[
         "6a",
     ),
     func(
+        BuiltinFn::IntToText,
         "int_to_text",
         "int_to_text(value: Integer) -> Text",
         &[],
@@ -199,6 +267,7 @@ pub(super) const BUILTINS: &[Builtin] = &[
         "6a",
     ),
     func(
+        BuiltinFn::ParseInt,
         "parse_int",
         "parse_int(text: Text) -> Result<Integer, Text>",
         &[],
@@ -207,6 +276,7 @@ pub(super) const BUILTINS: &[Builtin] = &[
         "6a",
     ),
     func(
+        BuiltinFn::ParseBool,
         "parse_bool",
         "parse_bool(text: Text) -> Result<Bool, Text>",
         &[],
@@ -215,6 +285,7 @@ pub(super) const BUILTINS: &[Builtin] = &[
         "6a",
     ),
     func(
+        BuiltinFn::ListEmpty,
         "list_empty",
         "list_empty() -> List<T>",
         &[],
@@ -223,6 +294,7 @@ pub(super) const BUILTINS: &[Builtin] = &[
         "6a.2",
     ),
     func(
+        BuiltinFn::ListSingleton,
         "list_singleton",
         "list_singleton(x: T) -> List<T>",
         &[],
@@ -231,6 +303,7 @@ pub(super) const BUILTINS: &[Builtin] = &[
         "6a.2",
     ),
     func(
+        BuiltinFn::ListPrepend,
         "list_prepend",
         "list_prepend(x: T, xs: List<T>) -> List<T>",
         &[],
@@ -239,6 +312,7 @@ pub(super) const BUILTINS: &[Builtin] = &[
         "6a.2",
     ),
     func(
+        BuiltinFn::ListAppend,
         "list_append",
         "list_append(xs: List<T>, ys: List<T>) -> List<T>",
         &[],
@@ -247,6 +321,7 @@ pub(super) const BUILTINS: &[Builtin] = &[
         "6a.2",
     ),
     func(
+        BuiltinFn::MapEmpty,
         "map_empty",
         "map_empty() -> Map<K, V>",
         &[],
@@ -255,6 +330,7 @@ pub(super) const BUILTINS: &[Builtin] = &[
         "6a.2",
     ),
     func(
+        BuiltinFn::MapPut,
         "map_put",
         "map_put(m: Map<K, V>, k: K, v: V) -> Map<K, V>",
         &[],
@@ -263,6 +339,7 @@ pub(super) const BUILTINS: &[Builtin] = &[
         "6a.2",
     ),
     func(
+        BuiltinFn::MapGet,
         "map_get",
         "map_get(m: Map<K, V>, k: K) -> Option<V>",
         &[],
@@ -271,6 +348,7 @@ pub(super) const BUILTINS: &[Builtin] = &[
         "6a.2",
     ),
     func(
+        BuiltinFn::MapContains,
         "map_contains",
         "map_contains(m: Map<K, V>, k: K) -> Bool",
         &[],
@@ -279,6 +357,7 @@ pub(super) const BUILTINS: &[Builtin] = &[
         "6a.2",
     ),
     func(
+        BuiltinFn::MapSize,
         "map_size",
         "map_size(m: Map<K, V>) -> Integer",
         &["0 <= result"],
@@ -287,6 +366,7 @@ pub(super) const BUILTINS: &[Builtin] = &[
         "6a.2",
     ),
     func(
+        BuiltinFn::JsonParse,
         "json_parse",
         "json_parse(text: Text) -> Result<Json, Text>",
         &[],
@@ -295,6 +375,7 @@ pub(super) const BUILTINS: &[Builtin] = &[
         "6a.2",
     ),
     func(
+        BuiltinFn::JsonEncode,
         "json_encode",
         "json_encode(value: Json) -> Text",
         &["json_parse(json_encode(value)) == Ok(value)"],
@@ -303,6 +384,7 @@ pub(super) const BUILTINS: &[Builtin] = &[
         "6a.2",
     ),
     special(
+        BuiltinFn::Old,
         "old",
         "old(expr: T) -> T",
         "Значение выражения до вызова или в начале итерации; допустим только в ensure и постусловиях.",
@@ -310,6 +392,7 @@ pub(super) const BUILTINS: &[Builtin] = &[
         "6a",
     ),
     proc(
+        BuiltinProc::ReadLine,
         "read_line",
         "read_line() -> Option<Text>",
         &[],
@@ -321,6 +404,7 @@ pub(super) const BUILTINS: &[Builtin] = &[
         "6a",
     ),
     proc(
+        BuiltinProc::Print,
         "print",
         "print(text: Text)",
         &[ParamTy::Text],
@@ -332,6 +416,7 @@ pub(super) const BUILTINS: &[Builtin] = &[
         "6a",
     ),
     proc(
+        BuiltinProc::Println,
         "println",
         "println(text: Text)",
         &[ParamTy::Text],
@@ -343,6 +428,7 @@ pub(super) const BUILTINS: &[Builtin] = &[
         "6a",
     ),
     proc(
+        BuiltinProc::PrintlnInt,
         "println_int",
         "println_int(value: Integer)",
         &[ParamTy::Int],
@@ -354,6 +440,7 @@ pub(super) const BUILTINS: &[Builtin] = &[
         "6a",
     ),
     proc(
+        BuiltinProc::PrintlnBool,
         "println_bool",
         "println_bool(value: Bool)",
         &[ParamTy::Bool],
@@ -365,6 +452,7 @@ pub(super) const BUILTINS: &[Builtin] = &[
         "6a",
     ),
     proc(
+        BuiltinProc::ReadFile,
         "read_file",
         "read_file(path: Text) -> Text",
         &[ParamTy::Text],
@@ -376,6 +464,7 @@ pub(super) const BUILTINS: &[Builtin] = &[
         "6a",
     ),
     proc(
+        BuiltinProc::WriteFile,
         "write_file",
         "write_file(path: Text, text: Text)",
         &[ParamTy::Text, ParamTy::Text],
@@ -387,6 +476,7 @@ pub(super) const BUILTINS: &[Builtin] = &[
         "6a",
     ),
     proc(
+        BuiltinProc::NowMs,
         "now_ms",
         "now_ms() -> Integer",
         &[],
@@ -398,6 +488,7 @@ pub(super) const BUILTINS: &[Builtin] = &[
         "6a",
     ),
     proc(
+        BuiltinProc::SleepMs,
         "sleep_ms",
         "sleep_ms(ms: Integer)",
         &[ParamTy::Int],
@@ -409,6 +500,7 @@ pub(super) const BUILTINS: &[Builtin] = &[
         "6a",
     ),
     proc(
+        BuiltinProc::RandomBounded,
         "random_bounded",
         "random_bounded(bound: Integer) -> Integer",
         &[ParamTy::Int],
@@ -420,6 +512,7 @@ pub(super) const BUILTINS: &[Builtin] = &[
         "6a",
     ),
     proc(
+        BuiltinProc::SchedulerNew,
         "scheduler_new",
         "scheduler_new() -> Integer",
         &[],
@@ -431,6 +524,7 @@ pub(super) const BUILTINS: &[Builtin] = &[
         "6a",
     ),
     proc(
+        BuiltinProc::SchedulerSchedule,
         "scheduler_schedule",
         "scheduler_schedule(handle: Integer, event_id: Integer, due_ms: Integer, payload: Text) -> Bool",
         &[ParamTy::Int, ParamTy::Int, ParamTy::Int, ParamTy::Text],
@@ -442,6 +536,7 @@ pub(super) const BUILTINS: &[Builtin] = &[
         "6a",
     ),
     proc(
+        BuiltinProc::SchedulerCancel,
         "scheduler_cancel",
         "scheduler_cancel(handle: Integer, event_id: Integer) -> Bool",
         &[ParamTy::Int, ParamTy::Int],
@@ -453,6 +548,7 @@ pub(super) const BUILTINS: &[Builtin] = &[
         "6a",
     ),
     proc(
+        BuiltinProc::SchedulerNextDue,
         "scheduler_next_due",
         "scheduler_next_due(handle: Integer, now_ms: Integer) -> Option<Integer>",
         &[ParamTy::Int, ParamTy::Int],
@@ -464,6 +560,7 @@ pub(super) const BUILTINS: &[Builtin] = &[
         "6a",
     ),
     proc(
+        BuiltinProc::SchedulerTake,
         "scheduler_take",
         "scheduler_take(handle: Integer, event_id: Integer) -> Option<Text>",
         &[ParamTy::Int, ParamTy::Int],
@@ -771,8 +868,40 @@ pub(super) fn is_builtin_function(name: &str) -> bool {
     find_builtin(name).is_some_and(|b| b.kind != BuiltinKind::Proc)
 }
 
+#[allow(dead_code)]
 pub(super) fn is_builtin_proc(name: &str) -> bool {
     find_builtin(name).is_some_and(|b| b.kind == BuiltinKind::Proc)
+}
+
+pub(super) fn builtin_fn_id(name: &str) -> Option<BuiltinFn> {
+    find_builtin(name).and_then(|b| b.fn_id)
+}
+
+pub(super) fn builtin_proc_id(name: &str) -> Option<BuiltinProc> {
+    find_builtin(name).and_then(|b| b.proc_id)
+}
+
+pub(super) fn is_data_builtin_op(op: &str) -> bool {
+    matches!(
+        op.strip_prefix('@').and_then(builtin_fn_id),
+        Some(
+            BuiltinFn::TextIndexOf
+                | BuiltinFn::EndsWith
+                | BuiltinFn::Split
+                | BuiltinFn::Join
+                | BuiltinFn::ListEmpty
+                | BuiltinFn::ListSingleton
+                | BuiltinFn::ListPrepend
+                | BuiltinFn::ListAppend
+                | BuiltinFn::MapEmpty
+                | BuiltinFn::MapPut
+                | BuiltinFn::MapGet
+                | BuiltinFn::MapContains
+                | BuiltinFn::MapSize
+                | BuiltinFn::JsonParse
+                | BuiltinFn::JsonEncode
+        )
+    )
 }
 
 pub(super) fn builtin_proc(name: &str) -> Option<(Vec<Ty>, Option<Ty>, Option<&'static str>)> {
@@ -874,9 +1003,34 @@ mod tests {
         for name in &names {
             assert!(is_builtin_function(name) || is_builtin_proc(name));
             if is_builtin_proc(name) {
-                assert!(find_builtin(name).unwrap().proc_sig.is_some());
+                let builtin = find_builtin(name).unwrap();
+                assert!(builtin.proc_sig.is_some());
+                assert!(builtin.proc_id.is_some());
+                assert!(builtin.fn_id.is_none());
+            } else {
+                let builtin = find_builtin(name).unwrap();
+                assert!(builtin.fn_id.is_some());
+                assert!(builtin.proc_id.is_none());
             }
         }
+        let mut fn_ids = BTreeSet::new();
+        let mut proc_ids = BTreeSet::new();
+        for b in BUILTINS {
+            if let Some(id) = b.fn_id {
+                assert!(fn_ids.insert(id), "duplicate fn id for {}", b.name);
+            }
+            if let Some(id) = b.proc_id {
+                assert!(proc_ids.insert(id), "duplicate proc id for {}", b.name);
+            }
+        }
+        assert_eq!(fn_ids.len(), 24);
+        assert_eq!(proc_ids.len(), 15);
+        assert_eq!(builtin_fn_id("length"), Some(BuiltinFn::Length));
+        assert_eq!(builtin_proc_id("read_file"), Some(BuiltinProc::ReadFile));
+        assert!(is_data_builtin_op("@split"));
+        assert!(!is_data_builtin_op("@length"));
+        assert!(!is_data_builtin_op("@old"));
+        assert!(!is_data_builtin_op("@not_a_builtin"));
     }
 
     #[test]

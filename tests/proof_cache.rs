@@ -228,14 +228,19 @@ fn store_roundtrip_is_atomic_and_leaves_no_temp_files() {
         ),
     ]);
     let sat_fp = fingerprint(
-        &QUERY_A.replace("ax_s_amount_1", "sat_amount"),
+        &QUERY_A.replace(
+            "(assert (not (>= ax_s_amount_1 ax_s_weight_1)))",
+            "(assert (not (> ax_s_amount_1 ax_s_weight_1)))",
+        ),
         ENCODING_VERSION,
         &solver(),
     )
     .unwrap();
+    assert_ne!(sat_fp.key, fp.key);
     let sat = CacheEntry::new(&sat_fp, Verdict::Sat, Some(witness), true);
     store.put(&sat).unwrap();
     assert_eq!(store.lookup(&sat_fp), Some(sat));
+    assert_eq!(store.lookup(&fp), Some(entry));
 }
 
 #[test]
@@ -322,8 +327,58 @@ fn canonical_key_handles_datatypes_strings_and_bound_variables() {
     assert_eq!(a.key, b.key);
     assert!(
         a.canonical_query
-            .contains("(declare-datatypes ((E_Color 0)) (((red) (blue))))")
+            .contains("(declare-datatypes ((vc_d0 0)) (((vc_d1) (vc_d2))))"),
+        "{}",
+        a.canonical_query
     );
+}
+
+#[test]
+fn canonical_key_is_order_independent_and_keeps_semantic_options() {
+    let reordered = r#"
+(set-option :timeout 10)
+(set-option :memory_max_size 128)
+(declare-fun nx_helper (Int) Int)
+(declare-const nx_amount Int)
+(declare-const nx_weight Int)
+(assert (not (>= nx_amount nx_weight)))
+(assert (= (nx_helper nx_amount) nx_weight))
+(assert (>= nx_weight 0))
+(assert (>= nx_amount 0))
+(check-sat)
+"#;
+    let a = fingerprint(QUERY_A, ENCODING_VERSION, &solver()).unwrap();
+    let b = fingerprint(reordered, ENCODING_VERSION, &solver()).unwrap();
+    assert_eq!(a.canonical_query, b.canonical_query);
+    assert_eq!(a.key, b.key);
+
+    let semantic_option = QUERY_A.replace(
+        "(set-option :timeout 5000)",
+        "(set-option :timeout 5000)\n(set-option :smt.random_seed 7)",
+    );
+    let c = fingerprint(&semantic_option, ENCODING_VERSION, &solver()).unwrap();
+    assert_ne!(a.key, c.key);
+    assert!(c.canonical_query.contains(":smt.random_seed"));
+}
+
+#[test]
+fn canonical_key_ignores_renamed_datatypes_and_constructors() {
+    let first = r#"
+(declare-datatypes ((E_Color 0)) (((red) (blue))))
+(declare-const ax_color_1 E_Color)
+(assert (= ax_color_1 red))
+(check-sat)
+"#;
+    let second = r#"
+(declare-datatypes ((E_Hue 0)) (((crimson) (azure))))
+(declare-const q_hue_9 E_Hue)
+(assert (= q_hue_9 crimson))
+(check-sat)
+"#;
+    let a = fingerprint(first, ENCODING_VERSION, &solver()).unwrap();
+    let b = fingerprint(second, ENCODING_VERSION, &solver()).unwrap();
+    assert_eq!(a.canonical_query, b.canonical_query);
+    assert_eq!(a.key, b.key);
 }
 
 #[test]

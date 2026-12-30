@@ -274,6 +274,7 @@ fn check_expr(
         check_expr(&x.1[i], env, ctx, bound, allow_old, allow_unbounded, exp)
     };
     let arg = |i: usize| -> R<Ty> { check_arg(i, None) };
+    let bfn = op.strip_prefix('@').and_then(registry::builtin_fn_id);
     match op {
         "neg" => {
             if kind_compatible(&arg(0)?, &int_ty()) {
@@ -431,7 +432,7 @@ fn check_expr(
             }
             Ok(Ty::Bool)
         }
-        "@old" => {
+        _ if bfn == Some(registry::BuiltinFn::Old) => {
             if !allow_old {
                 return Err("old is only allowed in ensure".into());
             }
@@ -440,7 +441,7 @@ fn check_expr(
             }
             check_expr(&x.1[0], env, ctx, bound, false, allow_unbounded, expected)
         }
-        "@length" => {
+        _ if bfn == Some(registry::BuiltinFn::Length) => {
             if x.1.len() != 1 {
                 return Err("length expects one argument".into());
             }
@@ -449,7 +450,7 @@ fn check_expr(
                 _ => Err("length expects an array, slice, List or Text".into()),
             }
         }
-        "@slice" => {
+        _ if bfn == Some(registry::BuiltinFn::Slice) => {
             if x.1.len() != 3 {
                 return Err("slice expects value and two indices".into());
             }
@@ -463,7 +464,11 @@ fn check_expr(
                 _ => Err("slice expects Text or an array".into()),
             }
         }
-        "@starts_with" | "@ends_with" => {
+        _ if matches!(
+            bfn,
+            Some(registry::BuiltinFn::StartsWith | registry::BuiltinFn::EndsWith)
+        ) =>
+        {
             if x.1.len() != 2 {
                 return Err(format!("{op} expects two texts").into());
             }
@@ -473,19 +478,19 @@ fn check_expr(
                 Err(format!("{op} expects Text").into())
             }
         }
-        "@text_index_of" => {
+        _ if bfn == Some(registry::BuiltinFn::TextIndexOf) => {
             if x.1.len() != 2 || arg(0)? != Ty::Text || arg(1)? != Ty::Text {
                 return Err("text_index_of expects two texts".into());
             }
             Ok(int_ty())
         }
-        "@split" => {
+        _ if bfn == Some(registry::BuiltinFn::Split) => {
             if x.1.len() != 2 || arg(0)? != Ty::Text || arg(1)? != Ty::Text {
                 return Err("split expects two texts".into());
             }
             Ok(Ty::List(Box::new(Ty::Text)))
         }
-        "@join" => {
+        _ if bfn == Some(registry::BuiltinFn::Join) => {
             if x.1.len() != 2 {
                 return Err("join expects a list of texts and a separator".into());
             }
@@ -496,7 +501,7 @@ fn check_expr(
             }
             Ok(Ty::Text)
         }
-        "@concat" => {
+        _ if bfn == Some(registry::BuiltinFn::Concat) => {
             if x.1.len() != 2 {
                 return Err("concat expects two texts".into());
             }
@@ -506,31 +511,31 @@ fn check_expr(
                 Err("concat expects Text".into())
             }
         }
-        "@trim" => {
+        _ if bfn == Some(registry::BuiltinFn::Trim) => {
             if x.1.len() != 1 || arg(0)? != Ty::Text {
                 return Err("trim expects Text".into());
             }
             Ok(Ty::Text)
         }
-        "@int_to_text" => {
+        _ if bfn == Some(registry::BuiltinFn::IntToText) => {
             if x.1.len() != 1 || !kind_compatible(&arg(0)?, &int_ty()) {
                 return Err("int_to_text expects Integer".into());
             }
             Ok(Ty::Text)
         }
-        "@parse_int" => {
+        _ if bfn == Some(registry::BuiltinFn::ParseInt) => {
             if x.1.len() != 1 || arg(0)? != Ty::Text {
                 return Err("parse_int expects Text".into());
             }
             Ok(Ty::Result(Box::new(int_ty()), Box::new(Ty::Text)))
         }
-        "@parse_bool" => {
+        _ if bfn == Some(registry::BuiltinFn::ParseBool) => {
             if x.1.len() != 1 || arg(0)? != Ty::Text {
                 return Err("parse_bool expects Text".into());
             }
             Ok(Ty::Result(Box::new(Ty::Bool), Box::new(Ty::Text)))
         }
-        "@list_empty" => {
+        _ if bfn == Some(registry::BuiltinFn::ListEmpty) => {
             if !x.1.is_empty() {
                 return Err("list_empty expects no arguments".into());
             }
@@ -539,7 +544,7 @@ fn check_expr(
                 _ => Err("List type annotation required for list_empty".into()),
             }
         }
-        "@list_singleton" => {
+        _ if bfn == Some(registry::BuiltinFn::ListSingleton) => {
             if x.1.len() != 1 {
                 return Err("list_singleton expects one argument".into());
             }
@@ -554,7 +559,7 @@ fn check_expr(
                 _ => Err("List type context required for list_singleton".into()),
             }
         }
-        "@list_prepend" => {
+        _ if bfn == Some(registry::BuiltinFn::ListPrepend) => {
             if x.1.len() != 2 {
                 return Err("list_prepend expects element and list".into());
             }
@@ -575,7 +580,7 @@ fn check_expr(
             }
             Ok(list_expected)
         }
-        "@list_append" => {
+        _ if bfn == Some(registry::BuiltinFn::ListAppend) => {
             if x.1.len() != 2 {
                 return Err("list_append expects two lists".into());
             }
@@ -596,7 +601,7 @@ fn check_expr(
             }
             Ok(list_expected)
         }
-        "@map_empty" => {
+        _ if bfn == Some(registry::BuiltinFn::MapEmpty) => {
             if !x.1.is_empty() {
                 return Err("map_empty expects no arguments".into());
             }
@@ -605,7 +610,7 @@ fn check_expr(
                 _ => Err("Map type annotation required for map_empty".into()),
             }
         }
-        "@map_put" => {
+        _ if bfn == Some(registry::BuiltinFn::MapPut) => {
             if x.1.len() != 3 {
                 return Err("map_put expects map, key and value".into());
             }
@@ -630,7 +635,11 @@ fn check_expr(
             }
             Ok(map_expected)
         }
-        "@map_get" | "@map_contains" => {
+        _ if matches!(
+            bfn,
+            Some(registry::BuiltinFn::MapGet | registry::BuiltinFn::MapContains)
+        ) =>
+        {
             if x.1.len() != 2 {
                 return Err(format!("{op} expects map and key").into());
             }
@@ -640,13 +649,13 @@ fn check_expr(
             if !kind_compatible(&arg(1)?, &key_ty) {
                 return Err(format!("{op} key type mismatch").into());
             }
-            if op == "@map_get" {
+            if bfn == Some(registry::BuiltinFn::MapGet) {
                 Ok(Ty::Option(value_ty))
             } else {
                 Ok(Ty::Bool)
             }
         }
-        "@map_size" => {
+        _ if bfn == Some(registry::BuiltinFn::MapSize) => {
             if x.1.len() != 1 {
                 return Err("map_size expects one argument".into());
             }
@@ -655,7 +664,7 @@ fn check_expr(
             }
             Ok(int_ty())
         }
-        "@json_parse" => {
+        _ if bfn == Some(registry::BuiltinFn::JsonParse) => {
             if x.1.len() != 1 || arg(0)? != Ty::Text {
                 return Err("json_parse expects Text".into());
             }
@@ -664,7 +673,7 @@ fn check_expr(
                 Box::new(Ty::Text),
             ))
         }
-        "@json_encode" => {
+        _ if bfn == Some(registry::BuiltinFn::JsonEncode) => {
             if x.1.len() != 1 || arg(0)? != Ty::Enum("Json".into()) {
                 return Err("json_encode expects Json".into());
             }
@@ -1569,33 +1578,7 @@ fn typecheck_module(module: &Module) -> R<()> {
     }
     fn collect_expr_calls(x: &E, out: &mut BTreeSet<String>) {
         if let Some(name) = x.0.strip_prefix('@')
-            && !matches!(
-                name,
-                "old"
-                    | "length"
-                    | "slice"
-                    | "starts_with"
-                    | "concat"
-                    | "trim"
-                    | "int_to_text"
-                    | "parse_int"
-                    | "parse_bool"
-                    | "ends_with"
-                    | "text_index_of"
-                    | "split"
-                    | "join"
-                    | "list_empty"
-                    | "list_singleton"
-                    | "list_prepend"
-                    | "list_append"
-                    | "map_empty"
-                    | "map_put"
-                    | "map_get"
-                    | "map_contains"
-                    | "map_size"
-                    | "json_parse"
-                    | "json_encode"
-            )
+            && !registry::is_builtin_function(name)
         {
             out.insert(name.to_string());
         }
@@ -1748,7 +1731,10 @@ fn validate_services(
             let (args, out, pure) = if let Some(f) = funs.get(&service.handler) {
                 (f.args.clone(), Some(f.out.clone()), true)
             } else if let Some(p) = procs.get(&service.handler) {
-                let pure = !p.external && p.effects.is_empty() && p.modifies.is_empty() && p.reads.is_empty();
+                let pure = !p.external
+                    && p.effects.is_empty()
+                    && p.modifies.is_empty()
+                    && p.reads.is_empty();
                 (p.args.clone(), p.out.clone(), pure)
             } else {
                 return Err(format!("unknown handler {}", service.handler).into());
@@ -1819,6 +1805,22 @@ fn validate_services(
                     "unsupported service effect type (arrays and slices are not part of the service ABI)"
                         .into(),
                 );
+            }
+            if let Ty::Enum(effect_name) = effect_ty.as_ref()
+                && let Some(decl) = enums.get(effect_name)
+            {
+                for (variant, payload) in &decl.variants {
+                    if variant == "Reply" && !matches!(payload.as_slice(), [Ty::Text]) {
+                        return Err("reserved effect Reply must have payload (Text)".into());
+                    }
+                    if variant == "HttpReply"
+                        && !matches!(payload.as_slice(), [Ty::Int(..), Ty::Text])
+                    {
+                        return Err(
+                            "reserved effect HttpReply must have payload (Integer, Text)".into(),
+                        );
+                    }
+                }
             }
             Ok(())
         })();
@@ -2286,45 +2288,53 @@ impl Vc<'_> {
             }
             return Err(format!("unknown name {op}").into());
         }
-        match op {
-            "neg" => Ok(int_ty()),
-            "not" | "and" | "or" | "==" | "!=" | "<" | "<=" | ">" | ">=" | "forall_b"
-            | "exists_b" | "forall_u" | "exists_u" | "@starts_with" | "@ends_with"
-            | "@map_contains" => Ok(Ty::Bool),
-            "@length" | "@text_index_of" | "@map_size" => Ok(int_ty()),
-            "@split" => Ok(Ty::List(Box::new(Ty::Text))),
-            "@join" | "@json_encode" => Ok(Ty::Text),
-            "@list_singleton" => {
-                let inner = self.infer_ty(&x.1[0], state, bound, result)?;
-                Ok(Ty::List(Box::new(inner)))
-            }
-            "@list_prepend" => self.infer_ty(&x.1[1], state, bound, result),
-            "@list_append" | "@map_put" => self.infer_ty(&x.1[0], state, bound, result),
-            "@map_get" => match self.infer_ty(&x.1[0], state, bound, result)? {
-                Ty::Map(_, value) => Ok(Ty::Option(value)),
-                _ => Err("map_get expects a Map".into()),
-            },
-            "@json_parse" => Ok(Ty::Result(
-                Box::new(Ty::Enum("Json".into())),
-                Box::new(Ty::Text),
-            )),
-            "@list_empty" | "@map_empty" => {
-                Err(format!("{op} requires List or Map type context").into())
-            }
-            "@int_to_text" | "@trim" | "@concat" | "@slice" => {
-                if op == "@slice" {
+        if let Some(bfn) = op.strip_prefix('@').and_then(registry::builtin_fn_id) {
+            use registry::BuiltinFn as B;
+            return match bfn {
+                B::Old => {
+                    if x.1.len() == 1 {
+                        self.infer_ty(&x.1[0], state, bound, result)
+                    } else {
+                        Err("old expects one argument".into())
+                    }
+                }
+                B::Length | B::TextIndexOf | B::MapSize => Ok(int_ty()),
+                B::StartsWith | B::EndsWith | B::MapContains => Ok(Ty::Bool),
+                B::Split => Ok(Ty::List(Box::new(Ty::Text))),
+                B::Join | B::JsonEncode | B::IntToText | B::Trim | B::Concat => Ok(Ty::Text),
+                B::ListSingleton => {
+                    let inner = self.infer_ty(&x.1[0], state, bound, result)?;
+                    Ok(Ty::List(Box::new(inner)))
+                }
+                B::ListPrepend => self.infer_ty(&x.1[1], state, bound, result),
+                B::ListAppend | B::MapPut => self.infer_ty(&x.1[0], state, bound, result),
+                B::MapGet => match self.infer_ty(&x.1[0], state, bound, result)? {
+                    Ty::Map(_, value) => Ok(Ty::Option(value)),
+                    _ => Err("map_get expects a Map".into()),
+                },
+                B::JsonParse => Ok(Ty::Result(
+                    Box::new(Ty::Enum("Json".into())),
+                    Box::new(Ty::Text),
+                )),
+                B::ListEmpty | B::MapEmpty => {
+                    Err(format!("{op} requires List or Map type context").into())
+                }
+                B::Slice => {
                     let base = self.infer_ty(&x.1[0], state, bound, result)?;
                     match base {
                         Ty::Text => Ok(Ty::Text),
                         Ty::Array(elem) | Ty::Slice(elem) => Ok(Ty::Slice(elem)),
                         _ => Err("slice expects Text or an array".into()),
                     }
-                } else {
-                    Ok(Ty::Text)
                 }
-            }
-            "@parse_int" => Ok(Ty::Result(Box::new(int_ty()), Box::new(Ty::Text))),
-            "@parse_bool" => Ok(Ty::Result(Box::new(Ty::Bool), Box::new(Ty::Text))),
+                B::ParseInt => Ok(Ty::Result(Box::new(int_ty()), Box::new(Ty::Text))),
+                B::ParseBool => Ok(Ty::Result(Box::new(Ty::Bool), Box::new(Ty::Text))),
+            };
+        }
+        match op {
+            "neg" => Ok(int_ty()),
+            "not" | "and" | "or" | "==" | "!=" | "<" | "<=" | ">" | ">=" | "forall_b"
+            | "exists_b" | "forall_u" | "exists_u" => Ok(Ty::Bool),
             "+" => {
                 let a = self.infer_ty(&x.1[0], state, bound, result)?;
                 if a == Ty::Text {
@@ -2334,13 +2344,6 @@ impl Vc<'_> {
                 }
             }
             "-" | "*" | "/" | "%" => Ok(int_ty()),
-            "@old" => {
-                if x.1.len() == 1 {
-                    self.infer_ty(&x.1[0], state, bound, result)
-                } else {
-                    Err("old expects one argument".into())
-                }
-            }
             "if" => match self.infer_ty(&x.1[1], state, bound, result) {
                 Ok(t) => Ok(t),
                 Err(_) => self.infer_ty(&x.1[2], state, bound, result),
@@ -2531,14 +2534,14 @@ impl Vc<'_> {
         if is_data_builtin(op) {
             return self.encode_data_builtin(x, state, old, bound, result, expected);
         }
-        if op == "@old" {
+        if builtin_id(op) == Some(registry::BuiltinFn::Old) {
             if x.1.len() != 1 {
                 return Err("old expects one argument".into());
             }
             let old = old.ok_or("old is not available in this context")?;
             return self.encode_typed(&x.1[0], old, None, bound, result, expected);
         }
-        if op == "@length" {
+        if builtin_id(op) == Some(registry::BuiltinFn::Length) {
             if x.1.len() != 1 {
                 return Err("length expects one argument".into());
             }
@@ -2554,7 +2557,7 @@ impl Vc<'_> {
             let (arr, d) = self.array_val(&x.1[0], state, old, bound)?;
             return Ok((arr.len, d));
         }
-        if op == "@slice" {
+        if builtin_id(op) == Some(registry::BuiltinFn::Slice) {
             if x.1.len() != 3 {
                 return Err("slice expects value and two indices".into());
             }
@@ -2580,7 +2583,7 @@ impl Vc<'_> {
             let term = format!("(mkarr_{key} (- {hi} {lo}) {data})");
             return Ok((term, def));
         }
-        if op == "@starts_with" {
+        if builtin_id(op) == Some(registry::BuiltinFn::StartsWith) {
             if x.1.len() != 2 {
                 return Err("starts_with expects two texts".into());
             }
@@ -2588,7 +2591,7 @@ impl Vc<'_> {
             let (b, db) = self.encode(&x.1[1], state, old, bound, result)?;
             return Ok((format!("(str.prefixof {b} {a})"), and_s(da, db)));
         }
-        if op == "@concat" {
+        if builtin_id(op) == Some(registry::BuiltinFn::Concat) {
             if x.1.len() != 2 {
                 return Err("concat expects two texts".into());
             }
@@ -2596,28 +2599,28 @@ impl Vc<'_> {
             let (b, db) = self.encode(&x.1[1], state, old, bound, result)?;
             return Ok((format!("(str.++ {a} {b})"), and_s(da, db)));
         }
-        if op == "@trim" {
+        if builtin_id(op) == Some(registry::BuiltinFn::Trim) {
             if x.1.len() != 1 {
                 return Err("trim expects one argument".into());
             }
             let (a, da) = self.encode(&x.1[0], state, old, bound, result)?;
             return Ok((format!("(ax_trim {a})"), da));
         }
-        if op == "@int_to_text" {
+        if builtin_id(op) == Some(registry::BuiltinFn::IntToText) {
             if x.1.len() != 1 {
                 return Err("int_to_text expects one argument".into());
             }
             let (a, da) = self.encode(&x.1[0], state, old, bound, result)?;
             return Ok((format!("(ax_int_to_text {a})"), da));
         }
-        if op == "@parse_int" {
+        if builtin_id(op) == Some(registry::BuiltinFn::ParseInt) {
             if x.1.len() != 1 {
                 return Err("parse_int expects one argument".into());
             }
             let (a, da) = self.encode(&x.1[0], state, old, bound, result)?;
             return Ok((format!("(ax_parse_int {a})"), da));
         }
-        if op == "@parse_bool" {
+        if builtin_id(op) == Some(registry::BuiltinFn::ParseBool) {
             if x.1.len() != 1 {
                 return Err("parse_bool expects one argument".into());
             }
@@ -3124,7 +3127,7 @@ impl Vc<'_> {
         expected: Option<&Ty>,
     ) -> R<(String, String)> {
         let op = x.0.as_str();
-        if op == "@text_index_of" {
+        if builtin_id(op) == Some(registry::BuiltinFn::TextIndexOf) {
             if x.1.len() != 2 {
                 return Err("text_index_of expects two arguments".into());
             }
@@ -3132,7 +3135,7 @@ impl Vc<'_> {
             let (b, db) = self.encode(&x.1[1], state, old, bound, result)?;
             return Ok((format!("(ax_text_index_of {a} {b})"), and_s(da, db)));
         }
-        if op == "@ends_with" {
+        if builtin_id(op) == Some(registry::BuiltinFn::EndsWith) {
             if x.1.len() != 2 {
                 return Err("ends_with expects two arguments".into());
             }
@@ -3140,7 +3143,7 @@ impl Vc<'_> {
             let (b, db) = self.encode(&x.1[1], state, old, bound, result)?;
             return Ok((format!("(str.suffixof {b} {a})"), and_s(da, db)));
         }
-        if op == "@split" {
+        if builtin_id(op) == Some(registry::BuiltinFn::Split) {
             if x.1.len() != 2 {
                 return Err("split expects two arguments".into());
             }
@@ -3148,7 +3151,7 @@ impl Vc<'_> {
             let (b, db) = self.encode(&x.1[1], state, old, bound, result)?;
             return Ok((format!("(ax_text_split {a} {b})"), and_s(da, db)));
         }
-        if op == "@join" {
+        if builtin_id(op) == Some(registry::BuiltinFn::Join) {
             if x.1.len() != 2 {
                 return Err("join expects two arguments".into());
             }
@@ -3159,13 +3162,13 @@ impl Vc<'_> {
                 self.encode_typed(&x.1[1], state, old, bound, result, Some(&Ty::Text))?;
             return Ok((format!("(ax_text_join {parts} {sep})"), and_s(dp, ds)));
         }
-        if op == "@list_empty" {
+        if builtin_id(op) == Some(registry::BuiltinFn::ListEmpty) {
             let Some(Ty::List(elem)) = expected else {
                 return Err("List type context required for list_empty".into());
             };
             return Ok((list_fn("empty", elem), "true".into()));
         }
-        if op == "@list_singleton" {
+        if builtin_id(op) == Some(registry::BuiltinFn::ListSingleton) {
             if x.1.len() != 1 {
                 return Err("list_singleton expects one argument".into());
             }
@@ -3180,7 +3183,7 @@ impl Vc<'_> {
                 and_s(di, dom),
             ));
         }
-        if op == "@list_prepend" {
+        if builtin_id(op) == Some(registry::BuiltinFn::ListPrepend) {
             if x.1.len() != 2 {
                 return Err("list_prepend expects two arguments".into());
             }
@@ -3201,7 +3204,7 @@ impl Vc<'_> {
                 and_s(and_s(di, item_dom), dl),
             ));
         }
-        if op == "@list_append" {
+        if builtin_id(op) == Some(registry::BuiltinFn::ListAppend) {
             if x.1.len() != 2 {
                 return Err("list_append expects two arguments".into());
             }
@@ -3220,13 +3223,13 @@ impl Vc<'_> {
                 and_s(da, db),
             ));
         }
-        if op == "@map_empty" {
+        if builtin_id(op) == Some(registry::BuiltinFn::MapEmpty) {
             let Some(Ty::Map(key, value)) = expected else {
                 return Err("Map type context required for map_empty".into());
             };
             return Ok((map_fn("empty", key, value), "true".into()));
         }
-        if op == "@map_put" {
+        if builtin_id(op) == Some(registry::BuiltinFn::MapPut) {
             if x.1.len() != 3 {
                 return Err("map_put expects three arguments".into());
             }
@@ -3250,7 +3253,14 @@ impl Vc<'_> {
                 and_s(and_s(and_s(dm, dk), and_s(kdom, dv)), vdom),
             ));
         }
-        if op == "@map_get" || op == "@map_contains" || op == "@map_size" {
+        if matches!(
+            builtin_id(op),
+            Some(
+                registry::BuiltinFn::MapGet
+                    | registry::BuiltinFn::MapContains
+                    | registry::BuiltinFn::MapSize
+            )
+        ) {
             if x.1.is_empty() {
                 return Err(format!("{op} expects arguments").into());
             }
@@ -3259,7 +3269,7 @@ impl Vc<'_> {
                 return Err(format!("{op} expects a Map").into());
             };
             let (m, dm) = self.encode_typed(&x.1[0], state, old, bound, result, Some(&map_ty))?;
-            if op == "@map_size" {
+            if builtin_id(op) == Some(registry::BuiltinFn::MapSize) {
                 return Ok((format!("({} {m})", map_fn("size", key_ty, value_ty)), dm));
             }
             if x.1.len() != 2 {
@@ -3267,20 +3277,24 @@ impl Vc<'_> {
             }
             let (k, dk) = self.encode_typed(&x.1[1], state, old, bound, result, Some(key_ty))?;
             let kdom = self.domain(key_ty, &k)?;
-            let fn_prefix = if op == "@map_get" { "get" } else { "contains" };
+            let fn_prefix = if builtin_id(op) == Some(registry::BuiltinFn::MapGet) {
+                "get"
+            } else {
+                "contains"
+            };
             return Ok((
                 format!("({} {m} {k})", map_fn(fn_prefix, key_ty, value_ty)),
                 and_s(and_s(dm, dk), kdom),
             ));
         }
-        if op == "@json_parse" {
+        if builtin_id(op) == Some(registry::BuiltinFn::JsonParse) {
             if x.1.len() != 1 {
                 return Err("json_parse expects one argument".into());
             }
             let (a, da) = self.encode_typed(&x.1[0], state, old, bound, result, Some(&Ty::Text))?;
             return Ok((format!("(ax_json_parse {a})"), da));
         }
-        if op == "@json_encode" {
+        if builtin_id(op) == Some(registry::BuiltinFn::JsonEncode) {
             if x.1.len() != 1 {
                 return Err("json_encode expects one argument".into());
             }
@@ -3307,7 +3321,7 @@ impl Vc<'_> {
         old: Option<&State>,
         bound: &Map<String, SVal>,
     ) -> R<(ArrVal, String)> {
-        if x.0 == "@old" && x.1.len() == 1 {
+        if builtin_id(&x.0) == Some(registry::BuiltinFn::Old) && x.1.len() == 1 {
             let old = old.ok_or("old is not available in this context")?;
             return self.array_val(&x.1[0], old, None, bound);
         }
@@ -3338,24 +3352,11 @@ impl Vc<'_> {
 }
 
 fn is_data_builtin(op: &str) -> bool {
-    matches!(
-        op,
-        "@text_index_of"
-            | "@ends_with"
-            | "@split"
-            | "@join"
-            | "@list_empty"
-            | "@list_singleton"
-            | "@list_prepend"
-            | "@list_append"
-            | "@map_empty"
-            | "@map_put"
-            | "@map_get"
-            | "@map_contains"
-            | "@map_size"
-            | "@json_parse"
-            | "@json_encode"
-    )
+    registry::is_data_builtin_op(op)
+}
+
+fn builtin_id(op: &str) -> Option<registry::BuiltinFn> {
+    op.strip_prefix('@').and_then(registry::builtin_fn_id)
 }
 
 fn encode_to_smt(vc: &mut Vc, x: &E, state: &State, old: Option<&State>) -> R<(String, String)> {
@@ -3539,13 +3540,14 @@ fn collect_modified(
 }
 
 fn builtin_post_assumptions(name: &str, fresh: &str, arg_terms: &[String]) -> Vec<String> {
-    match name {
-        "now_ms" => vec![format!("(>= {fresh} 0)")],
-        "random_bounded" => vec![
+    use registry::BuiltinProc as P;
+    match registry::builtin_proc_id(name) {
+        Some(P::NowMs) => vec![format!("(>= {fresh} 0)")],
+        Some(P::RandomBounded) => vec![
             format!("(>= {fresh} 0)"),
             format!("(< {fresh} {})", arg_terms[0]),
         ],
-        "scheduler_new" => vec![format!("(> {fresh} 0)")],
+        Some(P::SchedulerNew) => vec![format!("(> {fresh} 0)")],
         _ => vec![],
     }
 }
@@ -3577,8 +3579,9 @@ fn exec_builtin_call(
         arg_terms.push(term);
     }
     let pre_ctx = add_ctx(&ctx, &arg_assumes);
-    match name {
-        "sleep_ms" => {
+    use registry::BuiltinProc as P;
+    match registry::builtin_proc_id(name) {
+        Some(P::SleepMs) => {
             check_goal(
                 vc,
                 &pre_ctx,
@@ -3586,7 +3589,7 @@ fn exec_builtin_call(
                 "precondition of sleep_ms: non-negative duration",
             );
         }
-        "random_bounded" => {
+        Some(P::RandomBounded) => {
             check_goal(
                 vc,
                 &pre_ctx,
@@ -3594,7 +3597,7 @@ fn exec_builtin_call(
                 "precondition of random_bounded: positive bound",
             );
         }
-        "scheduler_schedule" => {
+        Some(P::SchedulerSchedule) => {
             check_goal(
                 vc,
                 &pre_ctx,
@@ -3614,7 +3617,7 @@ fn exec_builtin_call(
                 "precondition of scheduler_schedule: non-negative due time",
             );
         }
-        "scheduler_cancel" | "scheduler_take" => {
+        Some(P::SchedulerCancel | P::SchedulerTake) => {
             check_goal(
                 vc,
                 &pre_ctx,
@@ -3628,7 +3631,7 @@ fn exec_builtin_call(
                 "precondition of scheduler operation: positive event id",
             );
         }
-        "scheduler_next_due" => {
+        Some(P::SchedulerNextDue) => {
             check_goal(
                 vc,
                 &pre_ctx,
@@ -4879,27 +4882,41 @@ fn scan_feature_expr(x: &E, features: &mut DataFeatures) {
     if is_index_op(op) {
         features.list_ops = true;
     }
-    match op {
-        "@json_parse" | "@json_encode" => features.json = true,
-        "@split" | "@join" => {
+    match op.strip_prefix('@').and_then(registry::builtin_fn_id) {
+        Some(registry::BuiltinFn::JsonParse | registry::BuiltinFn::JsonEncode) => {
+            features.json = true;
+        }
+        Some(registry::BuiltinFn::Split | registry::BuiltinFn::Join) => {
             features.list = true;
             features.list_ops = true;
             features.split_join = true;
         }
-        "@list_empty" => features.list = true,
-        "@list_singleton" | "@list_prepend" | "@list_append" => {
+        Some(registry::BuiltinFn::ListEmpty) => features.list = true,
+        Some(
+            registry::BuiltinFn::ListSingleton
+            | registry::BuiltinFn::ListPrepend
+            | registry::BuiltinFn::ListAppend,
+        ) => {
             features.list = true;
             features.list_ops = true;
         }
-        "@map_empty" => features.map = true,
-        "@map_put" | "@map_get" | "@map_contains" | "@map_size" => {
+        Some(registry::BuiltinFn::MapEmpty) => features.map = true,
+        Some(
+            registry::BuiltinFn::MapPut
+            | registry::BuiltinFn::MapGet
+            | registry::BuiltinFn::MapContains
+            | registry::BuiltinFn::MapSize,
+        ) => {
             features.map = true;
             features.map_ops = true;
         }
-        "@length" => features.list_ops = true,
-        "@text_index_of" => features.text_find = true,
-        s if s.starts_with("enum_new:Json:") => features.json = true,
-        _ => {}
+        Some(registry::BuiltinFn::Length) => features.list_ops = true,
+        Some(registry::BuiltinFn::TextIndexOf) => features.text_find = true,
+        _ => {
+            if op.starts_with("enum_new:Json:") {
+                features.json = true;
+            }
+        }
     }
     for child in &x.1 {
         scan_feature_expr(child, features);

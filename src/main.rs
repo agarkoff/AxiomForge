@@ -1643,7 +1643,11 @@ fn lex_source(src: &str) -> R<(Vec<String>, Vec<Span>, Span)> {
                     advance_position(&rest[..pos], &mut line, &mut column);
                     i += pos;
                 }
-                None => break,
+                None => {
+                    advance_position(rest, &mut line, &mut column);
+                    i += rest.len();
+                    break;
+                }
             }
             continue;
         }

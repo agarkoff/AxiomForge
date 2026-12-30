@@ -359,6 +359,8 @@ struct DescDef {
     kind: u8,
     a: u32,
     b: u32,
+    lo: String,
+    hi: String,
     fields: Vec<u32>,
     field_names: Vec<String>,
     variants: Vec<Vec<u32>>,
@@ -460,6 +462,8 @@ impl DescTable {
             kind: 0,
             a: 0,
             b: 0,
+            lo: String::new(),
+            hi: String::new(),
             fields: vec![],
             field_names: vec![],
             variants: vec![],
@@ -467,6 +471,8 @@ impl DescTable {
         });
         let def = match ty {
             Ty::Bool => DescDef {
+                lo: String::new(),
+                hi: String::new(),
                 kind: 0,
                 a: 0,
                 b: 0,
@@ -475,7 +481,9 @@ impl DescTable {
                 variants: vec![],
                 variant_names: vec![],
             },
-            Ty::Int(..) => DescDef {
+            Ty::Int(lo, hi) => DescDef {
+                lo: lo.as_ref().map(ToString::to_string).unwrap_or_default(),
+                hi: hi.as_ref().map(ToString::to_string).unwrap_or_default(),
                 kind: 1,
                 a: 0,
                 b: 0,
@@ -485,6 +493,8 @@ impl DescTable {
                 variant_names: vec![],
             },
             Ty::Text => DescDef {
+                lo: String::new(),
+                hi: String::new(),
                 kind: 2,
                 a: 0,
                 b: 0,
@@ -494,6 +504,8 @@ impl DescTable {
                 variant_names: vec![],
             },
             Ty::Array(elem) | Ty::Slice(elem) => DescDef {
+                lo: String::new(),
+                hi: String::new(),
                 kind: 3,
                 a: self.intern(elem, module)?,
                 b: 0,
@@ -512,6 +524,8 @@ impl DescTable {
                     field_names.push(fname.clone());
                 }
                 DescDef {
+                    lo: String::new(),
+                    hi: String::new(),
                     kind: 4,
                     a: 0,
                     b: 0,
@@ -535,6 +549,8 @@ impl DescTable {
                     variant_names.push(vname.clone());
                 }
                 DescDef {
+                    lo: String::new(),
+                    hi: String::new(),
                     kind: 5,
                     a: 0,
                     b: 0,
@@ -545,6 +561,8 @@ impl DescTable {
                 }
             }
             Ty::Option(inner) => DescDef {
+                lo: String::new(),
+                hi: String::new(),
                 kind: 6,
                 a: self.intern(inner, module)?,
                 b: 0,
@@ -554,6 +572,8 @@ impl DescTable {
                 variant_names: vec![],
             },
             Ty::Result(ok, err) => DescDef {
+                lo: String::new(),
+                hi: String::new(),
                 kind: 7,
                 a: self.intern(ok, module)?,
                 b: self.intern(err, module)?,
@@ -563,6 +583,8 @@ impl DescTable {
                 variant_names: vec![],
             },
             Ty::List(elem) => DescDef {
+                lo: String::new(),
+                hi: String::new(),
                 kind: 8,
                 a: self.intern(elem, module)?,
                 b: 0,
@@ -572,6 +594,8 @@ impl DescTable {
                 variant_names: vec![],
             },
             Ty::Map(key, value) => DescDef {
+                lo: String::new(),
+                hi: String::new(),
                 kind: 9,
                 a: self.intern(key, module)?,
                 b: self.intern(value, module)?,
@@ -624,8 +648,8 @@ impl DescTable {
                 .collect::<Vec<_>>()
                 .join(", ");
             out.push_str(&format!(
-                "    AxiomDesc {{ kind: {}, a: {}, b: {}, fields: &[{fields}], field_names: &[{field_names}], variants: &[{variants}], variant_names: &[{variant_names}] }},\n",
-                def.kind, def.a, def.b
+                "    AxiomDesc {{ kind: {}, a: {}, b: {}, lo: {:?}, hi: {:?}, fields: &[{fields}], field_names: &[{field_names}], variants: &[{variants}], variant_names: &[{variant_names}] }},\n",
+                def.kind, def.a, def.b, def.lo, def.hi
             ));
         }
         out.push_str("];\n");
@@ -827,12 +851,47 @@ impl Cg<'_> {
             }
             return Err(format!("codegen: unknown type for variable {op}").into());
         }
+        if let Some(bfn) = op
+            .strip_prefix('@')
+            .and_then(crate::registry::builtin_fn_id)
+        {
+            use crate::registry::BuiltinFn as B;
+            return match bfn {
+                B::Old => Err("codegen: old is not executable".into()),
+                B::Length | B::TextIndexOf | B::MapSize => Ok(Ty::Int(None, None)),
+                B::StartsWith | B::EndsWith | B::MapContains => Ok(Ty::Bool),
+                B::Concat | B::Trim | B::IntToText | B::Join | B::JsonEncode => Ok(Ty::Text),
+                B::Split => Ok(Ty::List(Box::new(Ty::Text))),
+                B::JsonParse => Ok(Ty::Result(
+                    Box::new(Ty::Enum("Json".into())),
+                    Box::new(Ty::Text),
+                )),
+                B::ListSingleton => Ok(Ty::List(Box::new(self.expr_type(&x.1[0], types)?))),
+                B::ListPrepend => self.expr_type(&x.1[1], types),
+                B::ListAppend | B::MapPut => self.expr_type(&x.1[0], types),
+                B::MapGet => match self.expr_type(&x.1[0], types)? {
+                    Ty::Map(_, value) => Ok(Ty::Option(value)),
+                    _ => Err("codegen: map_get expects a Map".into()),
+                },
+                B::ListEmpty | B::MapEmpty => {
+                    Err("codegen: list_empty/map_empty requires type context".into())
+                }
+                B::ParseInt => Ok(Ty::Result(
+                    Box::new(Ty::Int(None, None)),
+                    Box::new(Ty::Text),
+                )),
+                B::ParseBool => Ok(Ty::Result(Box::new(Ty::Bool), Box::new(Ty::Text))),
+                B::Slice => match self.expr_type(&x.1[0], types)? {
+                    Ty::Text => Ok(Ty::Text),
+                    Ty::Array(elem) | Ty::Slice(elem) => Ok(Ty::Slice(elem)),
+                    _ => Err("codegen: slice expects Text or an array".into()),
+                },
+            };
+        }
         match op {
-            "neg" | "-" | "*" | "/" | "%" | "@length" | "@text_index_of" | "@map_size" => {
-                Ok(Ty::Int(None, None))
-            }
+            "neg" | "-" | "*" | "/" | "%" => Ok(Ty::Int(None, None)),
             "not" | "and" | "or" | "==" | "!=" | "<" | "<=" | ">" | ">=" | "forall_b"
-            | "exists_b" | "@starts_with" | "@ends_with" | "@map_contains" => Ok(Ty::Bool),
+            | "exists_b" => Ok(Ty::Bool),
             "+" => {
                 if self.expr_type(&x.1[0], types)? == Ty::Text {
                     Ok(Ty::Text)
@@ -840,32 +899,6 @@ impl Cg<'_> {
                     Ok(Ty::Int(None, None))
                 }
             }
-            "@concat" | "@trim" | "@int_to_text" | "@join" | "@json_encode" => Ok(Ty::Text),
-            "@split" => Ok(Ty::List(Box::new(Ty::Text))),
-            "@json_parse" => Ok(Ty::Result(
-                Box::new(Ty::Enum("Json".into())),
-                Box::new(Ty::Text),
-            )),
-            "@list_singleton" => Ok(Ty::List(Box::new(self.expr_type(&x.1[0], types)?))),
-            "@list_prepend" => self.expr_type(&x.1[1], types),
-            "@list_append" | "@map_put" => self.expr_type(&x.1[0], types),
-            "@map_get" => match self.expr_type(&x.1[0], types)? {
-                Ty::Map(_, value) => Ok(Ty::Option(value)),
-                _ => Err("codegen: map_get expects a Map".into()),
-            },
-            "@list_empty" | "@map_empty" => {
-                Err("codegen: list_empty/map_empty requires type context".into())
-            }
-            "@parse_int" => Ok(Ty::Result(
-                Box::new(Ty::Int(None, None)),
-                Box::new(Ty::Text),
-            )),
-            "@parse_bool" => Ok(Ty::Result(Box::new(Ty::Bool), Box::new(Ty::Text))),
-            "@slice" => match self.expr_type(&x.1[0], types)? {
-                Ty::Text => Ok(Ty::Text),
-                Ty::Array(elem) | Ty::Slice(elem) => Ok(Ty::Slice(elem)),
-                _ => Err("codegen: slice expects Text or an array".into()),
-            },
             "if" => match self.expr_type(&x.1[1], types) {
                 Ok(t) => Ok(t),
                 Err(_) => self.expr_type(&x.1[2], types),
@@ -1001,134 +1034,136 @@ impl Cg<'_> {
                 .copied()
                 .ok_or_else(|| format!("codegen: unknown value {op}").into());
         }
-        if op == "@length" {
-            if x.1.len() != 1 {
-                return Err("codegen: length expects one argument".into());
-            }
-            let ty = self.expr_type(&x.1[0], types)?;
-            let value = self.emit(b, &x.1[0], vals, types)?;
-            let id = if ty == Ty::Text {
-                self.rt.text_len
-            } else {
-                self.rt.array_len
+        if let Some(bfn) = op
+            .strip_prefix('@')
+            .and_then(crate::registry::builtin_fn_id)
+        {
+            use crate::registry::BuiltinFn as B;
+            return match bfn {
+                B::Old => Err("codegen: old is not executable".into()),
+                B::Length => {
+                    if x.1.len() != 1 {
+                        return Err("codegen: length expects one argument".into());
+                    }
+                    let ty = self.expr_type(&x.1[0], types)?;
+                    let value = self.emit(b, &x.1[0], vals, types)?;
+                    let id = if ty == Ty::Text {
+                        self.rt.text_len
+                    } else {
+                        self.rt.array_len
+                    };
+                    Ok(self.call_rt(b, id, &[value]))
+                }
+                B::Slice => {
+                    if x.1.len() != 3 {
+                        return Err("codegen: slice expects value and two indices".into());
+                    }
+                    let ty = self.expr_type(&x.1[0], types)?;
+                    let base = self.emit(b, &x.1[0], vals, types)?;
+                    let lo = self.emit(b, &x.1[1], vals, types)?;
+                    let hi = self.emit(b, &x.1[2], vals, types)?;
+                    let id = if ty == Ty::Text {
+                        self.rt.text_slice
+                    } else {
+                        self.rt.array_slice
+                    };
+                    Ok(self.call_rt(b, id, &[base, lo, hi]))
+                }
+                B::StartsWith => {
+                    let a = self.emit(b, &x.1[0], vals, types)?;
+                    let c = self.emit(b, &x.1[1], vals, types)?;
+                    Ok(self.call_rt(b, self.rt.starts_with, &[a, c]))
+                }
+                B::Concat => {
+                    let a = self.emit(b, &x.1[0], vals, types)?;
+                    let c = self.emit(b, &x.1[1], vals, types)?;
+                    Ok(self.call_rt(b, self.rt.text_concat, &[a, c]))
+                }
+                B::Trim => {
+                    let a = self.emit(b, &x.1[0], vals, types)?;
+                    Ok(self.call_rt(b, self.rt.trim, &[a]))
+                }
+                B::IntToText => {
+                    let a = self.emit(b, &x.1[0], vals, types)?;
+                    Ok(self.call_rt(b, self.rt.int_to_text, &[a]))
+                }
+                B::ParseInt => {
+                    let a = self.emit(b, &x.1[0], vals, types)?;
+                    Ok(self.call_rt(b, self.rt.parse_int, &[a]))
+                }
+                B::ParseBool => {
+                    let a = self.emit(b, &x.1[0], vals, types)?;
+                    Ok(self.call_rt(b, self.rt.parse_bool, &[a]))
+                }
+                B::TextIndexOf => {
+                    let a = self.emit(b, &x.1[0], vals, types)?;
+                    let c = self.emit(b, &x.1[1], vals, types)?;
+                    Ok(self.call_rt(b, self.rt.text_index_of, &[a, c]))
+                }
+                B::EndsWith => {
+                    let a = self.emit(b, &x.1[0], vals, types)?;
+                    let c = self.emit(b, &x.1[1], vals, types)?;
+                    Ok(self.call_rt(b, self.rt.ends_with, &[a, c]))
+                }
+                B::Split => {
+                    let a = self.emit(b, &x.1[0], vals, types)?;
+                    let c = self.emit(b, &x.1[1], vals, types)?;
+                    Ok(self.call_rt(b, self.rt.text_split, &[a, c]))
+                }
+                B::Join => {
+                    let a = self.emit(b, &x.1[0], vals, types)?;
+                    let c = self.emit(b, &x.1[1], vals, types)?;
+                    Ok(self.call_rt(b, self.rt.text_join, &[a, c]))
+                }
+                B::ListEmpty => Ok(self.call_rt(b, self.rt.list_empty, &[])),
+                B::ListSingleton => {
+                    let a = self.emit(b, &x.1[0], vals, types)?;
+                    Ok(self.call_rt(b, self.rt.list_singleton, &[a]))
+                }
+                B::ListPrepend => {
+                    let a = self.emit(b, &x.1[0], vals, types)?;
+                    let xs = self.emit(b, &x.1[1], vals, types)?;
+                    Ok(self.call_rt(b, self.rt.list_prepend, &[a, xs]))
+                }
+                B::ListAppend => {
+                    let a = self.emit(b, &x.1[0], vals, types)?;
+                    let xs = self.emit(b, &x.1[1], vals, types)?;
+                    Ok(self.call_rt(b, self.rt.list_append, &[a, xs]))
+                }
+                B::MapEmpty => Ok(self.call_rt(b, self.rt.map_empty, &[])),
+                B::MapPut => {
+                    let m = self.emit(b, &x.1[0], vals, types)?;
+                    let k = self.emit(b, &x.1[1], vals, types)?;
+                    let v = self.emit(b, &x.1[2], vals, types)?;
+                    let kind = key_kind(&self.expr_type(&x.1[1], types)?)?;
+                    let kind = b.ins().iconst(I64, kind as i64);
+                    Ok(self.call_rt(b, self.rt.map_put, &[m, k, v, kind]))
+                }
+                B::MapGet | B::MapContains => {
+                    let m = self.emit(b, &x.1[0], vals, types)?;
+                    let k = self.emit(b, &x.1[1], vals, types)?;
+                    let kind = key_kind(&self.expr_type(&x.1[1], types)?)?;
+                    let kind = b.ins().iconst(I64, kind as i64);
+                    let id = if bfn == B::MapGet {
+                        self.rt.map_get
+                    } else {
+                        self.rt.map_contains
+                    };
+                    Ok(self.call_rt(b, id, &[m, k, kind]))
+                }
+                B::MapSize => {
+                    let m = self.emit(b, &x.1[0], vals, types)?;
+                    Ok(self.call_rt(b, self.rt.map_size, &[m]))
+                }
+                B::JsonParse => {
+                    let a = self.emit(b, &x.1[0], vals, types)?;
+                    Ok(self.call_rt(b, self.rt.json_parse, &[a]))
+                }
+                B::JsonEncode => {
+                    let a = self.emit(b, &x.1[0], vals, types)?;
+                    Ok(self.call_rt(b, self.rt.json_encode, &[a]))
+                }
             };
-            return Ok(self.call_rt(b, id, &[value]));
-        }
-        if op == "@slice" {
-            if x.1.len() != 3 {
-                return Err("codegen: slice expects value and two indices".into());
-            }
-            let ty = self.expr_type(&x.1[0], types)?;
-            let base = self.emit(b, &x.1[0], vals, types)?;
-            let lo = self.emit(b, &x.1[1], vals, types)?;
-            let hi = self.emit(b, &x.1[2], vals, types)?;
-            let id = if ty == Ty::Text {
-                self.rt.text_slice
-            } else {
-                self.rt.array_slice
-            };
-            return Ok(self.call_rt(b, id, &[base, lo, hi]));
-        }
-        if op == "@starts_with" {
-            let a = self.emit(b, &x.1[0], vals, types)?;
-            let c = self.emit(b, &x.1[1], vals, types)?;
-            return Ok(self.call_rt(b, self.rt.starts_with, &[a, c]));
-        }
-        if op == "@concat" {
-            let a = self.emit(b, &x.1[0], vals, types)?;
-            let c = self.emit(b, &x.1[1], vals, types)?;
-            return Ok(self.call_rt(b, self.rt.text_concat, &[a, c]));
-        }
-        if op == "@trim" {
-            let a = self.emit(b, &x.1[0], vals, types)?;
-            return Ok(self.call_rt(b, self.rt.trim, &[a]));
-        }
-        if op == "@int_to_text" {
-            let a = self.emit(b, &x.1[0], vals, types)?;
-            return Ok(self.call_rt(b, self.rt.int_to_text, &[a]));
-        }
-        if op == "@parse_int" {
-            let a = self.emit(b, &x.1[0], vals, types)?;
-            return Ok(self.call_rt(b, self.rt.parse_int, &[a]));
-        }
-        if op == "@parse_bool" {
-            let a = self.emit(b, &x.1[0], vals, types)?;
-            return Ok(self.call_rt(b, self.rt.parse_bool, &[a]));
-        }
-        if op == "@text_index_of" {
-            let a = self.emit(b, &x.1[0], vals, types)?;
-            let c = self.emit(b, &x.1[1], vals, types)?;
-            return Ok(self.call_rt(b, self.rt.text_index_of, &[a, c]));
-        }
-        if op == "@ends_with" {
-            let a = self.emit(b, &x.1[0], vals, types)?;
-            let c = self.emit(b, &x.1[1], vals, types)?;
-            return Ok(self.call_rt(b, self.rt.ends_with, &[a, c]));
-        }
-        if op == "@split" {
-            let a = self.emit(b, &x.1[0], vals, types)?;
-            let c = self.emit(b, &x.1[1], vals, types)?;
-            return Ok(self.call_rt(b, self.rt.text_split, &[a, c]));
-        }
-        if op == "@join" {
-            let a = self.emit(b, &x.1[0], vals, types)?;
-            let c = self.emit(b, &x.1[1], vals, types)?;
-            return Ok(self.call_rt(b, self.rt.text_join, &[a, c]));
-        }
-        if op == "@list_empty" {
-            return Ok(self.call_rt(b, self.rt.list_empty, &[]));
-        }
-        if op == "@list_singleton" {
-            let a = self.emit(b, &x.1[0], vals, types)?;
-            return Ok(self.call_rt(b, self.rt.list_singleton, &[a]));
-        }
-        if op == "@list_prepend" {
-            let a = self.emit(b, &x.1[0], vals, types)?;
-            let xs = self.emit(b, &x.1[1], vals, types)?;
-            return Ok(self.call_rt(b, self.rt.list_prepend, &[a, xs]));
-        }
-        if op == "@list_append" {
-            let a = self.emit(b, &x.1[0], vals, types)?;
-            let xs = self.emit(b, &x.1[1], vals, types)?;
-            return Ok(self.call_rt(b, self.rt.list_append, &[a, xs]));
-        }
-        if op == "@map_empty" {
-            return Ok(self.call_rt(b, self.rt.map_empty, &[]));
-        }
-        if op == "@map_put" {
-            let m = self.emit(b, &x.1[0], vals, types)?;
-            let k = self.emit(b, &x.1[1], vals, types)?;
-            let v = self.emit(b, &x.1[2], vals, types)?;
-            let kind = key_kind(&self.expr_type(&x.1[1], types)?)?;
-            let kind = b.ins().iconst(I64, kind as i64);
-            return Ok(self.call_rt(b, self.rt.map_put, &[m, k, v, kind]));
-        }
-        if op == "@map_get" || op == "@map_contains" {
-            let m = self.emit(b, &x.1[0], vals, types)?;
-            let k = self.emit(b, &x.1[1], vals, types)?;
-            let kind = key_kind(&self.expr_type(&x.1[1], types)?)?;
-            let kind = b.ins().iconst(I64, kind as i64);
-            let id = if op == "@map_get" {
-                self.rt.map_get
-            } else {
-                self.rt.map_contains
-            };
-            return Ok(self.call_rt(b, id, &[m, k, kind]));
-        }
-        if op == "@map_size" {
-            let m = self.emit(b, &x.1[0], vals, types)?;
-            return Ok(self.call_rt(b, self.rt.map_size, &[m]));
-        }
-        if op == "@json_parse" {
-            let a = self.emit(b, &x.1[0], vals, types)?;
-            return Ok(self.call_rt(b, self.rt.json_parse, &[a]));
-        }
-        if op == "@json_encode" {
-            let a = self.emit(b, &x.1[0], vals, types)?;
-            return Ok(self.call_rt(b, self.rt.json_encode, &[a]));
-        }
-        if op == "@old" {
-            return Err("codegen: old is not executable".into());
         }
         if let Some(name) = op.strip_prefix('@') {
             let args =
@@ -2113,44 +2148,59 @@ fn emit_proc_stmts(
                     }
                     ext_args.push(b.ins().iconst(I64, res_desc));
                     cg.call_rt(b, cg.rt.ext_call, &ext_args)
-                } else if crate::registry::is_builtin_proc(proc) {
+                } else if let Some(proc_id) = crate::registry::builtin_proc_id(proc) {
                     let rt = cg.rt;
-                    match proc.as_str() {
-                        "read_line" => {
+                    match proc_id {
+                        crate::registry::BuiltinProc::ReadLine => {
                             let zero = b.ins().iconst(I64, 0);
                             cg.call_rt(b, rt.read_line, &[zero])
                         }
-                        "read_file" => cg.call_rt(b, rt.read_file, &[arg_vals[0]]),
-                        "print" => cg.call_rt(b, rt.print_text, &[arg_vals[0]]),
-                        "println" => cg.call_rt(b, rt.println_text, &[arg_vals[0]]),
-                        "println_int" => cg.call_rt(b, rt.println_int, &[arg_vals[0]]),
-                        "println_bool" => cg.call_rt(b, rt.println_bool, &[arg_vals[0]]),
-                        "write_file" => cg.call_rt(b, rt.write_file, &[arg_vals[0], arg_vals[1]]),
-                        "now_ms" => {
+                        crate::registry::BuiltinProc::ReadFile => {
+                            cg.call_rt(b, rt.read_file, &[arg_vals[0]])
+                        }
+                        crate::registry::BuiltinProc::Print => {
+                            cg.call_rt(b, rt.print_text, &[arg_vals[0]])
+                        }
+                        crate::registry::BuiltinProc::Println => {
+                            cg.call_rt(b, rt.println_text, &[arg_vals[0]])
+                        }
+                        crate::registry::BuiltinProc::PrintlnInt => {
+                            cg.call_rt(b, rt.println_int, &[arg_vals[0]])
+                        }
+                        crate::registry::BuiltinProc::PrintlnBool => {
+                            cg.call_rt(b, rt.println_bool, &[arg_vals[0]])
+                        }
+                        crate::registry::BuiltinProc::WriteFile => {
+                            cg.call_rt(b, rt.write_file, &[arg_vals[0], arg_vals[1]])
+                        }
+                        crate::registry::BuiltinProc::NowMs => {
                             let zero = b.ins().iconst(I64, 0);
                             cg.call_rt(b, rt.now_ms, &[zero])
                         }
-                        "sleep_ms" => cg.call_rt(b, rt.sleep_ms, &[arg_vals[0]]),
-                        "random_bounded" => cg.call_rt(b, rt.random_bounded, &[arg_vals[0]]),
-                        "scheduler_new" => {
+                        crate::registry::BuiltinProc::SleepMs => {
+                            cg.call_rt(b, rt.sleep_ms, &[arg_vals[0]])
+                        }
+                        crate::registry::BuiltinProc::RandomBounded => {
+                            cg.call_rt(b, rt.random_bounded, &[arg_vals[0]])
+                        }
+                        crate::registry::BuiltinProc::SchedulerNew => {
                             let zero = b.ins().iconst(I64, 0);
                             cg.call_rt(b, rt.scheduler_new, &[zero])
                         }
-                        "scheduler_schedule" => cg.call_rt(
+                        crate::registry::BuiltinProc::SchedulerSchedule => cg.call_rt(
                             b,
                             rt.scheduler_schedule,
                             &[arg_vals[0], arg_vals[1], arg_vals[2], arg_vals[3]],
                         ),
-                        "scheduler_cancel" => {
+                        crate::registry::BuiltinProc::SchedulerCancel => {
                             cg.call_rt(b, rt.scheduler_cancel, &[arg_vals[0], arg_vals[1]])
                         }
-                        "scheduler_next_due" => {
+                        crate::registry::BuiltinProc::SchedulerNextDue => {
                             cg.call_rt(b, rt.scheduler_next_due, &[arg_vals[0], arg_vals[1]])
                         }
-                        "scheduler_take" => {
+                        crate::registry::BuiltinProc::SchedulerTake => {
                             cg.call_rt(b, rt.scheduler_take, &[arg_vals[0], arg_vals[1]])
                         }
-                        _ => return Err(format!("codegen: unknown builtin {proc}").into()),
                     }
                 } else {
                     let id = *cg
@@ -2648,11 +2698,18 @@ fn service_meta(module: &Module, service: &ServiceDecl, descs: &DescTable) -> R<
     };
     let args = handler.args();
     if args.len() != 2 {
-        return Err(format!("codegen: service handler {} must take 2 args", service.handler).into());
+        return Err(format!(
+            "codegen: service handler {} must take 2 args",
+            service.handler
+        )
+        .into());
     }
-    let out = handler
-        .out()
-        .ok_or_else(|| format!("codegen: service handler {} must return Transition", service.handler))?;
+    let out = handler.out().ok_or_else(|| {
+        format!(
+            "codegen: service handler {} must return Transition",
+            service.handler
+        )
+    })?;
     let Ty::Record(transition_name) = out else {
         return Err("codegen: service handler must return Transition record".into());
     };
@@ -2842,8 +2899,7 @@ fn emit_object(
         }
     }
     if let (Some(service), Some(service_id)) = (service, service_id) {
-        let handler = if let Some(f) = module_src.funs.iter().find(|f| f.name == service.handler)
-        {
+        let handler = if let Some(f) = module_src.funs.iter().find(|f| f.name == service.handler) {
             EntryTarget::Fun(f)
         } else {
             let p = module_src
