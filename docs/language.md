@@ -16,13 +16,14 @@ AxiomForge — императивно-контрактный язык прогр
 
 ```text
 module ::= (import | type_decl | const_decl | record_decl | enum_decl
-           | fn_decl | proc_decl)*
+           | service_decl | fn_decl | proc_decl)*
 
-import     ::= "import" module_name ("as" name)?
-type_decl  ::= "type" name "=" type
-const_decl ::= "const" name ":" type "=" expr ";"?
-record_decl ::= "record" name "{" (name ":" type)* "}" invariants?
-enum_decl  ::= "enum" name "{" variant ("(" type ("," type)* ")")? ("," ...)* "}"
+import       ::= "import" module_name ("as" name)?
+type_decl    ::= "type" name "=" type
+const_decl   ::= "const" name ":" type "=" expr ";"?
+record_decl  ::= "record" name "{" (name ":" type)* "}" invariants?
+enum_decl    ::= "enum" name "{" variant ("(" type ("," type)* ")")? ("," ...)* "}"
+service_decl ::= "service" name "{" "handler" ":" name "key" ":" type "}"
 ```
 
 Типы:
@@ -235,7 +236,27 @@ Frame-условия доказываются автоматически: пос
 
 Ошибки адаптера и аварийные ошибки среды исполнения различаются кодами: 2 — неверный ввод/домен, 3 — нарушено предусловие, 4 — внутренняя ошибка/исчерпание ресурсов. Ненулевой код не сопровождается частичным «успешным» выводом.
 
-Для сервисных программ планируется отдельный entry-ABI (срез 6b.1, `docs/stage-6.md` §3а): нативный обработчик принимает состояние и событие (записи, перечисления, `Option`, `Result`, `List`, `Map`) и возвращает типизированный `Transition` с новым состоянием и списком наблюдаемых эффектов. Компилятор генерирует символ обработчика и дескрипторы типов; статически слинкованная библиотека поддержки вызывает обработчик напрямую в том же процессе и отвечает за хранение, сериализацию команд, идемпотентность и доставку эффектов. Транзакции, блокировки, версии и outbox в синтаксис и контракты прикладной программы не входят.
+Сервисные программы используют entry-ABI среза 6b.1 (`docs/stage-6.md` §3а). В корневом модуле объявляется `service`:
+
+```text
+record State { ... invariants ... }
+enum Event { ... }
+enum Effect { ... }
+record Transition { state: Option<State>, effects: List<Effect> }
+
+proc handle(state: Option<State>, event: Event) -> Transition
+    ensure ...
+{ ... }
+
+service DepositService {
+    handler: handle
+    key: Integer
+}
+```
+
+Обработчик `handle` — чистая `fn` или `proc` без эффектов и `modifies`; он принимает `Option<State>` и `Event`, возвращает запись `Transition` с полями `state` и `effects: List<Effect>`. Компилятор проверяет его контракты и инварианты состояния SMT-путём, допускает в сервисном ABI записи, перечисления, `Option`, `Result`, `List`, `Map`, `Text`, `Integer`, `Bool` и отклоняет массивы/срезы и неподходящие формы перехода. Ключ агрегата — `Bool`, `Integer` или `Text`. В модуле с `service` нельзя объявлять `entry`; `service` разрешён только в корневом модуле. Команда `compile service.ax --out service` выпускает нативный бинарник без VM: Cranelift-код обработчика статически слинкован с библиотекой поддержки; обработчик вызывается напрямую по машинному адресу, без JSON/TCP `extern proc`.
+
+Библиотека поддержки (`runtime` сервиса) реализует роли запуском `service <role>`: `api` — HTTP-сервер `POST /invoke` (`{"key": ..., "op_id": "...", "event": ...}`), `GET /state/<key>`, `GET /events`, `GET /stats`, `GET /health`; `consumer` — поток событий из stdin в том же JSON-конверте; `publisher` — доставка исходящих эффектов в файл (`AXIOM_EFFECT_SINK`) или HTTP-приёмник (`http://...`). `AXIOM_SERVICE_DATA` задаёт файл атомарного снимка состояния/идемпотентности/outbox, `AXIOM_SERVICE_ADDR` — адрес HTTP. Варианты `Effect::Reply(Text)` и `Effect::HttpReply(Integer, Text)` являются ответом, не попадающим в outbox; остальные варианты сохраняются в outbox атомарно с состоянием и доставляются publisher'ом. Транзакции, блокировки, версии, outbox, повторы, идемпотентность и хранилище — детали библиотеки, а не синтаксиса и контрактов прикладной программы. Текущий срез использует локальный атомарный файл состояния и file/HTTP-приёмник эффектов; адаптеры PostgreSQL/Kafka, проекция, платформенные события и многопроцессная координация реплик вынесены в обязательные под-срезы 6b.1.1–6b.1.6 (`docs/stage-6.md`, §3а.4б), без изменения этого синтаксиса и ABI.
 
 ## 9. Компиляция, память и рантайм
 

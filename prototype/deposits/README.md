@@ -86,6 +86,50 @@ REJECTED <reason_code>
 В протоколе нет версии, `expected_version`, `CONFLICT`, идентификатора outbox
 или адреса Kafka. Платформа сама решает, что делать с объявленным `Effect`.
 
+## Сервисный бинарник 6b.1 (`service.ax`)
+
+Версия 6b.1 переносит предметную логику в сервисный обработчик
+`prototype/deposits/service.ax` (состояние с инвариантами, события
+`Open`/`TopUp`/`Withdraw`/`Close`, эффекты и контрактный `handle`). Компиляция
+выпускает один нативный бинарник со статически слинкованной библиотекой
+поддержки, без виртуальной машины и без вызовов `extern proc`:
+
+```powershell
+cargo run -- compile prototype\deposits\service.ax --z3 .tools\bin\z3.exe --out deposit_service.exe
+$env:AXIOM_SERVICE_DATA = "$PWD\deposit-service.json"
+$env:AXIOM_SERVICE_ADDR = "127.0.0.1:8080"
+.\deposit_service.exe api
+```
+
+HTTP-интерфейс (ключ — номер депозита, `op_id` — ключ идемпотентности):
+
+```powershell
+curl.exe -s -X POST http://127.0.0.1:8080/invoke `
+  -H "Content-Type: application/json" `
+  -d '{"key":1,"op_id":"open-1","event":{"Open":[7,1000]}}'
+curl.exe -s -X POST http://127.0.0.1:8080/invoke `
+  -H "Content-Type: application/json" `
+  -d '{"key":1,"op_id":"topup-1","event":{"TopUp":[250]}}'
+curl.exe -s http://127.0.0.1:8080/state/1
+curl.exe -s http://127.0.0.1:8080/events
+curl.exe -s http://127.0.0.1:8080/stats
+```
+
+`handle` возвращает `Transition { state, effects }`; эффекты `Opened`/`ToppedUp`/
+`Withdrawn`/`Closed` атомарно попадают в outbox вместе с новым состоянием и
+доставляются ролью `publisher` в файл (`AXIOM_EFFECT_SINK`) или HTTP-приёмник.
+`Reply(Text)` — ответ без записи в outbox. Роль `consumer` читает JSON-конверты
+событий из stdin с той же идемпотентностью по `op_id`. Снимок состояния
+заменяется атомарно; после перезапуска процесса состояние, идемпотентность и
+недоставленные эффекты сохраняются.
+
+Границы первой версии: локальный файловый снимок одного процесса, без
+PostgreSQL/Kafka-адаптеров и координации нескольких реплик; старый стенд
+`platform-rs` с PostgreSQL/Kafka остаётся для сквозного нагрузочного прогона.
+Долг зафиксирован в плане под-срезами 6b.1.1–6b.1.6 (`docs/stage-6.md`, §3а.4б):
+PostgreSQL-хранилище, Kafka-адаптер, проекция на `.ax`, платформенные события,
+перевод loadtest на сервисный бинарник и нагрузочная наблюдаемость.
+
 ## Что делает платформа
 
 Платформенный рантайм — нативный Rust-бинарник `deposit-platform`
