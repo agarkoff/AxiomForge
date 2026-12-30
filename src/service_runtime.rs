@@ -16,6 +16,20 @@ unsafe extern "C" {
 }
 
 static SERVICE_OP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SERVICE_ARENA_LIVE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SERVICE_ARENA_PEAK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SERVICE_ARENA_ALLOCS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SERVICE_ARENA_RESETS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn service_arena_stats() -> (usize, usize, u64, u64) {
+    use std::sync::atomic::Ordering;
+    (
+        SERVICE_ARENA_LIVE.load(Ordering::Relaxed) as usize,
+        SERVICE_ARENA_PEAK.load(Ordering::Relaxed) as usize,
+        SERVICE_ARENA_ALLOCS.load(Ordering::Relaxed),
+        SERVICE_ARENA_RESETS.load(Ordering::Relaxed),
+    )
+}
 
 fn jget<'a>(value: &'a JVal, key: &str) -> Option<&'a JVal> {
     match value {
@@ -471,10 +485,7 @@ impl Store {
     fn stats_json(&self) -> JVal {
         let pending = self.outbox.iter().filter(|entry| !entry.sent).count();
         let sent = self.outbox.iter().filter(|entry| entry.sent).count();
-        let (live, peak_live, allocations, resets) = with_arena(|arena| {
-            let live: usize = arena.arenas.iter().map(Arena::live).sum();
-            (live, arena.peak_live, arena.allocations, arena.resets)
-        });
+        let (live, peak_live, allocations, resets) = service_arena_stats();
         obj(vec![
             ("service", JVal::Str(SERVICE_NAME.into())),
             ("handler", JVal::Str(SERVICE_HANDLER.into())),
@@ -525,6 +536,17 @@ fn call_handler(state_json: &JVal, event_json: &JVal) -> Result<(JVal, Vec<JVal>
         };
         Ok((state_result, effects))
     })();
+    {
+        use std::sync::atomic::Ordering;
+        let stats = with_arena(|arena| {
+            let live: usize = arena.arenas.iter().map(Arena::live).sum();
+            (live as u64, arena.peak_live as u64, arena.allocations, arena.resets)
+        });
+        SERVICE_ARENA_LIVE.store(stats.0, Ordering::Relaxed);
+        SERVICE_ARENA_PEAK.fetch_max(stats.1, Ordering::Relaxed);
+        SERVICE_ARENA_ALLOCS.store(stats.2, Ordering::Relaxed);
+        SERVICE_ARENA_RESETS.store(stats.3, Ordering::Relaxed);
+    }
     axiom_loop_exit_commit();
     outcome
 }
@@ -599,6 +621,168 @@ fn update_store<T>(
 
 fn read_store<T>(store_path: &Path, read: impl FnOnce(&Store) -> T) -> Result<T, String> {
     update_store(store_path, |store| (read(store), false))
+}
+
+fn backend_stats(backend: &Backend) -> Result<JVal, String> {
+    match backend {
+        Backend::File(path) => read_store(path, |store| store.stats_json()),
+        Backend::Postgres(pg) => pg_read_stats(pg),
+    }
+}
+
+fn backend_events(backend: &Backend, pending_only: bool) -> Result<JVal, String> {
+    match backend {
+        Backend::File(path) => read_store(path, |store| events_json(store, pending_only)),
+        Backend::Postgres(pg) => pg_read_events(pg, pending_only),
+    }
+}
+
+fn backend_state(backend: &Backend, key: &str, key_json: JVal) -> Result<JVal, String> {
+    match backend {
+        Backend::File(path) => read_store(path, |store| public_state(store, key_json, key)),
+        Backend::Postgres(pg) => pg_read_state(pg, key, key_json),
+    }
+}
+
+fn backend_invoke(backend: &Backend, body: &JVal) -> (u16, JVal) {
+    match backend {
+        Backend::File(path) => match update_store(path, |store| {
+            let (status, response, save) = api_invoke(store, body);
+            ((status, response), save)
+        }) {
+            Ok(value) => value,
+            Err(error) => (500, error_json(error)),
+        },
+        Backend::Postgres(pg) => pg_api_invoke(pg, body),
+    }
+}
+
+fn platform_event_aliases(kind: &str) -> Result<&'static [&'static str], String> {
+    let normalized = kind.to_ascii_lowercase().replace('-', "_");
+    let aliases: &[&str] = match normalized.as_str() {
+        "timeout" | "timed_out" => &["Timeout", "TimedOut"],
+        "cancel" | "cancelled" | "canceled" => &["Cancelled", "Cancel", "Canceled"],
+        "retry" => &["Retry"],
+        "network_failure" | "networkfailure" | "network_fail" | "failure" => {
+            &["NetworkFailure", "NetworkFail", "Failure"]
+        }
+        "duplicate" => &["Duplicate"],
+        _ => {
+            return Err(format!(
+                "unknown platform event kind {kind}; expected timeout, cancel, retry, network_failure or duplicate"
+            ));
+        }
+    };
+    Ok(aliases)
+}
+
+fn platform_event_json(kind: &str) -> Result<(String, JVal), String> {
+    let aliases = platform_event_aliases(kind)?;
+    let descriptor = desc_of(EVENT_DESC);
+    if descriptor.kind != 5 {
+        return Err("service event must be an enum to accept platform events".into());
+    }
+    for (tag, name) in descriptor.variant_names.iter().enumerate() {
+        if aliases.contains(name) {
+            let payload = descriptor.variants.get(tag).copied().unwrap_or(&[]);
+            if !payload.is_empty() {
+                return Err(format!(
+                    "platform event variant {name} must not have payload fields"
+                ));
+            }
+            let event = obj(vec![(*name, JVal::Arr(Vec::new()))]);
+            return Ok(((*name).to_string(), event));
+        }
+    }
+    Err(format!(
+        "service event enum does not declare platform variant for {kind} (declared: {})",
+        descriptor.variant_names.join(", ")
+    ))
+}
+
+fn declared_platform_events() -> Vec<JVal> {
+    let descriptor = desc_of(EVENT_DESC);
+    let mut names = Vec::new();
+    if descriptor.kind == 5 {
+        for (tag, name) in descriptor.variant_names.iter().enumerate() {
+            let payload = descriptor.variants.get(tag).copied().unwrap_or(&[]);
+            if payload.is_empty() {
+                for kind in ["timeout", "cancel", "retry", "network_failure", "duplicate"] {
+                    if let Ok(aliases) = platform_event_aliases(kind)
+                        && aliases.contains(name)
+                        && !names.iter().any(|existing| existing == name)
+                    {
+                        names.push((*name).to_string());
+                    }
+                }
+            }
+        }
+    }
+    names.into_iter().map(JVal::Str).collect()
+}
+
+fn schedule_platform_event(backend: &Backend, body: &JVal) -> (u16, JVal) {
+    let Some(key_json) = jget(body, "key") else {
+        return (400, error_json("request is missing key"));
+    };
+    if let Err(error) = validate_json(KEY_DESC, key_json) {
+        return (400, error_json(format!("invalid key: {error}")));
+    }
+    if let Err(error) = canonical_key(key_json) {
+        return (400, error_json(error));
+    }
+    let Some(kind) = jstr(body, "kind") else {
+        return (400, error_json("request is missing kind"));
+    };
+    let (variant, event) = match platform_event_json(kind) {
+        Ok(value) => value,
+        Err(error) => return (400, error_json(error)),
+    };
+    let delay_ms = match jget(body, "delay_ms") {
+        None | Some(JVal::Null) => 0u64,
+        Some(JVal::Num(text)) => match text.parse::<u64>() {
+            Ok(value) if value <= 86_400_000 => value,
+            _ => return (400, error_json("delay_ms must be between 0 and 86400000")),
+        },
+        _ => return (400, error_json("delay_ms must be an integer")),
+    };
+    let op_id = match jget(body, "op_id") {
+        None | Some(JVal::Null) => format!(
+            "platform-{}-{}",
+            variant.to_ascii_lowercase(),
+            now_suffix()
+        ),
+        Some(JVal::Str(text)) if !text.is_empty() && text.len() <= 256 => text.clone(),
+        _ => return (400, error_json("op_id must be a non-empty string up to 256 bytes")),
+    };
+    let invoke_body = obj(vec![
+        ("key", key_json.clone()),
+        ("op_id", JVal::Str(op_id.clone())),
+        ("event", event),
+    ]);
+    if delay_ms == 0 {
+        return backend_invoke(backend, &invoke_body);
+    }
+    let backend = backend.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(delay_ms));
+        let (status, response) = backend_invoke(&backend, &invoke_body);
+        if status >= 500 {
+            eprintln!(
+                "platform timer failed ({status}): {}",
+                json_stringify(&response)
+            );
+        }
+    });
+    (
+        202,
+        obj(vec![
+            ("status", JVal::Str("scheduled".into())),
+            ("kind", JVal::Str(variant)),
+            ("delay_ms", JVal::Num(delay_ms.to_string())),
+            ("op_id", JVal::Str(op_id)),
+        ]),
+    )
 }
 
 // Returns (http status, body, whether the store changed and must be saved).
@@ -683,7 +867,7 @@ fn api_invoke(store: &mut Store, body: &JVal) -> (u16, JVal, bool) {
         }
         let seq = candidate.next_effect;
         candidate.next_effect += 1;
-        let effect_id = format!("effect-{seq}");
+        let effect_id = format!("effect-{SERVICE_NAME}-{key}-{seq}");
         candidate.outbox.push(OutboxEntry {
             id: effect_id.clone(),
             key: key.clone(),
@@ -824,7 +1008,7 @@ fn read_http_request(stream: &mut TcpStream) -> Result<(String, String, Vec<u8>)
     Ok((method, target, body))
 }
 
-fn handle_http(stream: &mut TcpStream, store_path: &Path) {
+fn handle_http(stream: &mut TcpStream, backend: &Backend) {
     let (method, target, body) = match read_http_request(stream) {
         Ok(request) => request,
         Err(error) => {
@@ -843,15 +1027,16 @@ fn handle_http(stream: &mut TcpStream, store_path: &Path) {
                 ("ok", JVal::Bool(true)),
                 ("service", JVal::Str(SERVICE_NAME.into())),
                 ("handler", JVal::Str(SERVICE_HANDLER.into())),
+                ("platform_events", JVal::Arr(declared_platform_events())),
             ]),
         ),
-        ("GET", "/stats") => match read_store(store_path, |store| store.stats_json()) {
+        ("GET", "/stats") => match backend_stats(backend) {
             Ok(value) => (200, value),
             Err(error) => (500, error_json(error)),
         },
         ("GET", "/events") => {
             let pending_only = query.is_some_and(|q| q.split('&').any(|part| part == "pending=1"));
-            match read_store(store_path, |store| events_json(store, pending_only)) {
+            match backend_events(backend, pending_only) {
                 Ok(value) => (200, value),
                 Err(error) => (500, error_json(error)),
             }
@@ -866,9 +1051,7 @@ fn handle_http(stream: &mut TcpStream, store_path: &Path) {
                 return;
             };
             match key_json_from_path(encoded) {
-                Ok((key, key_json)) => match read_store(store_path, |store| {
-                    public_state(store, key_json, &key)
-                }) {
+                Ok((key, key_json)) => match backend_state(backend, &key, key_json) {
                     Ok(value) => (200, value),
                     Err(error) => (500, error_json(error)),
                 },
@@ -881,9 +1064,7 @@ fn handle_http(stream: &mut TcpStream, store_path: &Path) {
                 (400, error_json("missing key"))
             } else {
                 match key_json_from_path(encoded) {
-                    Ok((key, key_json)) => match read_store(store_path, |store| {
-                        public_state(store, key_json, &key)
-                    }) {
+                    Ok((key, key_json)) => match backend_state(backend, &key, key_json) {
                         Ok(value) => (200, value),
                         Err(error) => (500, error_json(error)),
                     },
@@ -891,7 +1072,7 @@ fn handle_http(stream: &mut TcpStream, store_path: &Path) {
                 }
             }
         }
-        ("POST", "/invoke") => {
+        ("POST", "/invoke" | "/platform") => {
             let parsed = match JParser::new(&String::from_utf8_lossy(&body)).parse() {
                 Ok(value) => value,
                 Err(error) => {
@@ -899,15 +1080,13 @@ fn handle_http(stream: &mut TcpStream, store_path: &Path) {
                     return;
                 }
             };
-            match update_store(store_path, |store| {
-                let (status, response, save) = api_invoke(store, &parsed);
-                ((status, response), save)
-            }) {
-                Ok(value) => value,
-                Err(error) => (500, error_json(error)),
+            if path == "/platform" {
+                schedule_platform_event(backend, &parsed)
+            } else {
+                backend_invoke(backend, &parsed)
             }
         }
-        (_, "/health" | "/stats" | "/events" | "/state" | "/invoke") => {
+        (_, "/health" | "/stats" | "/events" | "/state" | "/invoke" | "/platform") => {
             (405, error_json("method not allowed"))
         }
         _ => (404, error_json("not found")),
@@ -915,7 +1094,7 @@ fn handle_http(stream: &mut TcpStream, store_path: &Path) {
     let _ = http_respond(stream, status, &response);
 }
 
-fn serve_api(addr: &str, store_path: &Path) -> Result<(), String> {
+fn serve_api(addr: &str, backend: Backend) -> Result<(), String> {
     let listener = TcpListener::bind(addr)
         .map_err(|error| format!("cannot bind service address {addr}: {error}"))?;
     let actual = listener
@@ -931,11 +1110,11 @@ fn serve_api(addr: &str, store_path: &Path) -> Result<(), String> {
                 continue;
             }
         };
-        let store_path = store_path.to_path_buf();
+        let backend = backend.clone();
         std::thread::spawn(move || {
             let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
             let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
-            handle_http(&mut stream, &store_path);
+            handle_http(&mut stream, &backend);
         });
     }
     Ok(())
@@ -1003,6 +1182,13 @@ fn deliver_http(url: &str, payload: &JVal) -> Result<(), String> {
 fn deliver_payload(sink: &str, payload: &JVal) -> Result<(), String> {
     if sink.starts_with("http://") {
         deliver_http(sink, payload)
+    } else if let Some(topic) = sink.strip_prefix("kafka://") {
+        let topic = if topic.is_empty() {
+            kafka_topic()
+        } else {
+            topic.to_string()
+        };
+        kafka_deliver(&topic, payload)
     } else {
         deliver_file(sink, payload)
     }
@@ -1043,18 +1229,23 @@ fn publish_once(store_path: &Path, sink: &str) -> Result<usize, String> {
             }
             ((), true)
         })?;
+        eprintln!("publisher: delivered {} key={}", entry.id, entry.key);
         delivered += 1;
     }
     Ok(delivered)
 }
 
-fn run_publisher(store_path: &Path, args: &[String]) -> Result<(), String> {
+fn run_publisher(backend: Backend, args: &[String]) -> Result<(), String> {
     let sink = std::env::var("AXIOM_EFFECT_SINK")
         .unwrap_or_else(|_| "axiom-effects.jsonl".to_string());
     let once = args.iter().any(|arg| arg == "--once")
         || std::env::var_os("AXIOM_PUBLISHER_ONCE").is_some();
     loop {
-        match publish_once(store_path, &sink) {
+        let result = match &backend {
+            Backend::File(store_path) => publish_once(store_path, &sink),
+            Backend::Postgres(pg) => pg_publish_once(pg, &sink),
+        };
+        match result {
             Ok(delivered) if once => {
                 println!(
                     "published {}",
@@ -1084,7 +1275,7 @@ impl JsonText for JVal {
     }
 }
 
-fn run_consumer(store_path: &Path) -> Result<(), String> {
+fn run_consumer(backend: Backend) -> Result<(), String> {
     let stdin = std::io::stdin();
     let mut reader = std::io::BufReader::new(stdin.lock());
     let mut line = String::new();
@@ -1103,11 +1294,7 @@ fn run_consumer(store_path: &Path) -> Result<(), String> {
         let envelope = JParser::new(trimmed)
             .parse()
             .map_err(|error| format!("invalid event envelope: {error}"))?;
-        let (status, response) = update_store(store_path, |store| {
-            let (status, response, save) = api_invoke(store, &envelope);
-            ((status, response), save)
-        })
-        .unwrap_or_else(|error| (500, error_json(error)));
+        let (status, response) = backend_invoke(&backend, &envelope);
         println!("{}", json_stringify(&response));
         let _ = std::io::stdout().flush();
         if status >= 500 {
@@ -1119,17 +1306,21 @@ fn run_consumer(store_path: &Path) -> Result<(), String> {
 fn service_main() -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mode = args.first().map(String::as_str).unwrap_or("api");
-    let store_path = PathBuf::from(
-        std::env::var("AXIOM_SERVICE_DATA").unwrap_or_else(|_| "axiom-service-state.json".into()),
-    );
+    let backend = backend_from_env()?;
     match mode {
         "api" => {
             let addr = std::env::var("AXIOM_SERVICE_ADDR")
                 .unwrap_or_else(|_| "127.0.0.1:8080".into());
-            serve_api(&addr, &store_path)
+            serve_api(&addr, backend)
         }
-        "publisher" => run_publisher(&store_path, &args[1..]),
-        "consumer" => run_consumer(&store_path),
+        "publisher" => run_publisher(backend, &args[1..]),
+        "consumer" => {
+            if args.iter().any(|arg| arg == "--kafka") {
+                run_kafka_consumer(backend)
+            } else {
+                run_consumer(backend)
+            }
+        }
         other => Err(format!(
             "usage: service <api|publisher|consumer> (got {other})"
         )),

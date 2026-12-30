@@ -3155,7 +3155,7 @@ pub(super) fn compile(
             .join(", ");
         let source = if let Some(service) = &meta.service {
             format!(
-                "const SERVICE_NAME: &str = {:?};\nconst SERVICE_HANDLER: &str = {:?};\nconst KEY_DESC: u32 = {};\nconst STATE_DESC: u32 = {};\nconst EVENT_DESC: u32 = {};\nconst TRANSITION_DESC: u32 = {};\nconst EFFECTS_DESC: u32 = {};\nconst EFFECT_DESC: u32 = {};\nconst STATE_FIELD: usize = {};\nconst EFFECTS_FIELD: usize = {};\nconst TEXT_LITERALS: &[&str] = &[{literals}];\n{}\n{}\n{}",
+                "const SERVICE_NAME: &str = {:?};\nconst SERVICE_HANDLER: &str = {:?};\nconst KEY_DESC: u32 = {};\nconst STATE_DESC: u32 = {};\nconst EVENT_DESC: u32 = {};\nconst TRANSITION_DESC: u32 = {};\nconst EFFECTS_DESC: u32 = {};\nconst EFFECT_DESC: u32 = {};\nconst STATE_FIELD: usize = {};\nconst EFFECTS_FIELD: usize = {};\nconst TEXT_LITERALS: &[&str] = &[{literals}];\n{}\n{}\n{}\n{}\n{}",
                 service.name,
                 service.handler,
                 service.key_desc,
@@ -3168,6 +3168,8 @@ pub(super) fn compile(
                 service.effects_field,
                 meta.desc_source,
                 include_str!("runtime_main.rs"),
+                include_str!("service_pg.rs"),
+                include_str!("service_kafka.rs"),
                 include_str!("service_runtime.rs")
             )
         } else {

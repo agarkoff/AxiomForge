@@ -1918,6 +1918,7 @@ pub extern "C" fn axiom_loop_exit_commit() -> u64 {
         m.override_target = None;
         m.clear_arena(frame.a);
         m.clear_arena(frame.b);
+        m.arenas.truncate(frame.a);
     });
     0
 }
@@ -1943,11 +1944,14 @@ pub extern "C" fn axiom_return_escape(desc_id: u64, value: u64, depth: u64) -> u
     };
     with_arena(|m| {
         m.override_target = None;
+        let mut truncate_to = m.arenas.len();
         for _ in 0..depth {
             let frame = m.frames.pop().unwrap_or_else(|| fault("loop stack underflow"));
             m.clear_arena(frame.a);
             m.clear_arena(frame.b);
+            truncate_to = truncate_to.min(frame.a);
         }
+        m.arenas.truncate(truncate_to);
     });
     copy
 }

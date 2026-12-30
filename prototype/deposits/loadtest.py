@@ -1,9 +1,9 @@
-"""Concurrent end-to-end test of the platform-hidden concurrency and delivery.
+"""Concurrent end-to-end test of the 6b.1 service binaries.
 
-Clients never send versions, expected versions or retry on conflicts: the
-AxiomForge program has no optimistic locking and no outbox. The platform
-serializes commands, makes idempotency keys safe and delivers declared Effects
-through Kafka; this test verifies the observable guarantees under concurrency.
+The deposit aggregate and its projection are compiled AxiomForge services.
+The support library owns PostgreSQL storage, idempotency, the transactional
+outbox, Kafka delivery and duplicate suppression. Clients never send versions
+or retries on conflicts: the verified handlers only describe the domain.
 """
 from __future__ import annotations
 
@@ -21,11 +21,6 @@ from kafka import KafkaProducer
 KAFKA_BOOTSTRAP = os.environ.get("KAFKA_BOOTSTRAP", "kafka:9092")
 KAFKA_TOPIC = os.environ.get("KAFKA_TOPIC", "deposit.events")
 
-
-def payload_json(payload: dict) -> str:
-    return json.dumps(payload, sort_keys=True, separators=(",", ":"))
-
-
 API_URLS = [
     url.strip().rstrip("/")
     for url in os.environ.get(
@@ -34,10 +29,11 @@ API_URLS = [
     ).split(",")
     if url.strip()
 ]
+PROJECTION_API = os.environ.get("PROJECTION_API_URL", "http://localhost:28084").rstrip("/")
 
 
 class Report:
-    def __init__(self):
+    def __init__(self) -> None:
         self.failures: list[str] = []
 
     def check(self, condition: bool, message: str, details: str = "") -> None:
@@ -67,27 +63,65 @@ def request_json(api: str, method: str, path: str, body: dict | None = None, tim
         return err.code, parsed
 
 
-def wait_for_apis(timeout=90):
+def wait_for_apis(timeout=90) -> None:
     deadline = time.time() + timeout
+    urls = API_URLS + [PROJECTION_API]
     while time.time() < deadline:
-        ok = []
-        for api in API_URLS:
+        ready = []
+        for url in urls:
             try:
-                code, _ = request_json(api, "GET", "/health", timeout=3)
-                ok.append(code == 200)
+                code, _ = request_json(url, "GET", "/health", timeout=3)
+                ready.append(code == 200)
             except Exception:  # noqa: BLE001
-                ok.append(False)
-        if all(ok):
+                ready.append(False)
+        if all(ready):
             return
         time.sleep(0.5)
-    raise RuntimeError(f"APIs are not ready: {API_URLS}")
+    raise RuntimeError(f"APIs are not ready: {urls}")
 
 
-def get_stats(api=None):
-    code, body = request_json(api or API_URLS[0], "GET", "/stats")
+def invoke(api: str, key: int, event: dict, op_id: str | None = None):
+    body: dict = {"key": key, "event": event}
+    if op_id is not None:
+        body["op_id"] = op_id
+    return request_json(api, "POST", "/invoke", body)
+
+
+def get_state(api: str, key: int):
+    code, body = request_json(api, "GET", f"/state/{key}")
+    if code != 200:
+        raise RuntimeError(f"state failed: {code} {body}")
+    return body.get("state")
+
+
+def get_stats(api: str):
+    code, body = request_json(api, "GET", "/stats")
     if code != 200:
         raise RuntimeError(f"stats failed: {code} {body}")
     return body
+
+
+def get_events(api: str):
+    code, body = request_json(api, "GET", "/events")
+    if code != 200:
+        raise RuntimeError(f"events failed: {code} {body}")
+    return body.get("events", [])
+
+
+def effect_name_and_args(response: dict) -> tuple[str, list]:
+    effects = response.get("effects") or []
+    if not effects:
+        return "", []
+    item = effects[0]
+    if not isinstance(item, dict) or len(item) != 1:
+        return "", []
+    name, args = next(iter(item.items()))
+    return name, args if isinstance(args, list) else []
+
+
+def is_rejection(body: dict, reason: str) -> bool:
+    reply = body.get("reply") or {}
+    return reply.get("body") == reason and not body.get("effect_ids")
 
 
 def wait_for_drain(timeout=90):
@@ -95,100 +129,101 @@ def wait_for_drain(timeout=90):
     last = None
     while time.time() < deadline:
         try:
-            s = get_stats(API_URLS[0])
-            last = s
+            source = get_stats(API_URLS[0])
+            projection = get_stats(PROJECTION_API)
+            last = (source, projection)
             if (
-                s["effects_pending"] == 0
-                and s["processed_events"] == s["effects_sent"]
-                and s["consumer_processed"] == s["effects_sent"]
-                and s["projection_mismatches"] == 0
-                and s["sequence_effect_mismatches"] == 0
-                and s["contiguous_sequence_mismatches"] == 0
+                source["effects_pending"] == 0
+                and projection["consumer_processed"] >= source["effects_sent"]
             ):
-                return s
+                return source, projection
         except Exception as exc:  # noqa: BLE001
             last = repr(exc)
-        time.sleep(0.5)
+        time.sleep(0.3)
     raise RuntimeError(f"effects/projection did not drain: {last}")
 
 
-def post_op(api, deposit_id, kind, op_id, amount=None):
-    body = {"op_id": op_id, "kind": kind}
-    if amount is not None:
-        body["amount"] = amount
-    return request_json(api, "POST", f"/deposits/{deposit_id}/ops", body)
+def wait_for_projection(keys: list[int], timeout=60) -> None:
+    deadline = time.time() + timeout
+    last = None
+    while time.time() < deadline:
+        try:
+            mismatches = {}
+            for key in keys:
+                source_state = get_state(API_URLS[0], key)
+                projected_state = get_state(PROJECTION_API, key)
+                if source_state != projected_state:
+                    mismatches[key] = (source_state, projected_state)
+            last = mismatches
+            if not mismatches:
+                return
+        except Exception as exc:  # noqa: BLE001
+            last = repr(exc)
+        time.sleep(0.2)
+    raise RuntimeError(f"projection did not converge: {last}")
 
 
-def open_deposit(api, owner, amount, op_id):
-    return request_json(
-        api,
-        "POST",
-        "/deposits",
-        {"owner": owner, "amount": amount, "op_id": op_id},
-    )
-
-
-def get_deposit(api, deposit_id):
-    code, body = request_json(api, "GET", f"/deposits/{deposit_id}")
-    if code != 200:
-        raise RuntimeError(f"get deposit failed: {code} {body}")
-    return body["deposit"]
-
-
-def main():
+def main() -> None:
     report = Report()
     run_id = uuid.uuid4().hex[:10]
+    seed = uuid.uuid4().int % 1_000_000_000 + 10_000
+    key_a = seed
+    key_b = seed + 1
     wait_for_apis()
 
-    # Make sure earlier runs are fully propagated too.
-    initial = get_stats(API_URLS[0])
-    if (
-        initial["effects_pending"] > 0
-        or initial["processed_events"] != initial["effects_sent"]
-    ):
-        wait_for_drain()
-    print(f"run={run_id} apis={API_URLS}", flush=True)
+    # Let earlier runs finish before capturing the baseline stats.
+    before_source, _ = wait_for_drain()
+    before_projection = get_stats(PROJECTION_API)
+    print(f"run={run_id} keys=({key_a},{key_b}) apis={API_URLS}", flush=True)
 
-    # 1. Open a deposit through the verified domain program.
-    code, opened = open_deposit(API_URLS[0], 42, 1000, f"{run_id}-open-a")
-    report.check(code == 201, "open deposit returns 201", f"code={code} body={opened}")
-    deposit_a = opened["deposit"]["id"]
+    # 1. Open a deposit through the verified domain handler.
+    code, opened = invoke(
+        API_URLS[0], key_a, {"Open": [42, 1000]}, f"{run_id}-open-a"
+    )
+    state_a = opened.get("state") or {}
     report.check(
-        opened["deposit"] == {"id": deposit_a, "owner": 42, "balance": 1000, "status": 0}
-        and set(opened["deposit"].keys()) == {"id", "owner", "balance", "status"}
-        and opened["effect"]["event_type"] == "DEPOSIT_OPENED",
-        "program state has no version or lock fields; Effect is DEPOSIT_OPENED",
-        f"deposit={opened['deposit']} effect={opened['effect']}",
+        code == 200
+        and opened.get("status") == "applied"
+        and state_a == {"owner": 42, "balance": 1000, "status": 0}
+        and "version" not in state_a
+        and effect_name_and_args(opened) == ("Opened", [42, 1000]),
+        "open deposit: verified handler state has no version/lock fields and emits Opened",
+        f"code={code} body={opened}",
     )
 
     # 2. 24 concurrent withdrawals, with no version, lock or retry in clients.
     with ThreadPoolExecutor(max_workers=24) as pool:
         futures = [
             pool.submit(
-                post_op,
+                invoke,
                 API_URLS[i % len(API_URLS)],
-                deposit_a,
-                "withdraw",
+                key_a,
+                {"Withdraw": [10]},
                 f"{run_id}-withdraw-{i}",
-                10,
             )
             for i in range(24)
         ]
         results = [f.result() for f in futures]
-    ok_count = sum(1 for code, _ in results if code == 200)
+    ok_count = sum(
+        1
+        for code, body in results
+        if code == 200
+        and body.get("status") == "applied"
+        and effect_name_and_args(body) == ("Withdrawn", [42, 10])
+    )
     report.check(
         ok_count == 24,
         "24 concurrent withdrawals all apply without client retries or versions",
-        f"200={ok_count}",
+        f"applied={ok_count}",
     )
-    state = get_deposit(API_URLS[0], deposit_a)
+    state = get_state(API_URLS[0], key_a)
     report.check(
-        state["balance"] == 760 and state["status"] == 0,
+        state == {"owner": 42, "balance": 760, "status": 0},
         "no lost updates after concurrent withdrawals",
         str(state),
     )
 
-    # 3. 60 concurrent mixed operations; platform serializes them transparently.
+    # 3. 60 concurrent mixed operations; the library serializes them.
     ops = []
     expected_delta = 0
     for i in range(60):
@@ -196,28 +231,29 @@ def main():
             kind = "topup"
             amount = 5 + (i % 7)
             expected_delta += amount
+            event = {"TopUp": [amount]}
         else:
             kind = "withdraw"
             amount = 1 + (i % 5)
             expected_delta -= amount
-        ops.append((i, kind, amount, f"{run_id}-mix-{i}"))
+            event = {"Withdraw": [amount]}
+        ops.append((i, kind, amount, f"{run_id}-mix-{i}", event))
 
-    def run_op(index, kind, amount, op_id):
-        return post_op(API_URLS[index % len(API_URLS)], deposit_a, kind, op_id, amount)
+    def run_op(item):
+        index, kind, amount, op_id, event = item
+        return invoke(API_URLS[index % len(API_URLS)], key_a, event, op_id)
 
     started = time.time()
     with ThreadPoolExecutor(max_workers=24) as pool:
-        futures = [pool.submit(run_op, *op) for op in ops]
-        mix_results = [f.result() for f in futures]
+        mix_results = list(pool.map(run_op, ops))
     elapsed = time.time() - started
-    mix_ok = sum(1 for code, _ in mix_results if code == 200)
+    mix_ok = sum(1 for code, body in mix_results if code == 200 and body.get("status") == "applied")
     expected_balance = 760 + expected_delta
-    state = get_deposit(API_URLS[0], deposit_a)
+    state = get_state(API_URLS[0], key_a)
     report.check(
         mix_ok == 60 and state["balance"] == expected_balance,
         "60 concurrent mixed commands equal serialized history",
-        f"ok={mix_ok} balance={state['balance']} expected={expected_balance} "
-        f"elapsed={elapsed:.2f}s",
+        f"ok={mix_ok} balance={state['balance']} expected={expected_balance} elapsed={elapsed:.2f}s",
     )
 
     # 4. Same idempotency key sent concurrently from many replicas.
@@ -226,27 +262,33 @@ def main():
     with ThreadPoolExecutor(max_workers=16) as pool:
         futures = [
             pool.submit(
-                post_op,
+                invoke,
                 API_URLS[i % len(API_URLS)],
-                deposit_a,
-                "topup",
+                key_a,
+                {"TopUp": [7]},
                 dup_op_id,
-                7,
             )
             for i in range(16)
         ]
         dup_results = [f.result() for f in futures]
     dup_codes = [code for code, _ in dup_results]
-    dup_balances = {(body.get("deposit") or {}).get("balance") for _, body in dup_results}
-    dup_effects = {(body.get("effect") or {}).get("event_id") for _, body in dup_results}
+    dup_balances = {(body.get("state") or {}).get("balance") for _, body in dup_results}
+    dup_effect_ids = {
+        tuple(body.get("effect_ids") or []) for _, body in dup_results
+    }
+    applied_dup = sum(1 for _, body in dup_results if body.get("status") == "applied")
+    replayed_dup = sum(1 for _, body in dup_results if body.get("status") == "replayed")
     report.check(
         all(code == 200 for code in dup_codes)
+        and applied_dup == 1
+        and replayed_dup == 15
         and dup_balances == {balance_before_dup + 7}
-        and len(dup_effects) == 1,
+        and len(dup_effect_ids) == 1,
         "duplicate op_id burst applies once and returns the same response",
-        f"codes={sorted(set(dup_codes))} balances={dup_balances} effects={dup_effects}",
+        f"codes={sorted(set(dup_codes))} applied={applied_dup} replayed={replayed_dup} "
+        f"balances={dup_balances} effect_ids={dup_effect_ids}",
     )
-    state = get_deposit(API_URLS[0], deposit_a)
+    state = get_state(API_URLS[0], key_a)
     report.check(
         state["balance"] == balance_before_dup + 7,
         "duplicate burst changed balance exactly once",
@@ -254,122 +296,126 @@ def main():
     )
 
     # 5. Double-spend race: 20 concurrent withdrawals of 100 from a 150 deposit.
-    code, opened_b = open_deposit(API_URLS[1], 77, 150, f"{run_id}-open-b")
-    report.check(code == 201, "second deposit opens for double-spend test", f"code={code}")
-    deposit_b = opened_b["deposit"]["id"]
+    code, opened_b = invoke(
+        API_URLS[1], key_b, {"Open": [77, 150]}, f"{run_id}-open-b"
+    )
+    report.check(
+        code == 200
+        and opened_b.get("status") == "applied"
+        and (opened_b.get("state") or {}).get("balance") == 150,
+        "second deposit opens for double-spend test",
+        f"code={code} body={opened_b}",
+    )
     with ThreadPoolExecutor(max_workers=20) as pool:
         futures = [
             pool.submit(
-                post_op,
+                invoke,
                 API_URLS[i % len(API_URLS)],
-                deposit_b,
-                "withdraw",
+                key_b,
+                {"Withdraw": [100]},
                 f"{run_id}-spend-{i}",
-                100,
             )
             for i in range(20)
         ]
         spend_results = [f.result() for f in futures]
-    spend_ok = sum(1 for code, _ in spend_results if code == 200)
-    spend_rejected = sum(
+    spend_ok = sum(
         1
         for code, body in spend_results
-        if code == 422
-        and body.get("error") == "rejected"
-        and body.get("reason_code") == 2
+        if code == 200
+        and body.get("status") == "applied"
+        and effect_name_and_args(body) == ("Withdrawn", [77, 100])
     )
-    state_b = get_deposit(API_URLS[0], deposit_b)
+    spend_rejected = sum(
+        1 for code, body in spend_results if code == 200 and is_rejection(body, "insufficient_funds")
+    )
+    state_b = get_state(API_URLS[0], key_b)
     report.check(
-        spend_ok == 1 and spend_rejected == 19 and state_b["balance"] == 50,
+        spend_ok == 1 and spend_rejected == 19 and state_b == {"owner": 77, "balance": 50, "status": 0},
         "concurrent withdrawals cannot double-spend the balance",
-        f"200={spend_ok} rejected_insufficient={spend_rejected} state={state_b}",
+        f"ok={spend_ok} rejected_insufficient={spend_rejected} state={state_b}",
     )
 
     # 6. Close withdraws remaining balance; domain rejection works afterwards.
-    current = get_deposit(API_URLS[0], deposit_a)
-    code, closed = post_op(
-        API_URLS[1],
-        deposit_a,
-        "close",
-        f"{run_id}-close",
-    )
+    current = get_state(API_URLS[0], key_a)
+    code, closed = invoke(API_URLS[1], key_a, {"Close": []}, f"{run_id}-close")
     report.check(
         code == 200
-        and closed["deposit"]["status"] == 1
-        and closed["deposit"]["balance"] == 0
-        and closed["effect"]["event_type"] == "DEPOSIT_CLOSED"
-        and closed["effect"]["amount"] == current["balance"],
-        "close produces CLOSED effect and zero balance",
+        and (closed.get("state") or {}).get("status") == 1
+        and (closed.get("state") or {}).get("balance") == 0
+        and effect_name_and_args(closed) == ("Closed", [42, current["balance"]]),
+        "close produces Closed effect and zero balance",
         f"code={code} body={closed}",
     )
-    code, rejected = post_op(
-        API_URLS[2],
-        deposit_a,
-        "topup",
-        f"{run_id}-after-close",
-        5,
+    code, rejected = invoke(
+        API_URLS[2], key_a, {"TopUp": [5]}, f"{run_id}-after-close"
     )
     report.check(
-        code == 422
-        and rejected.get("error") == "rejected"
-        and rejected.get("reason_code") == 1,
+        code == 200 and is_rejection(rejected, "deposit_closed"),
         "operation after close is rejected by the verified program",
         f"code={code} body={rejected}",
     )
 
-    # 7. Platform effect log drains to Kafka; consumer projection matches state.
-    stats = wait_for_drain()
+    # 7. Platform effect log drains through Kafka; the verified projection matches.
+    source_stats, projection_stats = wait_for_drain()
+    wait_for_projection([key_a, key_b])
     report.check(
-        stats["effects_pending"] == 0
-        and stats["processed_events"] == stats["effects_sent"]
-        and stats["projection_mismatches"] == 0,
-        "declared Effects reach Kafka and projection equals source deposits",
-        f"effects={stats['effects_total']} sent={stats['effects_sent']} "
-        f"processed={stats['processed_events']} mismatches={stats['projection_mismatches']}",
+        source_stats["effects_pending"] == 0
+        and projection_stats["consumer_processed"] > before_projection["consumer_processed"],
+        "declared Effects reach Kafka and the verified projection converges",
+        f"effects={source_stats['effects_total']} sent={source_stats['effects_sent']} "
+        f"projected={projection_stats['consumer_processed']}",
     )
 
-    # 8. Per-deposit event stream is contiguous and independently replayable.
-    code, events_body = request_json(API_URLS[0], "GET", f"/deposits/{deposit_a}/events")
-    events = events_body.get("events", [])
+    # 8. Per-deposit event stream is unique, ordered and independently replayable.
+    events = [e for e in get_events(API_URLS[0]) if str(e.get("key")) == str(key_a)]
     sequences = [e["sequence"] for e in events]
-    event_ids = [e["event_id"] for e in events]
+    event_ids = [e["id"] for e in events]
     expected_effects_a = 1 + 24 + 60 + 1 + 1
-    report.check(
-        code == 200
-        and len(events) == expected_effects_a
-        and sequences == list(range(1, expected_effects_a + 1))
-        and len(set(event_ids)) == len(event_ids)
-        and all(e["sent"] for e in events),
-        "one unique delivered event per applied domain transition",
-        f"events={len(events)} expected={expected_effects_a}",
-    )
     replay_balance = 0
     replay_status = 0
     replay_ok = True
     for event in events:
-        etype = event["event_type"]
-        amount = event["amount"]
-        if etype == "DEPOSIT_OPENED":
-            replay_balance = amount
+        name, args = effect_name_and_args({"effects": [event["effect"]]})
+        if name == "Opened":
+            replay_ok = replay_ok and args[0] == 42
+            replay_balance = args[1]
             replay_status = 0
-        elif etype == "DEPOSIT_TOPPED_UP":
-            replay_balance += amount
-        elif etype == "DEPOSIT_WITHDRAWN":
-            replay_balance -= amount
-        elif etype == "DEPOSIT_CLOSED":
-            replay_ok = replay_ok and amount == replay_balance
+        elif name == "ToppedUp":
+            replay_ok = replay_ok and args[0] == 42
+            replay_balance += args[1]
+        elif name == "Withdrawn":
+            replay_ok = replay_ok and args[0] == 42
+            replay_balance -= args[1]
+        elif name == "Closed":
+            replay_ok = replay_ok and args[0] == 42 and args[1] == replay_balance
             replay_balance = 0
             replay_status = 1
-        replay_ok = replay_ok and replay_balance == event["payload"]["balance"]
+        else:
+            replay_ok = False
+    source_state_a = get_state(API_URLS[0], key_a)
     report.check(
-        replay_ok and replay_balance == 0 and replay_status == 1,
-        "event stream replays to the same final deposit state",
-        f"replay_balance={replay_balance} replay_status={replay_status}",
+        len(events) == expected_effects_a
+        and sequences == sorted(set(sequences))
+        and len(set(event_ids)) == len(event_ids)
+        and all(e["sent"] for e in events)
+        and replay_ok
+        and replay_balance == source_state_a["balance"]
+        and replay_status == source_state_a["status"],
+        "one unique delivered event per applied domain transition; stream replays to state",
+        f"events={len(events)} expected={expected_effects_a} replay_balance={replay_balance} "
+        f"replay_status={replay_status} state={source_state_a}",
     )
 
-    # 9. At-least-once delivery: replay a Kafka message; platform deduplicates.
-    before = get_stats(API_URLS[0])
+    # 9. At-least-once delivery: replay a Kafka envelope; the platform deduplicates.
+    p_before = get_stats(PROJECTION_API)
+    state_before = get_state(PROJECTION_API, key_a)
     original = events[0]
+    envelope = {
+        "effect_id": original["id"],
+        "key": str(key_a),
+        "sequence": original["sequence"],
+        "effect": original["effect"],
+    }
     producer = KafkaProducer(
         bootstrap_servers=KAFKA_BOOTSTRAP,
         acks="all",
@@ -378,44 +424,48 @@ def main():
     )
     producer.send(
         KAFKA_TOPIC,
-        key=str(original["payload"]["aggregate_id"]),
-        value=payload_json(original["payload"]),
+        key=str(key_a),
+        value=json.dumps(envelope, separators=(",", ":")),
     ).get(timeout=10)
     producer.flush(timeout=5)
     producer.close()
 
-    after = before
+    p_after = p_before
     deadline = time.time() + 30
     while time.time() < deadline:
-        after = get_stats(API_URLS[0])
-        if after["consumer_duplicates"] >= before["consumer_duplicates"] + 1:
+        p_after = get_stats(PROJECTION_API)
+        if p_after["consumer_duplicates"] >= p_before["consumer_duplicates"] + 1:
             break
         time.sleep(0.2)
+    state_after = get_state(PROJECTION_API, key_a)
     report.check(
-        after["consumer_duplicates"] == before["consumer_duplicates"] + 1
-        and after["processed_events"] == before["processed_events"]
-        and after["projection_mismatches"] == 0,
+        p_after["consumer_duplicates"] >= p_before["consumer_duplicates"] + 1
+        and p_after["consumer_processed"] == p_before["consumer_processed"]
+        and p_after["operations"] == p_before["operations"]
+        and state_after == state_before,
         "duplicate Kafka delivery is deduplicated without changing projection",
-        f"duplicates {before['consumer_duplicates']}->{after['consumer_duplicates']} "
-        f"processed {before['processed_events']}->{after['processed_events']}",
+        f"duplicates {p_before['consumer_duplicates']}->{p_after['consumer_duplicates']} "
+        f"processed {p_before['consumer_processed']}->{p_after['consumer_processed']} "
+        f"state_equal={state_after == state_before}",
     )
 
-    final = after
+    final_source = get_stats(API_URLS[0])
     print(
         json.dumps(
             {
                 "run_id": run_id,
-                "deposits": {"a": deposit_a, "b": deposit_b},
-                "stats": {
-                    "deposits": final["deposits"],
-                    "operations": final["operations"],
-                    "effects_total": final["effects_total"],
-                    "effects_sent": final["effects_sent"],
-                    "effects_pending": final["effects_pending"],
-                    "processed_events": final["processed_events"],
-                    "consumer_deliveries": final["consumer_deliveries"],
-                    "consumer_duplicates": final["consumer_duplicates"],
-                    "projection_mismatches": final["projection_mismatches"],
+                "keys": [key_a, key_b],
+                "source_stats": {
+                    "operations": final_source["operations"],
+                    "effects_total": final_source["effects_total"],
+                    "effects_sent": final_source["effects_sent"],
+                    "effects_pending": final_source["effects_pending"],
+                },
+                "projection_stats": {
+                    "operations": p_after["operations"],
+                    "consumer_deliveries": p_after["consumer_deliveries"],
+                    "consumer_duplicates": p_after["consumer_duplicates"],
+                    "consumer_processed": p_after["consumer_processed"],
                 },
             },
             indent=2,

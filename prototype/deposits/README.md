@@ -88,11 +88,12 @@ REJECTED <reason_code>
 
 ## Сервисный бинарник 6b.1 (`service.ax`)
 
-Версия 6b.1 переносит предметную логику в сервисный обработчик
+Срез 6b.1 переносит предметную логику в сервисный обработчик
 `prototype/deposits/service.ax` (состояние с инвариантами, события
-`Open`/`TopUp`/`Withdraw`/`Close`, эффекты и контрактный `handle`). Компиляция
-выпускает один нативный бинарник со статически слинкованной библиотекой
-поддержки, без виртуальной машины и без вызовов `extern proc`:
+`Open`/`TopUp`/`Withdraw`/`Close`, эффекты и контрактный `handle`), а проекцию —
+в `prototype/deposits/projection.ax`. Компиляция выпускает нативные бинарники со
+статически слинкованной библиотекой поддержки, без виртуальной машины и без
+вызовов `extern proc`:
 
 ```powershell
 cargo run -- compile prototype\deposits\service.ax --z3 .tools\bin\z3.exe --out deposit_service.exe
@@ -115,21 +116,48 @@ curl.exe -s http://127.0.0.1:8080/events
 curl.exe -s http://127.0.0.1:8080/stats
 ```
 
-`handle` возвращает `Transition { state, effects }`; эффекты `Opened`/`ToppedUp`/
-`Withdrawn`/`Closed` атомарно попадают в outbox вместе с новым состоянием и
-доставляются ролью `publisher` в файл (`AXIOM_EFFECT_SINK`) или HTTP-приёмник.
-`Reply(Text)` — ответ без записи в outbox. Роль `consumer` читает JSON-конверты
-событий из stdin с той же идемпотентностью по `op_id`. Снимок состояния
-заменяется атомарно; после перезапуска процесса состояние, идемпотентность и
-недоставленные эффекты сохраняются.
+`handle` возвращает `Transition { state, effects }`; эффекты `Opened(owner, amount)`,
+`ToppedUp(owner, amount)`, `Withdrawn(owner, amount)`, `Closed(owner, balance)`
+атомарно попадают в outbox вместе с новым состоянием и доставляются ролью
+`publisher` в файл (`AXIOM_EFFECT_SINK`), HTTP-приёмник или Kafka
+(`kafka://deposit.events`). `Reply(Text)` — ответ без записи в outbox.
+Идентификатор эффекта имеет вид `effect-DepositService-<key>-<seq>`.
 
-Границы первой версии: локальный файловый снимок одного хоста с файловой
-блокировкой для ролей `api`/`publisher`/`consumer`, без
-PostgreSQL/Kafka-адаптеров и координации реплик между хостами; старый стенд
-`platform-rs` с PostgreSQL/Kafka остаётся для сквозного нагрузочного прогона.
-Долг зафиксирован в плане под-срезами 6b.1.1–6b.1.6 (`docs/stage-6.md`, §3а.4б):
-PostgreSQL-хранилище, Kafka-адаптер, проекция на `.ax`, платформенные события,
-перевод loadtest на сервисный бинарник и нагрузочная наблюдаемость.
+Выбор хранилища: `AXIOM_SERVICE_BACKEND=file` (по умолчанию,
+`AXIOM_SERVICE_DATA`) или `AXIOM_SERVICE_BACKEND=postgres` (`DATABASE_URL`,
+`AXIOM_SERVICE_NAMESPACE`). PostgreSQL-backend ведёт агрегаты, идемпотентность
+`operations`, outbox и счётчики в транзакциях с advisory-блокировкой на агрегат,
+поэтому несколько реплик `api`, `publisher` и `consumer` могут работать с одной
+БД. Роль `consumer` читает JSON-конверты из stdin, `consumer --kafka` читает
+топик и дедуплицирует доставки по `effect_id`; `publisher` публикует эффекты
+at-least-once, падение между отправкой и отметкой `SENT` даёт повтор, а не
+потерю.
+
+Проекция вынесена в проверяемый `projection.ax` (`DepositProjection`): её
+consumer читает тот же Kafka-топик, применяет эффекты к `ProjectedDeposit` и
+сходится с состоянием агрегата; обрабатывающая библиотека не содержит имён и
+правил депозита. В compose-source/projection используют разные namespace
+(`deposits_source`/`deposits_projection`).
+
+Платформенные события объявляются в `Event` как `Timeout`, `Cancelled`, `Retry`,
+`NetworkFailure`, `Duplicate` (без полей) и инъецируются через
+`POST /platform` (`{"key": 1, "kind": "timeout", "delay_ms": 100}`); повторная
+Kafka-доставка инъецирует `Duplicate`, если вариант объявлен. `/health`
+показывает список объявленных `platform_events`, `/stats` — счётчики
+`effects_pending`/`effects_sent`, `applied`/`replayed`, `delivery_failures`,
+`consumer_deliveries`/`consumer_duplicates`/`consumer_processed` и метрики арен
+шага.
+
+Сквозной стенд и проверка (PostgreSQL + Kafka + три реплики `api` + publisher +
+projection consumer + projection-api):
+
+```powershell
+docker compose -f prototype\deposits\docker-compose.yml up -d --build
+docker compose -f prototype\deposits\docker-compose.yml --profile tools run --rm loadtest
+```
+
+Успешный прогон печатает `ALL CHECKS PASSED`. Старый `platform-rs` остаётся в
+репозитории как эталон и в новый образ не входит; `schema.sql` нужен только ему.
 
 ## Что делает платформа
 

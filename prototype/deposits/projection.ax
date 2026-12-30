@@ -1,0 +1,82 @@
+// Verified projection handler for the 6b.1 service slice.
+//
+// The projection consumes the domain Effect values published by the deposit
+// aggregate and folds them into a read model. All domain rules for applying
+// events live here, in a checked handler; the support library only routes
+// Kafka messages and deduplicates by event id.
+
+record ProjectedDeposit {
+    owner: Integer,
+    balance: Integer,
+    status: Integer,
+    invariant owner >= 0
+    invariant balance >= 0
+    invariant status >= 0
+    invariant status <= 1
+    invariant status == 1 ==> balance == 0
+}
+
+enum Event {
+    Opened(Integer, Integer),
+    ToppedUp(Integer, Integer),
+    Withdrawn(Integer, Integer),
+    Closed(Integer, Integer)
+}
+
+enum Effect {
+    Ack
+}
+
+record Transition {
+    state: Option<ProjectedDeposit>,
+    effects: List<Effect>
+}
+
+proc project(state: Option<ProjectedDeposit>, event: Event) -> Transition
+    ensure match result.state {
+        Some(d) => d.owner >= 0 and d.balance >= 0 and (d.status == 0 or d.status == 1) and (d.status == 0 or d.balance == 0),
+        None => true
+    }
+{
+    return match event {
+        Opened(owner, amount) => match state {
+            Some(_) => Transition { state: state, effects: list_empty() },
+            None =>
+                if owner < 0 then Transition { state: None, effects: list_empty() }
+                else if amount < 0 then Transition { state: None, effects: list_empty() }
+                else Transition {
+                    state: Some(ProjectedDeposit { owner: owner, balance: amount, status: 0 }),
+                    effects: list_empty()
+                }
+        },
+        ToppedUp(owner, amount) => match state {
+            None => Transition { state: None, effects: list_empty() },
+            Some(d) =>
+                if d.owner == owner and d.status == 0 and amount >= 0 then Transition {
+                    state: Some(ProjectedDeposit { owner: d.owner, balance: d.balance + amount, status: 0 }),
+                    effects: list_empty()
+                } else Transition { state: state, effects: list_empty() }
+        },
+        Withdrawn(owner, amount) => match state {
+            None => Transition { state: None, effects: list_empty() },
+            Some(d) =>
+                if d.owner == owner and d.status == 0 and amount >= 0 and amount <= d.balance then Transition {
+                    state: Some(ProjectedDeposit { owner: d.owner, balance: d.balance - amount, status: 0 }),
+                    effects: list_empty()
+                } else Transition { state: state, effects: list_empty() }
+        },
+        Closed(owner, _amount) => match state {
+            None => Transition { state: None, effects: list_empty() },
+            Some(d) =>
+                if d.owner == owner and d.status == 0 then Transition {
+                    state: Some(ProjectedDeposit { owner: d.owner, balance: 0, status: 1 }),
+                    effects: list_empty()
+                } else Transition { state: state, effects: list_empty() }
+        }
+    };
+}
+
+service DepositProjection {
+    handler: project
+    key: Integer
+}

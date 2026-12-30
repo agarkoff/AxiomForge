@@ -25,10 +25,10 @@ enum Event {
 }
 
 enum Effect {
-    Opened(Integer),
-    ToppedUp(Integer),
-    Withdrawn(Integer),
-    Closed(Integer),
+    Opened(Integer, Integer),
+    ToppedUp(Integer, Integer),
+    Withdrawn(Integer, Integer),
+    Closed(Integer, Integer),
     Reply(Text)
 }
 
@@ -95,7 +95,7 @@ proc handle(state: Option<DepositState>, event: Event) -> Transition
                         effects: list_singleton(Effect::Reply("invalid_amount"))
                     } else Transition {
                         state: Some(DepositState { owner: owner, balance: amount, status: 0 }),
-                        effects: list_singleton(Effect::Opened(amount))
+                        effects: list_singleton(Effect::Opened(owner, amount))
                     }
             },
         TopUp(amount) =>
@@ -113,7 +113,7 @@ proc handle(state: Option<DepositState>, event: Event) -> Transition
                         effects: list_singleton(Effect::Reply("invalid_amount"))
                     } else Transition {
                         state: Some(DepositState { owner: d.owner, balance: d.balance + amount, status: 0 }),
-                        effects: list_singleton(Effect::ToppedUp(amount))
+                        effects: list_singleton(Effect::ToppedUp(d.owner, amount))
                     }
             },
         Withdraw(amount) =>
@@ -134,7 +134,7 @@ proc handle(state: Option<DepositState>, event: Event) -> Transition
                         effects: list_singleton(Effect::Reply("insufficient_funds"))
                     } else Transition {
                         state: Some(DepositState { owner: d.owner, balance: d.balance - amount, status: 0 }),
-                        effects: list_singleton(Effect::Withdrawn(amount))
+                        effects: list_singleton(Effect::Withdrawn(d.owner, amount))
                     }
             },
         Close =>
@@ -149,7 +149,7 @@ proc handle(state: Option<DepositState>, event: Event) -> Transition
                         effects: list_singleton(Effect::Reply("deposit_closed"))
                     } else Transition {
                         state: Some(DepositState { owner: d.owner, balance: 0, status: 1 }),
-                        effects: list_singleton(Effect::Closed(d.balance))
+                        effects: list_singleton(Effect::Closed(d.owner, d.balance))
                     }
             }
     };

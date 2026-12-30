@@ -1,9 +1,9 @@
-# Build AxiomForge on Linux, verify/compile the domain program, and build the
-# native Rust platform runtime (HTTP, PostgreSQL, Kafka).
+# Build AxiomForge on Linux, verify/compile the service and projection
+# handlers, and ship them as native binaries with no VM.
 FROM rust:1.98-bookworm AS builder
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends cmake z3 \
+    && apt-get install -y --no-install-recommends z3 \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /src
@@ -11,29 +11,33 @@ COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
 COPY src ./src
 RUN cargo build --release --locked --bin axiom
 
-COPY prototype/deposits/core.ax /build/core.ax
-RUN /src/target/release/axiom compile /build/core.ax --z3 /usr/bin/z3 --out /build/deposit_core \
-    && chmod +x /build/deposit_core
-
-WORKDIR /platform
-COPY prototype/deposits/platform-rs/Cargo.toml prototype/deposits/platform-rs/Cargo.lock ./
-COPY prototype/deposits/platform-rs/src ./src
-RUN cargo build --release --locked --bin deposit-platform
+COPY prototype/deposits/service.ax /build/service.ax
+COPY prototype/deposits/projection.ax /build/projection.ax
+RUN /src/target/release/axiom compile /build/service.ax \
+      --z3 /usr/bin/z3 --time-ms 180000 --out /build/deposit-service \
+    && chmod +x /build/deposit-service
+RUN /src/target/release/axiom compile /build/projection.ax \
+      --z3 /usr/bin/z3 --time-ms 180000 --out /build/deposit-projection \
+    && chmod +x /build/deposit-projection
 
 FROM debian:bookworm-slim
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates libssl3 zlib1g \
+    && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
-COPY --from=builder /build/deposit_core /app/deposit_core
-COPY --from=builder /platform/target/release/deposit-platform /app/deposit-platform
+COPY --from=builder /build/deposit-service /app/deposit-service
+COPY --from=builder /build/deposit-projection /app/deposit-projection
 COPY prototype/deposits/schema.sql /app/schema.sql
 
-ENV CORE_BIN=/app/deposit_core \
+ENV AXIOM_SERVICE_BACKEND=postgres \
+    DATABASE_URL=postgresql://deposit:deposit@postgres:5432/deposits \
+    AXIOM_SERVICE_NAMESPACE=deposits \
     KAFKA_BOOTSTRAP=kafka:9092 \
-    KAFKA_TOPIC=deposit.events
+    KAFKA_TOPIC=deposit.events \
+    AXIOM_SERVICE_ADDR=0.0.0.0:8080 \
+    AXIOM_PG_WAIT_MS=60000
 
-ENTRYPOINT ["/app/deposit-platform"]
+ENTRYPOINT ["/app/deposit-service"]
 CMD ["api"]

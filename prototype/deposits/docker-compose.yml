@@ -8,10 +8,12 @@ x-app: &app
   restart: unless-stopped
 
 x-app-env: &app-env
+  AXIOM_SERVICE_BACKEND: postgres
   DATABASE_URL: postgresql://deposit:deposit@postgres:5432/deposits
+  AXIOM_SERVICE_NAMESPACE: deposits_source
   KAFKA_BOOTSTRAP: kafka:9092
   KAFKA_TOPIC: deposit.events
-  CORE_BIN: /app/deposit_core
+  AXIOM_PG_WAIT_MS: "60000"
 
 services:
   postgres:
@@ -106,6 +108,7 @@ services:
     command: ["publisher"]
     environment:
       <<: *app-env
+      AXIOM_EFFECT_SINK: kafka://deposit.events
     depends_on:
       postgres:
         condition: service_healthy
@@ -114,14 +117,28 @@ services:
 
   effect-consumer:
     <<: *app
-    command: ["consumer"]
+    entrypoint: ["/app/deposit-projection"]
+    command: ["consumer", "--kafka"]
     environment:
       <<: *app-env
-      CONSUMER_GROUP: deposit-projection
+      AXIOM_SERVICE_NAMESPACE: deposits_projection
     depends_on:
       postgres:
         condition: service_healthy
       kafka:
+        condition: service_healthy
+
+  projection-api:
+    <<: *app
+    entrypoint: ["/app/deposit-projection"]
+    command: ["api"]
+    environment:
+      <<: *app-env
+      AXIOM_SERVICE_NAMESPACE: deposits_projection
+    ports:
+      - "28084:8080"
+    depends_on:
+      postgres:
         condition: service_healthy
 
   loadtest:
@@ -135,6 +152,7 @@ services:
       KAFKA_BOOTSTRAP: kafka:9092
       KAFKA_TOPIC: deposit.events
       API_URLS: http://api1:8080,http://api2:8080,http://api3:8080
+      PROJECTION_API_URL: http://projection-api:8080
       PYTHONUNBUFFERED: "1"
     restart: "no"
     depends_on:
@@ -143,3 +161,4 @@ services:
       - api3
       - effect-publisher
       - effect-consumer
+      - projection-api
