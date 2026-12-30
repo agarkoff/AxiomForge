@@ -4436,7 +4436,7 @@ fn verify_proc(vc: &mut Vc, proc: &Proc) -> R<()> {
     Ok(())
 }
 
-fn run_solver(smt: &SmtBuilder, z3: &str) -> R<()> {
+fn run_solver(smt: &SmtBuilder, z3: &str, strict_proofs: bool) -> R<()> {
     let mut declarations = String::new();
     for (name, sort) in &smt.decls {
         declarations += &format!("(declare-const {name} {sort})\n");
@@ -4448,6 +4448,30 @@ fn run_solver(smt: &SmtBuilder, z3: &str) -> R<()> {
     }
     for ob in &smt.obligations {
         budget::tick()?;
+        if strict_proofs {
+            let variables = smt
+                .decls
+                .iter()
+                .filter_map(|(name, sort)| match sort.as_str() {
+                    "Int" => Some((name.clone(), axiom::certificate::VarSort::Int)),
+                    "Bool" => Some((name.clone(), axiom::certificate::VarSort::Bool)),
+                    _ => None,
+                })
+                .collect();
+            let problem = axiom::certificate::Problem::new(
+                variables,
+                ob.assumptions.clone(),
+                ob.goal.clone(),
+            );
+            if let Err(error) = axiom::certificate::prove_and_verify(&problem) {
+                return Err(Diagnostic::new(
+                    Kind::Unknown,
+                    format!("strict proofs: {error} at {}", ob.label),
+                )
+                .with_obligation(ob.obligation.clone()));
+            }
+            continue;
+        }
         let ms = budget::remaining_ms()?.clamp(100, 5000);
         let secs = ms.div_ceil(1000).max(1);
         let mut script = format!(
@@ -5180,13 +5204,18 @@ fn collect_proven(vc: &Vc, out: &mut Vec<ProvenObligation>) {
 pub(super) fn verify_module(
     module: Module,
     z3: Option<&str>,
+    strict_proofs: bool,
 ) -> R<(Module, Vec<String>, Vec<ProvenObligation>)> {
-    let z3 = z3.ok_or_else(|| {
-        Diagnostic::new(
-            Kind::NotApplicable,
-            "SMT solver required for imperative modules; pass --z3 PATH",
-        )
-    })?;
+    let z3 = if strict_proofs {
+        z3.unwrap_or("")
+    } else {
+        z3.ok_or_else(|| {
+            Diagnostic::new(
+                Kind::NotApplicable,
+                "SMT solver required for imperative modules; pass --z3 PATH",
+            )
+        })?
+    };
     typecheck_module(&module)?;
     let funs: Map<String, Fun> = module
         .funs
@@ -5255,7 +5284,7 @@ pub(super) fn verify_module(
             );
             previous = and_s(previous, t);
         }
-        run_solver(&vc.smt, z3)
+        run_solver(&vc.smt, z3, strict_proofs)
             .map_err(|d| locate_verify(d, &rec.loc, &rec.name).context(rec.name.clone()))?;
         collect_proven(&vc, &mut proven);
         lines.push(format!("{}: verified record invariant", rec.name));
@@ -5281,7 +5310,7 @@ pub(super) fn verify_module(
         };
         verify_pure_function(&mut vc, f)
             .map_err(|d| locate_verify(d, &f.loc, &f.name).context(f.name.clone()))?;
-        run_solver(&vc.smt, z3)
+        run_solver(&vc.smt, z3, strict_proofs)
             .map_err(|d| locate_verify(d, &f.loc, &f.name).context(f.name.clone()))?;
         collect_proven(&vc, &mut proven);
         let body = f.body.as_ref().ok_or("missing body")?;
@@ -5311,7 +5340,7 @@ pub(super) fn verify_module(
         };
         verify_proc(&mut vc, p)
             .map_err(|d| locate_verify(d, &p.loc, &p.name).context(p.name.clone()))?;
-        run_solver(&vc.smt, z3)
+        run_solver(&vc.smt, z3, strict_proofs)
             .map_err(|d| locate_verify(d, &p.loc, &p.name).context(p.name.clone()))?;
         collect_proven(&vc, &mut proven);
         lines.push(format!("{}: verified proc", p.name));
