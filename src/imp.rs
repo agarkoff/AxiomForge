@@ -2,6 +2,7 @@
 //! The generated verification conditions are discharged by an SMT solver (Z3).
 use super::*;
 use crate::outcome::{Counterexample, Obligation as OblKind};
+use crate::registry;
 use std::collections::BTreeSet;
 use std::io::Write;
 use std::process::{Command, Stdio};
@@ -134,47 +135,6 @@ fn join_types(a: &Ty, b: &Ty) -> Option<Ty> {
 
 fn int_ty() -> Ty {
     Ty::Int(None, None)
-}
-
-fn builtin_proc(name: &str) -> Option<(Vec<Ty>, Option<Ty>, Option<&'static str>)> {
-    let int = int_ty();
-    match name {
-        "read_line" => Some((
-            vec![],
-            Some(Ty::Option(Box::new(Ty::Text))),
-            Some("console"),
-        )),
-        "print" | "println" => Some((vec![Ty::Text], None, Some("console"))),
-        "println_int" => Some((vec![int], None, Some("console"))),
-        "println_bool" => Some((vec![Ty::Bool], None, Some("console"))),
-        "read_file" => Some((vec![Ty::Text], Some(Ty::Text), Some("file"))),
-        "write_file" => Some((vec![Ty::Text, Ty::Text], None, Some("file"))),
-        "now_ms" => Some((vec![], Some(int), Some("clock"))),
-        "sleep_ms" => Some((vec![int], None, Some("clock"))),
-        "random_bounded" => Some((vec![int.clone()], Some(int.clone()), Some("random"))),
-        "scheduler_new" => Some((vec![], Some(int.clone()), Some("scheduler"))),
-        "scheduler_schedule" => Some((
-            vec![int.clone(), int.clone(), int.clone(), Ty::Text],
-            Some(Ty::Bool),
-            Some("scheduler"),
-        )),
-        "scheduler_cancel" => Some((
-            vec![int.clone(), int.clone()],
-            Some(Ty::Bool),
-            Some("scheduler"),
-        )),
-        "scheduler_next_due" => Some((
-            vec![int.clone(), int.clone()],
-            Some(Ty::Option(Box::new(int.clone()))),
-            Some("scheduler"),
-        )),
-        "scheduler_take" => Some((
-            vec![int.clone(), int.clone()],
-            Some(Ty::Option(Box::new(Ty::Text))),
-            Some("scheduler"),
-        )),
-        _ => None,
-    }
 }
 
 fn enum_variants(ty: &Ty, ctx: &TypeCtx) -> R<Vec<(String, Vec<Ty>)>> {
@@ -1202,7 +1162,7 @@ fn check_stmts(
                 }
             }
             Stmt::Call { proc, args, mode } => {
-                if let Some((arg_types, out_ty, effect)) = builtin_proc(proc) {
+                if let Some((arg_types, out_ty, effect)) = registry::builtin_proc(proc) {
                     let env = env_of(vars);
                     if args.len() != arg_types.len() {
                         return Err(format!("wrong arity in call to {proc}").into());
@@ -1382,19 +1342,7 @@ fn typecheck_module(module: &Module) -> R<()> {
     for p in &module.procs {
         (|| -> R<()> {
             for effect in &p.effects {
-                if ![
-                    "console",
-                    "file",
-                    "clock",
-                    "random",
-                    "network",
-                    "store",
-                    "events",
-                    "http",
-                    "scheduler",
-                ]
-                .contains(&effect.as_str())
-                {
+                if !registry::is_known_effect(effect) {
                     return Err(format!("{}: unknown effect {effect}", p.name).into());
                 }
             }
@@ -3411,7 +3359,7 @@ fn exec_builtin_call(
     mode: &CallMode,
 ) -> R<Path> {
     let (arg_types, out_ty, _effect) =
-        builtin_proc(name).ok_or_else(|| format!("unknown builtin {name}"))?;
+        registry::builtin_proc(name).ok_or_else(|| format!("unknown builtin {name}"))?;
     let ctx = add_ctx(base, &path.assume);
     let mut arg_terms = vec![];
     let mut arg_assumes = vec![];
@@ -4106,7 +4054,7 @@ fn exec_stmts(
                     args,
                     mode,
                 } => {
-                    if builtin_proc(callee_name).is_some() {
+                    if registry::builtin_proc(callee_name).is_some() {
                         let out = exec_builtin_call(vc, base, &path, callee_name, args, mode)?;
                         next.push(out);
                     } else {

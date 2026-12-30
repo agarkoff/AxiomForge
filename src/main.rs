@@ -5,7 +5,10 @@ use outcome::{Diagnostic, Kind, Position, Span};
 type R<T> = Result<T, Diagnostic>;
 type Env = Map<String, N>;
 mod budget;
+mod inspect;
 mod modules;
+mod registry;
+use registry::{builtin_enums_map, builtin_json_enum, builtin_records, builtin_records_map};
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Ty {
     Bool,
@@ -280,87 +283,6 @@ struct EnumDecl {
     name: String,
     variants: Vec<(String, Vec<Ty>)>,
     loc: Box<Loc>,
-}
-
-fn builtin_json_enum() -> EnumDecl {
-    let json = Ty::Enum("Json".into());
-    EnumDecl {
-        name: "Json".into(),
-        variants: vec![
-            ("Null".into(), vec![]),
-            ("Bool".into(), vec![Ty::Bool]),
-            ("Int".into(), vec![Ty::Int(None, None)]),
-            ("Text".into(), vec![Ty::Text]),
-            ("Array".into(), vec![Ty::List(Box::new(json.clone()))]),
-            (
-                "Object".into(),
-                vec![Ty::Map(Box::new(Ty::Text), Box::new(json))],
-            ),
-        ],
-        loc: Box::new(Loc::default()),
-    }
-}
-
-fn builtin_records() -> Vec<RecordDecl> {
-    vec![
-        RecordDecl {
-            name: "HttpRequest".into(),
-            fields: vec![
-                ("method".into(), Ty::Text),
-                ("path".into(), Ty::Text),
-                ("query".into(), Ty::Text),
-                (
-                    "headers".into(),
-                    Ty::Map(Box::new(Ty::Text), Box::new(Ty::Text)),
-                ),
-                ("body".into(), Ty::Text),
-            ],
-            invariants: vec![e(
-                "and",
-                vec![
-                    bin(">", e("@length", vec![leaf("method")]), leaf("0")),
-                    bin(">", e("@length", vec![leaf("path")]), leaf("0")),
-                ],
-            )],
-            loc: Box::new(Loc::default()),
-        },
-        RecordDecl {
-            name: "HttpResponse".into(),
-            fields: vec![
-                ("status".into(), Ty::Int(None, None)),
-                (
-                    "headers".into(),
-                    Ty::Map(Box::new(Ty::Text), Box::new(Ty::Text)),
-                ),
-                ("body".into(), Ty::Text),
-            ],
-            invariants: vec![e(
-                "and",
-                vec![
-                    bin(">=", leaf("status"), leaf("100")),
-                    bin("<=", leaf("status"), leaf("599")),
-                ],
-            )],
-            loc: Box::new(Loc::default()),
-        },
-    ]
-}
-
-fn builtin_records_map() -> Map<String, RecordDecl> {
-    builtin_records()
-        .into_iter()
-        .map(|r| (r.name.clone(), r))
-        .collect()
-}
-
-fn builtin_enums_map(module: &Module) -> Map<String, EnumDecl> {
-    let mut map: Map<String, EnumDecl> = module
-        .enums
-        .iter()
-        .map(|e| (e.name.clone(), e.clone()))
-        .collect();
-    map.entry("Json".into()).or_insert_with(builtin_json_enum);
-    map
 }
 
 fn all_records_map(module: &Module) -> Map<String, RecordDecl> {
@@ -2302,6 +2224,12 @@ fn cli(mut args: Vec<String>, _json_mode: bool) -> R<()> {
 }
 fn main() {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
+    if args
+        .first()
+        .is_some_and(|command| command == "map" || command == "show")
+    {
+        std::process::exit(inspect::main(args));
+    }
     let json_mode = args_format_json(&args);
     let want_stats = args.iter().any(|a| a == "--stats");
     if let Err(m) = cli(args, json_mode) {

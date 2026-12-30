@@ -4,6 +4,7 @@
 //! graph and constant dependencies, mangles imported declarations, inlines
 //! constants, and turns the program into one verifiable `Module`.
 use super::*;
+use crate::registry;
 use std::collections::{BTreeMap as Map, BTreeSet};
 use std::fs::File;
 use std::io::Read;
@@ -837,33 +838,7 @@ fn check_constant_dependencies(index: usize, raws: &[RawInfo]) -> R<()> {
 }
 
 fn resolve_call_name(index: usize, name: &str, raws: &[RawInfo]) -> R<String> {
-    const BUILTINS: &[&str] = &[
-        "old",
-        "length",
-        "slice",
-        "starts_with",
-        "concat",
-        "trim",
-        "int_to_text",
-        "parse_int",
-        "parse_bool",
-        "ends_with",
-        "text_index_of",
-        "split",
-        "join",
-        "list_empty",
-        "list_singleton",
-        "list_prepend",
-        "list_append",
-        "map_empty",
-        "map_put",
-        "map_get",
-        "map_contains",
-        "map_size",
-        "json_parse",
-        "json_encode",
-    ];
-    if BUILTINS.contains(&name) {
+    if registry::is_builtin_function(name) {
         return Ok(name.to_string());
     }
     let raw = &raws[index];

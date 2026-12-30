@@ -1647,27 +1647,6 @@ fn snapshot(b: &mut FunctionBuilder, vars: &Map<String, Variable>) -> Map<String
     vals
 }
 
-fn is_builtin_proc(name: &str) -> bool {
-    matches!(
-        name,
-        "read_line"
-            | "read_file"
-            | "write_file"
-            | "print"
-            | "println"
-            | "println_int"
-            | "println_bool"
-            | "now_ms"
-            | "sleep_ms"
-            | "random_bounded"
-            | "scheduler_new"
-            | "scheduler_schedule"
-            | "scheduler_cancel"
-            | "scheduler_next_due"
-            | "scheduler_take"
-    )
-}
-
 #[derive(Clone)]
 struct LoopCtx {
     exit_cleanup: Block,
@@ -2017,7 +1996,7 @@ fn emit_proc_stmts(
                     }
                     ext_args.push(b.ins().iconst(I64, res_desc));
                     cg.call_rt(b, cg.rt.ext_call, &ext_args)
-                } else if is_builtin_proc(proc) {
+                } else if crate::registry::is_builtin_proc(proc) {
                     let rt = cg.rt;
                     match proc.as_str() {
                         "read_line" => {

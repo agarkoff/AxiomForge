@@ -1,0 +1,928 @@
+//! Single source of truth for built-in functions, types and effects.
+//!
+//! The parser, type checker, code generator and registry inspection commands
+//! (`axiom map` / `axiom show`) read the same tables declared here.
+use super::*;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum BuiltinKind {
+    Function,
+    Proc,
+    Special,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ParamTy {
+    Int,
+    Bool,
+    Text,
+    OptionInt,
+    OptionText,
+}
+
+impl ParamTy {
+    pub(super) fn ty(self) -> Ty {
+        match self {
+            Self::Int => Ty::Int(None, None),
+            Self::Bool => Ty::Bool,
+            Self::Text => Ty::Text,
+            Self::OptionInt => Ty::Option(Box::new(Ty::Int(None, None))),
+            Self::OptionText => Ty::Option(Box::new(Ty::Text)),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ProcSig {
+    pub params: &'static [ParamTy],
+    pub result: Option<ParamTy>,
+}
+
+#[derive(Debug)]
+pub(super) struct Builtin {
+    pub name: &'static str,
+    pub kind: BuiltinKind,
+    pub signature: &'static str,
+    pub effect: Option<&'static str>,
+    pub contracts: &'static [&'static str],
+    pub docs: &'static str,
+    pub limits: &'static str,
+    pub since: &'static str,
+    pub proc_sig: Option<ProcSig>,
+}
+
+const fn func(
+    name: &'static str,
+    signature: &'static str,
+    contracts: &'static [&'static str],
+    docs: &'static str,
+    limits: &'static str,
+    since: &'static str,
+) -> Builtin {
+    Builtin {
+        name,
+        kind: BuiltinKind::Function,
+        signature,
+        effect: None,
+        contracts,
+        docs,
+        limits,
+        since,
+        proc_sig: None,
+    }
+}
+
+const fn special(
+    name: &'static str,
+    signature: &'static str,
+    docs: &'static str,
+    limits: &'static str,
+    since: &'static str,
+) -> Builtin {
+    Builtin {
+        name,
+        kind: BuiltinKind::Special,
+        signature,
+        effect: None,
+        contracts: &[],
+        docs,
+        limits,
+        since,
+        proc_sig: None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+const fn proc(
+    name: &'static str,
+    signature: &'static str,
+    params: &'static [ParamTy],
+    result: Option<ParamTy>,
+    effect: &'static str,
+    contracts: &'static [&'static str],
+    docs: &'static str,
+    limits: &'static str,
+    since: &'static str,
+) -> Builtin {
+    Builtin {
+        name,
+        kind: BuiltinKind::Proc,
+        signature,
+        effect: Some(effect),
+        contracts,
+        docs,
+        limits,
+        since,
+        proc_sig: Some(ProcSig { params, result }),
+    }
+}
+
+pub(super) const BUILTINS: &[Builtin] = &[
+    func(
+        "length",
+        "length(value: Text | Array<T> | Slice<T> | List<T>) -> Integer",
+        &["0 <= result"],
+        "Длина текста в символах Unicode, массива, среза или списка.",
+        "Для Text длина считается в символах Unicode, а не в байтах UTF-8.",
+        "6a",
+    ),
+    func(
+        "slice",
+        "slice(value: Text | Array<T> | Slice<T>, lo: Integer, hi: Integer) -> Text | Slice<T>",
+        &["0 <= lo <= hi <= length(value)"],
+        "Срез текста либо снимок элементов массива в полуинтервале [lo, hi).",
+        "Срез массива в текущем рантайме является неизменяемым снимком.",
+        "6a",
+    ),
+    func(
+        "starts_with",
+        "starts_with(text: Text, prefix: Text) -> Bool",
+        &[],
+        "Проверяет, начинается ли текст с данного префикса.",
+        "",
+        "6a",
+    ),
+    func(
+        "ends_with",
+        "ends_with(text: Text, suffix: Text) -> Bool",
+        &[],
+        "Проверяет, заканчивается ли текст данным суффиксом.",
+        "",
+        "6a.2",
+    ),
+    func(
+        "text_index_of",
+        "text_index_of(text: Text, pattern: Text) -> Integer",
+        &["result >= -1", "result <= length(text)"],
+        "Индекс первого вхождения подстроки в символах Unicode или -1; пустая подстрока находится в позиции 0.",
+        "",
+        "6a.2",
+    ),
+    func(
+        "split",
+        "split(text: Text, separator: Text) -> List<Text>",
+        &["length(result) >= 1"],
+        "Разбивает текст по разделителю; для пустого разделителя возвращает одноэлементный список.",
+        "В SMT-модели функция аксиоматизирована, конкретное поведение даёт рантайм.",
+        "6a.2",
+    ),
+    func(
+        "join",
+        "join(parts: List<Text>, separator: Text) -> Text",
+        &["join(split(text, separator), separator) == text"],
+        "Склеивает список текстов через разделитель.",
+        "В SMT-модели функция аксиоматизирована, конкретное поведение даёт рантайм.",
+        "6a.2",
+    ),
+    func(
+        "concat",
+        "concat(left: Text, right: Text) -> Text",
+        &[],
+        "Конкатенация двух текстов (то же, что оператор + для Text).",
+        "",
+        "6a",
+    ),
+    func(
+        "trim",
+        "trim(text: Text) -> Text",
+        &[],
+        "Удаляет пробельные символы по краям текста.",
+        "",
+        "6a",
+    ),
+    func(
+        "int_to_text",
+        "int_to_text(value: Integer) -> Text",
+        &[],
+        "Десятичное представление точного целого.",
+        "",
+        "6a",
+    ),
+    func(
+        "parse_int",
+        "parse_int(text: Text) -> Result<Integer, Text>",
+        &[],
+        "Разбирает точное целое произвольной длины или возвращает текст ошибки.",
+        "Разбор — доверенная часть рантайма и аксиоматизирован в SMT.",
+        "6a",
+    ),
+    func(
+        "parse_bool",
+        "parse_bool(text: Text) -> Result<Bool, Text>",
+        &[],
+        "Разбирает true/false или возвращает текст ошибки.",
+        "",
+        "6a",
+    ),
+    func(
+        "list_empty",
+        "list_empty() -> List<T>",
+        &[],
+        "Пустой неизменяемый список; требует контекста типа List<T>.",
+        "",
+        "6a.2",
+    ),
+    func(
+        "list_singleton",
+        "list_singleton(x: T) -> List<T>",
+        &[],
+        "Одноэлементный список; требует контекста типа List<T>.",
+        "",
+        "6a.2",
+    ),
+    func(
+        "list_prepend",
+        "list_prepend(x: T, xs: List<T>) -> List<T>",
+        &[],
+        "Добавляет элемент в начало списка.",
+        "",
+        "6a.2",
+    ),
+    func(
+        "list_append",
+        "list_append(xs: List<T>, ys: List<T>) -> List<T>",
+        &[],
+        "Конкатенация двух списков.",
+        "Равенство и сравнение List в языке пока не поддерживаются.",
+        "6a.2",
+    ),
+    func(
+        "map_empty",
+        "map_empty() -> Map<K, V>",
+        &[],
+        "Пустое неизменяемое отображение; требует контекста типа Map<K, V>.",
+        "Ключи Map: Bool, Integer или Text.",
+        "6a.2",
+    ),
+    func(
+        "map_put",
+        "map_put(m: Map<K, V>, k: K, v: V) -> Map<K, V>",
+        &[],
+        "Возвращает отображение с заменённым или добавленным ключом.",
+        "Ключи Map: Bool, Integer или Text.",
+        "6a.2",
+    ),
+    func(
+        "map_get",
+        "map_get(m: Map<K, V>, k: K) -> Option<V>",
+        &[],
+        "Значение по ключу или None.",
+        "",
+        "6a.2",
+    ),
+    func(
+        "map_contains",
+        "map_contains(m: Map<K, V>, k: K) -> Bool",
+        &[],
+        "Проверяет наличие ключа в отображении.",
+        "",
+        "6a.2",
+    ),
+    func(
+        "map_size",
+        "map_size(m: Map<K, V>) -> Integer",
+        &["0 <= result"],
+        "Число пар в отображении.",
+        "",
+        "6a.2",
+    ),
+    func(
+        "json_parse",
+        "json_parse(text: Text) -> Result<Json, Text>",
+        &[],
+        "Разбирает JSON в значение Json или возвращает текст ошибки.",
+        "JSON-числа только целые; в SMT функция аксиоматизирована, нативный парсер — доверенная часть рантайма.",
+        "6a.2",
+    ),
+    func(
+        "json_encode",
+        "json_encode(value: Json) -> Text",
+        &["json_parse(json_encode(value)) == Ok(value)"],
+        "Сериализует значение Json в компактный JSON.",
+        "В SMT функция аксиоматизирована, нативный энкодер — доверенная часть рантайма.",
+        "6a.2",
+    ),
+    special(
+        "old",
+        "old(expr: T) -> T",
+        "Значение выражения до вызова или в начале итерации; допустим только в ensure и постусловиях.",
+        "Запрещён в инвариантах цикла и в обычных выражениях; в SMT подставляется состояние до вызова.",
+        "6a",
+    ),
+    proc(
+        "read_line",
+        "read_line() -> Option<Text>",
+        &[],
+        Some(ParamTy::OptionText),
+        "console",
+        &[],
+        "Читает очередную строку стандартного ввода; конец ввода — None.",
+        "Ошибка ввода-вывода завершает программу кодом 4.",
+        "6a",
+    ),
+    proc(
+        "print",
+        "print(text: Text)",
+        &[ParamTy::Text],
+        None,
+        "console",
+        &[],
+        "Пишет текст в стандартный вывод без перевода строки.",
+        "",
+        "6a",
+    ),
+    proc(
+        "println",
+        "println(text: Text)",
+        &[ParamTy::Text],
+        None,
+        "console",
+        &[],
+        "Пишет текст в стандартный вывод с переводом строки.",
+        "",
+        "6a",
+    ),
+    proc(
+        "println_int",
+        "println_int(value: Integer)",
+        &[ParamTy::Int],
+        None,
+        "console",
+        &[],
+        "Печатает точное целое с переводом строки.",
+        "",
+        "6a",
+    ),
+    proc(
+        "println_bool",
+        "println_bool(value: Bool)",
+        &[ParamTy::Bool],
+        None,
+        "console",
+        &[],
+        "Печатает true или false с переводом строки.",
+        "",
+        "6a",
+    ),
+    proc(
+        "read_file",
+        "read_file(path: Text) -> Text",
+        &[ParamTy::Text],
+        Some(ParamTy::Text),
+        "file",
+        &[],
+        "Читает файл целиком как UTF-8 текст.",
+        "Ошибка чтения завершает программу кодом 4.",
+        "6a",
+    ),
+    proc(
+        "write_file",
+        "write_file(path: Text, text: Text)",
+        &[ParamTy::Text, ParamTy::Text],
+        None,
+        "file",
+        &[],
+        "Записывает UTF-8 текст в файл.",
+        "Ошибка записи завершает программу кодом 4.",
+        "6a",
+    ),
+    proc(
+        "now_ms",
+        "now_ms() -> Integer",
+        &[],
+        Some(ParamTy::Int),
+        "clock",
+        &["result >= 0"],
+        "Текущее монотонное время в миллисекундах.",
+        "Монотонность последовательных вызовов проверяется рантайм-тестами и аксиомами контракта, а не отдельным SMT-доказательством.",
+        "6a",
+    ),
+    proc(
+        "sleep_ms",
+        "sleep_ms(ms: Integer)",
+        &[ParamTy::Int],
+        None,
+        "clock",
+        &["ms >= 0"],
+        "Ожидание заданного числа миллисекунд.",
+        "",
+        "6a",
+    ),
+    proc(
+        "random_bounded",
+        "random_bounded(bound: Integer) -> Integer",
+        &[ParamTy::Int],
+        Some(ParamTy::Int),
+        "random",
+        &["bound > 0", "0 <= result < bound"],
+        "Ограниченное случайное целое в [0, bound).",
+        "Для воспроизводимости используется AXIOM_RANDOM_SEED.",
+        "6a",
+    ),
+    proc(
+        "scheduler_new",
+        "scheduler_new() -> Integer",
+        &[],
+        Some(ParamTy::Int),
+        "scheduler",
+        &["result > 0"],
+        "Создаёт детерминированный планировщик одноразовых таймеров.",
+        "",
+        "6a",
+    ),
+    proc(
+        "scheduler_schedule",
+        "scheduler_schedule(handle: Integer, event_id: Integer, due_ms: Integer, payload: Text) -> Bool",
+        &[ParamTy::Int, ParamTy::Int, ParamTy::Int, ParamTy::Text],
+        Some(ParamTy::Bool),
+        "scheduler",
+        &["handle > 0", "event_id > 0", "due_ms >= 0"],
+        "Планирует событие; повторное планирование того же event_id возвращает false.",
+        "",
+        "6a",
+    ),
+    proc(
+        "scheduler_cancel",
+        "scheduler_cancel(handle: Integer, event_id: Integer) -> Bool",
+        &[ParamTy::Int, ParamTy::Int],
+        Some(ParamTy::Bool),
+        "scheduler",
+        &["handle > 0", "event_id > 0"],
+        "Снимает запланированное событие и сообщает, было ли оно запланировано.",
+        "",
+        "6a",
+    ),
+    proc(
+        "scheduler_next_due",
+        "scheduler_next_due(handle: Integer, now_ms: Integer) -> Option<Integer>",
+        &[ParamTy::Int, ParamTy::Int],
+        Some(ParamTy::OptionInt),
+        "scheduler",
+        &["handle > 0", "now_ms >= 0"],
+        "Возвращает минимальный по (due_ms, event_id) идентификатор среди созревших событий.",
+        "",
+        "6a",
+    ),
+    proc(
+        "scheduler_take",
+        "scheduler_take(handle: Integer, event_id: Integer) -> Option<Text>",
+        &[ParamTy::Int, ParamTy::Int],
+        Some(ParamTy::OptionText),
+        "scheduler",
+        &["handle > 0", "event_id > 0"],
+        "Извлекает payload события; отсутствующее событие даёт None.",
+        "",
+        "6a",
+    ),
+];
+
+pub(super) struct EffectSpec {
+    pub name: &'static str,
+    pub ops: &'static [&'static str],
+    pub contracts: &'static [&'static str],
+    pub docs: &'static str,
+    pub limits: &'static str,
+    pub since: &'static str,
+}
+
+pub(super) const EFFECTS: &[EffectSpec] = &[
+    EffectSpec {
+        name: "console",
+        ops: &[
+            "read_line",
+            "print",
+            "println",
+            "println_int",
+            "println_bool",
+        ],
+        contracts: &["read_line() -> Option<Text>: None означает конец ввода"],
+        docs: "Стандартный ввод и вывод.",
+        limits: "Ошибка ввода-вывода завершает программу кодом 4.",
+        since: "6a",
+    },
+    EffectSpec {
+        name: "file",
+        ops: &["read_file", "write_file"],
+        contracts: &["read_file(path) -> Text", "write_file(path, text)"],
+        docs: "Чтение и запись файлов UTF-8.",
+        limits: "Ошибка файловой системы завершает программу кодом 4.",
+        since: "6a",
+    },
+    EffectSpec {
+        name: "clock",
+        ops: &["now_ms", "sleep_ms"],
+        contracts: &["now_ms() >= 0", "sleep_ms(ms): ms >= 0"],
+        docs: "Монотонные часы и ожидание.",
+        limits: "Монотонность последовательных вызовов проверяется рантайм-тестами.",
+        since: "6a",
+    },
+    EffectSpec {
+        name: "random",
+        ops: &["random_bounded"],
+        contracts: &[
+            "random_bounded(bound): bound > 0",
+            "0 <= random_bounded(bound) < bound",
+        ],
+        docs: "Ограниченное детерминированное псевдослучайное целое.",
+        limits: "Seed задаётся AXIOM_RANDOM_SEED.",
+        since: "6a",
+    },
+    EffectSpec {
+        name: "scheduler",
+        ops: &[
+            "scheduler_new",
+            "scheduler_schedule",
+            "scheduler_cancel",
+            "scheduler_next_due",
+            "scheduler_take",
+        ],
+        contracts: &[
+            "scheduler_new() > 0",
+            "scheduler_schedule(handle, event_id, due_ms, payload): handle > 0, event_id > 0, due_ms >= 0",
+            "scheduler_cancel/take(handle, event_id): handle > 0, event_id > 0",
+            "scheduler_next_due(handle, now_ms): handle > 0, now_ms >= 0",
+        ],
+        docs: "Детерминированный планировщик одноразовых таймеров с явным временем.",
+        limits: "Порядок событий — по (due_ms, event_id).",
+        since: "6a",
+    },
+    EffectSpec {
+        name: "network",
+        ops: &[],
+        contracts: &[],
+        docs: "Сетевой эффект планируется в срезе 6c.",
+        limits: "Встроенных операций в текущем срезе нет.",
+        since: "6c",
+    },
+    EffectSpec {
+        name: "store",
+        ops: &[],
+        contracts: &[],
+        docs: "Внешние операции хранилища через extern proc.",
+        limits: "Интерфейс задаётся объявлением extern proc в программе; транспорт — AXIOM_EFFECT_HOST.",
+        since: "6a",
+    },
+    EffectSpec {
+        name: "events",
+        ops: &[],
+        contracts: &[],
+        docs: "Внешние операции событий через extern proc.",
+        limits: "Интерфейс задаётся объявлением extern proc в программе; транспорт — AXIOM_EFFECT_HOST.",
+        since: "6a",
+    },
+    EffectSpec {
+        name: "http",
+        ops: &[],
+        contracts: &[],
+        docs: "Внешние HTTP-операции через extern proc.",
+        limits: "Интерфейс задаётся объявлением extern proc в программе; транспорт — AXIOM_EFFECT_HOST.",
+        since: "6a",
+    },
+];
+
+pub(super) struct BuiltinType {
+    pub name: &'static str,
+    pub syntax: &'static str,
+    pub docs: &'static str,
+    pub limits: &'static str,
+    pub since: &'static str,
+}
+
+pub(super) const TYPES: &[BuiltinType] = &[
+    BuiltinType {
+        name: "Integer",
+        syntax: "Integer | Integer[lo..hi]",
+        docs: "Точное целое произвольной разрядности; диапазон с включёнными границами.",
+        limits: "Арифметика точная; деление на ноль — недопустимое вычисление.",
+        since: "0.2",
+    },
+    BuiltinType {
+        name: "Bool",
+        syntax: "Bool",
+        docs: "Логическое значение true/false.",
+        limits: "",
+        since: "0.2",
+    },
+    BuiltinType {
+        name: "Text",
+        syntax: "Text",
+        docs: "Текст UTF-8; длина и индексы в символах Unicode.",
+        limits: "Равенство поддерживается для Text.",
+        since: "6a",
+    },
+    BuiltinType {
+        name: "String",
+        syntax: "String = Text",
+        docs: "Синоним Text.",
+        limits: "",
+        since: "6a",
+    },
+    BuiltinType {
+        name: "Array",
+        syntax: "Array<T>",
+        docs: "Изменяемый массив фиксированной длины; индексация требует доказанных границ.",
+        limits: "Элементом не может быть Slice.",
+        since: "4",
+    },
+    BuiltinType {
+        name: "Slice",
+        syntax: "Slice<T>",
+        docs: "Срез массива; в текущем рантайме неизменяемый снимок элементов.",
+        limits: "Элементом не может быть Slice.",
+        since: "4",
+    },
+    BuiltinType {
+        name: "Option",
+        syntax: "Option<T>",
+        docs: "Вариант Some(x) или None.",
+        limits: "",
+        since: "6a",
+    },
+    BuiltinType {
+        name: "Result",
+        syntax: "Result<T, E>",
+        docs: "Вариант Ok(x) или Err(e).",
+        limits: "",
+        since: "6a",
+    },
+    BuiltinType {
+        name: "List",
+        syntax: "List<T>",
+        docs: "Неизменяемая последовательность; доступ по индексу с доказанной границей.",
+        limits: "Равенство и сравнение List пока не поддерживаются.",
+        since: "6a.2",
+    },
+    BuiltinType {
+        name: "Map",
+        syntax: "Map<K, V>",
+        docs: "Неизменяемое отображение ключей в значения.",
+        limits: "Ключ только Bool, Integer или Text; равенство Map пока не поддерживается.",
+        since: "6a.2",
+    },
+    BuiltinType {
+        name: "Json",
+        syntax: "Json ::= Null | Bool(Bool) | Int(Integer) | Text(Text) | Array(List<Json>) | Object(Map<Text, Json>)",
+        docs: "Встроенное перечисление JSON-значений.",
+        limits: "JSON-числа в текущем срезе только целые.",
+        since: "6a.2",
+    },
+    BuiltinType {
+        name: "HttpRequest",
+        syntax: "HttpRequest { method: Text, path: Text, query: Text, headers: Map<Text, Text>, body: Text }",
+        docs: "Встроенная запись HTTP-запроса с инвариантом непустых method и path.",
+        limits: "",
+        since: "6a.2",
+    },
+    BuiltinType {
+        name: "HttpResponse",
+        syntax: "HttpResponse { status: Integer, headers: Map<Text, Text>, body: Text }",
+        docs: "Встроенная запись HTTP-ответа с инвариантом 100 <= status <= 599.",
+        limits: "",
+        since: "6a.2",
+    },
+];
+
+pub(super) fn builtin_json_enum() -> EnumDecl {
+    let json = Ty::Enum("Json".into());
+    EnumDecl {
+        name: "Json".into(),
+        variants: vec![
+            ("Null".into(), vec![]),
+            ("Bool".into(), vec![Ty::Bool]),
+            ("Int".into(), vec![Ty::Int(None, None)]),
+            ("Text".into(), vec![Ty::Text]),
+            ("Array".into(), vec![Ty::List(Box::new(json.clone()))]),
+            (
+                "Object".into(),
+                vec![Ty::Map(Box::new(Ty::Text), Box::new(json))],
+            ),
+        ],
+        loc: Box::new(Loc::default()),
+    }
+}
+
+pub(super) fn builtin_records() -> Vec<RecordDecl> {
+    vec![
+        RecordDecl {
+            name: "HttpRequest".into(),
+            fields: vec![
+                ("method".into(), Ty::Text),
+                ("path".into(), Ty::Text),
+                ("query".into(), Ty::Text),
+                (
+                    "headers".into(),
+                    Ty::Map(Box::new(Ty::Text), Box::new(Ty::Text)),
+                ),
+                ("body".into(), Ty::Text),
+            ],
+            invariants: vec![e(
+                "and",
+                vec![
+                    bin(">", e("@length", vec![leaf("method")]), leaf("0")),
+                    bin(">", e("@length", vec![leaf("path")]), leaf("0")),
+                ],
+            )],
+            loc: Box::new(Loc::default()),
+        },
+        RecordDecl {
+            name: "HttpResponse".into(),
+            fields: vec![
+                ("status".into(), Ty::Int(None, None)),
+                (
+                    "headers".into(),
+                    Ty::Map(Box::new(Ty::Text), Box::new(Ty::Text)),
+                ),
+                ("body".into(), Ty::Text),
+            ],
+            invariants: vec![e(
+                "and",
+                vec![
+                    bin(">=", leaf("status"), leaf("100")),
+                    bin("<=", leaf("status"), leaf("599")),
+                ],
+            )],
+            loc: Box::new(Loc::default()),
+        },
+    ]
+}
+
+pub(super) fn builtin_records_map() -> Map<String, RecordDecl> {
+    builtin_records()
+        .into_iter()
+        .map(|r| (r.name.clone(), r))
+        .collect()
+}
+
+pub(super) fn builtin_enums_map(module: &Module) -> Map<String, EnumDecl> {
+    let mut map: Map<String, EnumDecl> = module
+        .enums
+        .iter()
+        .map(|e| (e.name.clone(), e.clone()))
+        .collect();
+    map.entry("Json".into()).or_insert_with(builtin_json_enum);
+    map
+}
+
+pub(super) fn find_builtin(name: &str) -> Option<&'static Builtin> {
+    BUILTINS.iter().find(|b| b.name == name)
+}
+
+pub(super) fn is_builtin_function(name: &str) -> bool {
+    find_builtin(name).is_some_and(|b| b.kind != BuiltinKind::Proc)
+}
+
+pub(super) fn is_builtin_proc(name: &str) -> bool {
+    find_builtin(name).is_some_and(|b| b.kind == BuiltinKind::Proc)
+}
+
+pub(super) fn builtin_proc(name: &str) -> Option<(Vec<Ty>, Option<Ty>, Option<&'static str>)> {
+    let b = find_builtin(name)?;
+    let sig = b.proc_sig?;
+    let params = sig.params.iter().map(|p| p.ty()).collect();
+    let out = sig.result.map(ParamTy::ty);
+    Some((params, out, b.effect))
+}
+
+pub(super) fn find_effect(name: &str) -> Option<&'static EffectSpec> {
+    EFFECTS.iter().find(|e| e.name == name)
+}
+
+pub(super) fn is_known_effect(name: &str) -> bool {
+    find_effect(name).is_some()
+}
+
+pub(super) fn find_type(name: &str) -> Option<&'static BuiltinType> {
+    TYPES.iter().find(|t| t.name == name)
+}
+
+pub(super) fn format_ty(ty: &Ty) -> String {
+    match ty {
+        Ty::Bool => "Bool".into(),
+        Ty::Int(None, None) => "Integer".into(),
+        Ty::Int(lo, hi) => format!(
+            "Integer[{}..{}]",
+            lo.as_ref().map(ToString::to_string).unwrap_or_default(),
+            hi.as_ref().map(ToString::to_string).unwrap_or_default()
+        ),
+        Ty::Text => "Text".into(),
+        Ty::Array(inner) => format!("Array<{}>", format_ty(inner)),
+        Ty::Slice(inner) => format!("Slice<{}>", format_ty(inner)),
+        Ty::Record(name) => name.clone(),
+        Ty::Enum(name) => name.clone(),
+        Ty::Option(inner) => format!("Option<{}>", format_ty(inner)),
+        Ty::Result(ok, err) => format!("Result<{}, {}>", format_ty(ok), format_ty(err)),
+        Ty::List(inner) => format!("List<{}>", format_ty(inner)),
+        Ty::Map(key, value) => format!("Map<{}, {}>", format_ty(key), format_ty(value)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn builtin_names_are_unique_and_complete() {
+        let mut names = BTreeSet::new();
+        for b in BUILTINS {
+            assert!(names.insert(b.name), "duplicate builtin {}", b.name);
+        }
+        let expected = [
+            "old",
+            "length",
+            "slice",
+            "starts_with",
+            "concat",
+            "trim",
+            "int_to_text",
+            "parse_int",
+            "parse_bool",
+            "ends_with",
+            "text_index_of",
+            "split",
+            "join",
+            "list_empty",
+            "list_singleton",
+            "list_prepend",
+            "list_append",
+            "map_empty",
+            "map_put",
+            "map_get",
+            "map_contains",
+            "map_size",
+            "json_parse",
+            "json_encode",
+            "read_line",
+            "print",
+            "println",
+            "println_int",
+            "println_bool",
+            "read_file",
+            "write_file",
+            "now_ms",
+            "sleep_ms",
+            "random_bounded",
+            "scheduler_new",
+            "scheduler_schedule",
+            "scheduler_cancel",
+            "scheduler_next_due",
+            "scheduler_take",
+        ];
+        for name in expected {
+            assert!(names.contains(name), "missing builtin {name}");
+        }
+        for name in &names {
+            assert!(is_builtin_function(name) || is_builtin_proc(name));
+            if is_builtin_proc(name) {
+                assert!(find_builtin(name).unwrap().proc_sig.is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn effects_and_ops_are_consistent() {
+        let mut effects = BTreeSet::new();
+        for spec in EFFECTS {
+            assert!(effects.insert(spec.name), "duplicate effect {}", spec.name);
+            for op in spec.ops {
+                let b = find_builtin(op).unwrap_or_else(|| panic!("missing op {op}"));
+                assert_eq!(b.effect, Some(spec.name), "effect mismatch for {op}");
+            }
+        }
+        for b in BUILTINS {
+            if let Some(effect) = b.effect {
+                let spec = find_effect(effect).unwrap_or_else(|| panic!("unknown {effect}"));
+                assert!(
+                    spec.ops.contains(&b.name),
+                    "op {} not in effect {effect}",
+                    b.name
+                );
+            }
+        }
+        for required in [
+            "console",
+            "file",
+            "clock",
+            "random",
+            "network",
+            "store",
+            "events",
+            "http",
+            "scheduler",
+        ] {
+            assert!(effects.contains(required), "missing effect {required}");
+        }
+    }
+
+    #[test]
+    fn proc_signatures_match_registry() {
+        for b in BUILTINS {
+            if let Some(sig) = b.proc_sig {
+                let (params, out, effect) = builtin_proc(b.name).unwrap();
+                assert_eq!(params.len(), sig.params.len());
+                assert_eq!(out.is_some(), sig.result.is_some());
+                assert_eq!(effect, b.effect);
+            }
+        }
+    }
+}
