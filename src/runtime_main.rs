@@ -908,6 +908,509 @@ pub extern "C" fn axiom_make_err(value: u64) -> u64 {
     make_tagged(1, value)
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_text_index_of(haystack: u64, needle: u64) -> u64 {
+    let hay = text_ref(haystack);
+    let needle = text_ref(needle);
+    if needle.is_empty() {
+        return encode_small(0);
+    }
+    match hay.find(needle) {
+        Some(byte_index) => encode_count(hay[..byte_index].chars().count()),
+        None => encode_small(-1),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_text_ends_with(text: u64, suffix: u64) -> u64 {
+    bool_value(text_ref(text).ends_with(text_ref(suffix)))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_text_split(text: u64, separator: u64) -> u64 {
+    let source = text_ref(text);
+    let sep = text_ref(separator);
+    let parts: Vec<u64> = if sep.is_empty() {
+        vec![make_text(source.to_string())]
+    } else {
+        source.split(sep).map(|part| make_text(part.to_string())).collect()
+    };
+    make_array(parts)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_text_join(parts: u64, separator: u64) -> u64 {
+    let arr = array_ref(parts);
+    let sep = text_ref(separator);
+    let mut pieces = Vec::with_capacity(arr.len as usize);
+    for i in 0..arr.len as usize {
+        let value = unsafe { *arr.data.add(i) };
+        pieces.push(text_ref(value).to_string());
+    }
+    make_text(pieces.join(sep))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_list_empty() -> u64 {
+    make_array(vec![])
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_list_singleton(value: u64) -> u64 {
+    make_array(vec![value])
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_list_prepend(value: u64, list: u64) -> u64 {
+    let arr = array_ref(list);
+    let mut values = Vec::with_capacity(arr.len as usize + 1);
+    values.push(value);
+    for i in 0..arr.len as usize {
+        values.push(unsafe { *arr.data.add(i) });
+    }
+    make_array(values)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_list_append(left: u64, right: u64) -> u64 {
+    let a = array_ref(left);
+    let b = array_ref(right);
+    let mut values = Vec::with_capacity((a.len + b.len) as usize);
+    for i in 0..a.len as usize {
+        values.push(unsafe { *a.data.add(i) });
+    }
+    for i in 0..b.len as usize {
+        values.push(unsafe { *b.data.add(i) });
+    }
+    make_array(values)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_map_empty() -> u64 {
+    make_array(vec![])
+}
+
+fn map_key_eq(kind: u64, a: u64, b: u64) -> bool {
+    match kind {
+        0 => (a != 0) == (b != 0),
+        1 => compare(a, b) == Ordering::Equal,
+        2 => text_ref(a) == text_ref(b),
+        _ => fault("invalid map key kind"),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_map_put(map: u64, key: u64, value: u64, kind: u64) -> u64 {
+    let arr = array_ref(map);
+    let len = arr.len as usize;
+    if len % 2 != 0 {
+        fault("corrupt map value");
+    }
+    let mut values = Vec::with_capacity(len + 2);
+    let mut replaced = false;
+    for i in 0..len {
+        values.push(unsafe { *arr.data.add(i) });
+    }
+    for pair in (0..len).step_by(2) {
+        if map_key_eq(kind, values[pair], key) {
+            values[pair + 1] = value;
+            replaced = true;
+            break;
+        }
+    }
+    if !replaced {
+        values.push(key);
+        values.push(value);
+    }
+    make_array(values)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_map_get(map: u64, key: u64, kind: u64) -> u64 {
+    let arr = array_ref(map);
+    let len = arr.len as usize;
+    if len % 2 != 0 {
+        fault("corrupt map value");
+    }
+    for pair in (0..len).step_by(2) {
+        let candidate = unsafe { *arr.data.add(pair) };
+        if map_key_eq(kind, candidate, key) {
+            return axiom_make_some(unsafe { *arr.data.add(pair + 1) });
+        }
+    }
+    axiom_make_none(0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_map_contains(map: u64, key: u64, kind: u64) -> u64 {
+    let arr = array_ref(map);
+    let len = arr.len as usize;
+    if len % 2 != 0 {
+        fault("corrupt map value");
+    }
+    for pair in (0..len).step_by(2) {
+        let candidate = unsafe { *arr.data.add(pair) };
+        if map_key_eq(kind, candidate, key) {
+            return 1;
+        }
+    }
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_map_size(map: u64) -> u64 {
+    let arr = array_ref(map);
+    if arr.len % 2 != 0 {
+        fault("corrupt map value");
+    }
+    encode_count((arr.len / 2) as usize)
+}
+
+fn json_leaf(tag: u64, payload: u64) -> u64 {
+    let ptr = alloc_raw_words(2);
+    unsafe {
+        *ptr = tag;
+        *ptr.add(1) = payload;
+    }
+    ptr as u64
+}
+
+fn json_null() -> u64 {
+    let ptr = alloc_raw_words(1);
+    unsafe {
+        *ptr = 0;
+    }
+    ptr as u64
+}
+
+fn json_array(items: Vec<u64>) -> u64 {
+    let list = make_array(items);
+    json_leaf(4, list)
+}
+
+fn json_object(map: u64) -> u64 {
+    json_leaf(5, map)
+}
+
+struct JsonParser {
+    chars: Vec<char>,
+    pos: usize,
+    depth: usize,
+}
+
+impl JsonParser {
+    fn new(text: &str) -> Self {
+        Self {
+            chars: text.chars().collect(),
+            pos: 0,
+            depth: 0,
+        }
+    }
+    fn peek(&self) -> Option<char> {
+        self.chars.get(self.pos).copied()
+    }
+    fn bump(&mut self) -> Option<char> {
+        let ch = self.peek()?;
+        self.pos += 1;
+        Some(ch)
+    }
+    fn skip_ws(&mut self) {
+        while matches!(self.peek(), Some(' ' | '\n' | '\r' | '\t')) {
+            self.pos += 1;
+        }
+    }
+    fn err(&self, message: &str) -> String {
+        format!("{message} at position {}", self.pos)
+    }
+    fn expect_word(&mut self, word: &str) -> Result<(), String> {
+        for expected in word.chars() {
+            if self.bump() != Some(expected) {
+                return Err(self.err("invalid literal"));
+            }
+        }
+        Ok(())
+    }
+    fn parse_hex4(&mut self) -> Result<u32, String> {
+        let mut value = 0u32;
+        for _ in 0..4 {
+            let ch = self.bump().ok_or_else(|| self.err("unterminated unicode escape"))?;
+            let digit = ch
+                .to_digit(16)
+                .ok_or_else(|| self.err("invalid unicode escape"))?;
+            value = value * 16 + digit;
+        }
+        Ok(value)
+    }
+    fn parse_string(&mut self) -> Result<String, String> {
+        if self.bump() != Some('"') {
+            return Err(self.err("expected string"));
+        }
+        let mut out = String::new();
+        loop {
+            let ch = self.bump().ok_or_else(|| self.err("unterminated string"))?;
+            match ch {
+                '"' => return Ok(out),
+                '\\' => {
+                    let esc = self.bump().ok_or_else(|| self.err("unterminated escape"))?;
+                    match esc {
+                        '"' => out.push('"'),
+                        '\\' => out.push('\\'),
+                        '/' => out.push('/'),
+                        'b' => out.push('\u{8}'),
+                        'f' => out.push('\u{c}'),
+                        'n' => out.push('\n'),
+                        'r' => out.push('\r'),
+                        't' => out.push('\t'),
+                        'u' => {
+                            let high = self.parse_hex4()?;
+                            let code = if (0xD800..=0xDBFF).contains(&high) {
+                                if self.bump() != Some('\\') || self.bump() != Some('u') {
+                                    return Err(self.err("unpaired high surrogate"));
+                                }
+                                let low = self.parse_hex4()?;
+                                if !(0xDC00..=0xDFFF).contains(&low) {
+                                    return Err(self.err("invalid low surrogate"));
+                                }
+                                0x10000 + ((high - 0xD800) << 10) + (low - 0xDC00)
+                            } else if (0xDC00..=0xDFFF).contains(&high) {
+                                return Err(self.err("unexpected low surrogate"));
+                            } else {
+                                high
+                            };
+                            out.push(
+                                char::from_u32(code)
+                                    .ok_or_else(|| self.err("invalid unicode scalar"))?,
+                            );
+                        }
+                        _ => return Err(self.err("invalid escape")),
+                    }
+                }
+                c if (c as u32) < 0x20 => {
+                    return Err(self.err("unescaped control character"));
+                }
+                c => out.push(c),
+            }
+        }
+    }
+    fn parse_number(&mut self) -> Result<u64, String> {
+        let start = self.pos;
+        if self.peek() == Some('-') {
+            self.pos += 1;
+        }
+        let digits_start = self.pos;
+        while matches!(self.peek(), Some(c) if c.is_ascii_digit()) {
+            self.pos += 1;
+        }
+        if self.pos == digits_start {
+            return Err(self.err("expected digits"));
+        }
+        if self.pos - digits_start > 1 && self.chars[digits_start] == '0' {
+            return Err(self.err("leading zero"));
+        }
+        if matches!(self.peek(), Some('.' | 'e' | 'E')) {
+            return Err(self.err("non-integer JSON numbers are not supported"));
+        }
+        let token: String = self.chars[start..self.pos].iter().collect();
+        match Big::parse(&token) {
+            Ok(value) => Ok(encode_big(value)),
+            Err(message) => Err(self.err(message)),
+        }
+    }
+    fn parse_array(&mut self) -> Result<u64, String> {
+        self.pos += 1;
+        self.depth += 1;
+        if self.depth > 512 {
+            return Err(self.err("JSON nesting too deep"));
+        }
+        let mut items = vec![];
+        self.skip_ws();
+        if self.peek() == Some(']') {
+            self.pos += 1;
+            self.depth -= 1;
+            return Ok(json_array(items));
+        }
+        loop {
+            let value = self.parse_value()?;
+            items.push(value);
+            self.skip_ws();
+            match self.bump() {
+                Some(',') => {
+                    self.skip_ws();
+                    if self.peek() == Some(']') {
+                        return Err(self.err("trailing comma"));
+                    }
+                }
+                Some(']') => break,
+                _ => return Err(self.err("expected ',' or ']'")),
+            }
+        }
+        self.depth -= 1;
+        Ok(json_array(items))
+    }
+    fn parse_object(&mut self) -> Result<u64, String> {
+        self.pos += 1;
+        self.depth += 1;
+        if self.depth > 512 {
+            return Err(self.err("JSON nesting too deep"));
+        }
+        let mut map = axiom_map_empty();
+        self.skip_ws();
+        if self.peek() == Some('}') {
+            self.pos += 1;
+            self.depth -= 1;
+            return Ok(json_object(map));
+        }
+        loop {
+            self.skip_ws();
+            let key = self.parse_string()?;
+            self.skip_ws();
+            if self.bump() != Some(':') {
+                return Err(self.err("expected ':'"));
+            }
+            let value = self.parse_value()?;
+            let key_value = make_text(key);
+            map = axiom_map_put(map, key_value, value, 2);
+            self.skip_ws();
+            match self.bump() {
+                Some(',') => {
+                    self.skip_ws();
+                    if self.peek() == Some('}') {
+                        return Err(self.err("trailing comma"));
+                    }
+                }
+                Some('}') => break,
+                _ => return Err(self.err("expected ',' or '}'")),
+            }
+        }
+        self.depth -= 1;
+        Ok(json_object(map))
+    }
+    fn parse_value(&mut self) -> Result<u64, String> {
+        self.skip_ws();
+        match self.peek() {
+            Some('n') => {
+                self.expect_word("null")?;
+                Ok(json_null())
+            }
+            Some('t') => {
+                self.expect_word("true")?;
+                Ok(json_leaf(1, 1))
+            }
+            Some('f') => {
+                self.expect_word("false")?;
+                Ok(json_leaf(1, 0))
+            }
+            Some('"') => {
+                let text = self.parse_string()?;
+                Ok(json_leaf(3, make_text(text)))
+            }
+            Some('[') => self.parse_array(),
+            Some('{') => self.parse_object(),
+            Some('-' | '0'..='9') => {
+                let value = self.parse_number()?;
+                Ok(json_leaf(2, value))
+            }
+            Some(other) => Err(self.err(&format!("unexpected character {other:?}"))),
+            None => Err(self.err("unexpected end of input")),
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_json_parse(text: u64) -> u64 {
+    let mut parser = JsonParser::new(text_ref(text));
+    let result = (|| -> Result<u64, String> {
+        let value = parser.parse_value()?;
+        parser.skip_ws();
+        if parser.pos != parser.chars.len() {
+            return Err(parser.err("trailing characters"));
+        }
+        Ok(value)
+    })();
+    match result {
+        Ok(value) => make_tagged(0, value),
+        Err(message) => make_tagged(1, make_text(message)),
+    }
+}
+
+fn write_json_string(text: &str, out: &mut String) {
+    out.push('"');
+    for ch in text.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{8}' => out.push_str("\\b"),
+            '\u{c}' => out.push_str("\\f"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+fn encode_json_value(value: u64, out: &mut String) {
+    if value == 0 {
+        fault("invalid json value");
+    }
+    let ptr = value as *const u64;
+    let tag = unsafe { *ptr };
+    match tag {
+        0 => out.push_str("null"),
+        1 => {
+            let payload = unsafe { *ptr.add(1) };
+            out.push_str(if payload == 0 { "false" } else { "true" });
+        }
+        2 => {
+            let payload = unsafe { *ptr.add(1) };
+            out.push_str(&int_text(payload));
+        }
+        3 => {
+            let payload = unsafe { *ptr.add(1) };
+            write_json_string(text_ref(payload), out);
+        }
+        4 => {
+            let payload = unsafe { *ptr.add(1) };
+            let arr = array_ref(payload);
+            out.push('[');
+            for i in 0..arr.len as usize {
+                if i > 0 {
+                    out.push(',');
+                }
+                encode_json_value(unsafe { *arr.data.add(i) }, out);
+            }
+            out.push(']');
+        }
+        5 => {
+            let payload = unsafe { *ptr.add(1) };
+            let arr = array_ref(payload);
+            if arr.len % 2 != 0 {
+                fault("corrupt json object");
+            }
+            out.push('{');
+            for pair in (0..arr.len as usize).step_by(2) {
+                if pair > 0 {
+                    out.push(',');
+                }
+                write_json_string(text_ref(unsafe { *arr.data.add(pair) }), out);
+                out.push(':');
+                encode_json_value(unsafe { *arr.data.add(pair + 1) }, out);
+            }
+            out.push('}');
+        }
+        _ => fault("invalid json tag"),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_json_encode(value: u64) -> u64 {
+    let mut out = String::new();
+    encode_json_value(value, &mut out);
+    make_text(out)
+}
+
 struct AxiomDesc {
     kind: u8,
     a: u32,
@@ -934,7 +1437,7 @@ fn deep_copy(desc_id: u32, value: u64) -> u64 {
             }
         }
         2 => alloc_text_box(text_ref(value).to_string()),
-        3 => {
+        3 | 8 => {
             let arr = array_ref(value);
             let len = arr.len as usize;
             let mut values = Vec::with_capacity(len);
@@ -1019,6 +1522,20 @@ fn deep_copy(desc_id: u32, value: u64) -> u64 {
                 *dst.add(1) = copy;
             }
             dst as u64
+        }
+        9 => {
+            let arr = array_ref(value);
+            if arr.len % 2 != 0 {
+                fault("corrupt map value");
+            }
+            let mut values = Vec::with_capacity(arr.len as usize);
+            for pair in (0..arr.len as usize).step_by(2) {
+                let k = unsafe { *arr.data.add(pair) };
+                let v = unsafe { *arr.data.add(pair + 1) };
+                values.push(deep_copy(d.a, k));
+                values.push(deep_copy(d.b, v));
+            }
+            alloc_array_values(values)
         }
         _ => fault("invalid type descriptor kind"),
     }

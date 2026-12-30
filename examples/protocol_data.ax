@@ -1,0 +1,270 @@
+// Protocol data and standard-library slice: Text helpers, List, Map, Json and
+// HttpRequest/HttpResponse records.
+
+fn join_roundtrip(s: Text, sep: Text) -> Text
+    ensure result == s
+    body join(split(s, sep), sep)
+
+fn split_nonempty(s: Text, sep: Text) -> Integer
+    ensure result == length(split(s, sep))
+    ensure result >= 1
+    body length(split(s, sep))
+
+fn find_bounds(s: Text, p: Text) -> Integer
+    ensure result == text_index_of(s, p)
+    ensure result >= -1
+    ensure result <= length(s)
+    body text_index_of(s, p)
+
+fn ends_with_check(s: Text, suffix: Text) -> Bool
+    ensure result == ends_with(s, suffix)
+    body ends_with(s, suffix)
+
+fn list_prepend_length(x: Integer, xs: List<Integer>) -> Integer
+    ensure result == length(xs) + 1
+    body length(list_prepend(x, xs))
+
+fn list_append_length(a: List<Integer>, b: List<Integer>) -> Integer
+    ensure result == length(a) + length(b)
+    body length(list_append(a, b))
+
+fn list_prepend_first(x: Integer, xs: List<Integer>) -> Integer
+    ensure result == x
+    body list_prepend(x, xs)[0]
+
+fn list_append_left(a: List<Integer>, b: List<Integer>, i: Integer) -> Integer
+    require 0 <= i and i < length(a)
+    ensure result == a[i]
+    body list_append(a, b)[i]
+
+fn map_put_get(m: Map<Text, Integer>, k: Text, v: Integer) -> Option<Integer>
+    ensure match result {
+        Some(got) => got == v,
+        None => false
+    }
+    body map_get(map_put(m, k, v), k)
+
+fn map_put_contains(m: Map<Text, Integer>, k: Text, v: Integer) -> Bool
+    ensure result == true
+    body map_contains(map_put(m, k, v), k)
+
+fn map_put_new_size(m: Map<Text, Integer>, k: Text, v: Integer) -> Integer
+    require not map_contains(m, k)
+    ensure result == map_size(m) + 1
+    body map_size(map_put(m, k, v))
+
+fn parse_encoded_is_ok(j: Json) -> Bool
+    ensure result == true
+    body match json_parse(json_encode(j)) {
+        Ok(parsed) => json_encode(parsed) == json_encode(j),
+        Err(message) => false
+    }
+
+fn http_path(req: HttpRequest) -> Text
+    ensure length(result) > 0
+    ensure result == req.path
+    body req.path
+
+fn response_status(resp: HttpResponse) -> Integer
+    ensure result == resp.status
+    ensure result >= 100 and result <= 599
+    body resp.status
+
+record Deposit {
+    id: Integer,
+    owner: Text,
+    invariant id >= 0
+    invariant length(owner) > 0
+}
+
+proc deposit_to_json(d: Deposit) -> Json
+    ensure match result {
+        Object(fields) =>
+            match map_get(fields, "id") {
+                Some(raw) => match raw {
+                    Int(v) => v == d.id,
+                    _ => false
+                },
+                None => false
+            } and
+            match map_get(fields, "owner") {
+                Some(raw) => match raw {
+                    Text(v) => v == d.owner,
+                    _ => false
+                },
+                None => false
+            },
+        _ => false
+    }
+{
+    return Json::Object(map_put(
+        map_put(map_empty(), "id", Json::Int(d.id)),
+        "owner",
+        Json::Text(d.owner)
+    ));
+}
+
+proc deposit_from_json(j: Json) -> Result<Deposit, Text>
+    require match j {
+        Object(fields) =>
+            match map_get(fields, "id") {
+                Some(raw) => match raw {
+                    Int(v) => v >= 0,
+                    _ => false
+                },
+                None => false
+            } and
+            match map_get(fields, "owner") {
+                Some(raw) => match raw {
+                    Text(v) => length(v) > 0,
+                    _ => false
+                },
+                None => false
+            },
+        _ => false
+    }
+    ensure match result {
+        Ok(d) => match j {
+            Object(fields) =>
+                match map_get(fields, "id") {
+                    Some(raw) => match raw {
+                        Int(v) => v == d.id,
+                        _ => false
+                    },
+                    None => false
+                } and
+                match map_get(fields, "owner") {
+                    Some(raw) => match raw {
+                        Text(v) => v == d.owner,
+                        _ => false
+                    },
+                    None => false
+                },
+            _ => false
+        },
+        Err(_) => false
+    }
+{
+    return match j {
+        Object(fields) => match map_get(fields, "id") {
+            Some(raw_id) => match raw_id {
+                Int(id) => match map_get(fields, "owner") {
+                    Some(raw_owner) => match raw_owner {
+                        Text(owner) => Ok(Deposit { id: id, owner: owner }),
+                        _ => Err("invalid owner")
+                    },
+                    None => Err("missing owner")
+                },
+                _ => Err("invalid id")
+            },
+            None => Err("missing id")
+        },
+        _ => Err("expected object")
+    };
+}
+
+proc deposit_roundtrip(d: Deposit) -> Bool
+    ensure result == true
+{
+    let stored_json: Json = call deposit_to_json(d);
+    let text: Text = json_encode(stored_json);
+    let parsed: Result<Json, Text> = json_parse(text);
+    let parse_ok: Bool = match parsed {
+        Ok(_) => true,
+        Err(_) => false
+    };
+    if parse_ok {
+        let parsed_json: Json = match parsed {
+            Ok(value) => value,
+            Err(_) => Json::Null
+        };
+        let decoded: Result<Deposit, Text> = call deposit_from_json(parsed_json);
+        return match decoded {
+            Ok(d2) => d2.id == d.id and d2.owner == d.owner,
+            Err(_) => false
+        };
+    } else {
+        return false;
+    }
+}
+
+entry proc main()
+    effects console
+    ensure true
+{
+    let parts: List<Text> = split("a,b,,c", ",");
+    call println("parts=" + join(parts, "|"));
+    call println("split_len=" + int_to_text(length(parts)));
+    call println("find=" + int_to_text(text_index_of("deposit-core", "sit")));
+    call println("missing=" + int_to_text(text_index_of("deposit-core", "zzz")));
+    call println("ends=" + if ends_with("deposit-core", "core") then "true" else "false");
+
+    let xs: List<Integer> = list_prepend(1, list_prepend(2, list_singleton(3)));
+    call println("list=" + int_to_text(length(xs)) + ":" + int_to_text(xs[1]));
+    let ys: List<Integer> = list_append(xs, list_singleton(4));
+    call println("append=" + int_to_text(length(ys)) + ":" + int_to_text(ys[3]));
+
+    let m: Map<Text, Integer> = map_put(map_put(map_empty(), "a", 1), "b", 2);
+    let got: Option<Integer> = map_get(m, "b");
+    call println("map=" + int_to_text(map_size(m)) + ":" + match got {
+        Some(v) => int_to_text(v),
+        None => "none"
+    });
+    call println("has=" + if map_contains(m, "a") then "true" else "false");
+
+    let obj: Json = Json::Object(map_put(
+        map_put(map_empty(), "name", Json::Text("deposit")),
+        "amount",
+        Json::Int(1500)
+    ));
+    let encoded: Text = json_encode(obj);
+    call println("json=" + encoded);
+    let parsed: Result<Json, Text> = json_parse("{\"name\":\"deposit\",\"amount\":1500,\"ok\":true,\"xs\":[1,2,3]}");
+    call println("parsed=" + match parsed {
+        Ok(v) => json_encode(v),
+        Err(e) => "ERR:" + e
+    });
+    let bad: Result<Json, Text> = json_parse("{bad}");
+    call println("bad=" + match bad {
+        Ok(_) => "unexpected",
+        Err(e) => "rejected"
+    });
+
+    let req: HttpRequest = HttpRequest {
+        method: "GET",
+        path: "/deposits/1",
+        query: "",
+        headers: map_empty(),
+        body: ""
+    };
+    call println("request=" + req.method + " " + req.path);
+    let resp: HttpResponse = HttpResponse {
+        status: 200,
+        headers: map_put(map_empty(), "Content-Type", "application/json"),
+        body: encoded
+    };
+    call println("response=" + int_to_text(resp.status) + " " + resp.body);
+
+    let d: Deposit = Deposit { id: 7, owner: "alice" };
+    let djson: Json = call deposit_to_json(d);
+    let dtext: Text = json_encode(djson);
+    call println("deposit=" + dtext);
+    let dparsed: Result<Json, Text> = json_parse(dtext);
+    let parse_ok: Bool = match dparsed {
+        Ok(_) => true,
+        Err(_) => false
+    };
+    if parse_ok {
+        let back_json: Json = match dparsed {
+            Ok(value) => value,
+            Err(_) => Json::Null
+        };
+        let back: Result<Deposit, Text> = call deposit_from_json(back_json);
+        call println("deposit_roundtrip=" + match back {
+            Ok(decoded) => int_to_text(decoded.id) + ":" + decoded.owner,
+            Err(message) => "ERR:" + message
+        });
+    } else {
+        call println("deposit_roundtrip=ERR");
+    }
+}

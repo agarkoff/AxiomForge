@@ -523,6 +523,13 @@ fn resolve_named(
     raws: &[RawInfo],
     stack: &mut BTreeSet<String>,
 ) -> R<Ty> {
+    // Built-in protocol types are never mangled by module linking.
+    if name == "Json" {
+        return Ok(Ty::Enum("Json".into()));
+    }
+    if name == "HttpRequest" || name == "HttpResponse" {
+        return Ok(Ty::Record(name.into()));
+    }
     let raw = &raws[index];
     if let Some((alias, member)) = name.split_once('.') {
         let target = *raw
@@ -576,6 +583,11 @@ fn resolve_ty(index: usize, ty: &Ty, raws: &[RawInfo], stack: &mut BTreeSet<Stri
         Ty::Result(ok, err) => Ty::Result(
             Box::new(resolve_ty(index, ok, raws, stack)?),
             Box::new(resolve_ty(index, err, raws, stack)?),
+        ),
+        Ty::List(inner) => Ty::List(Box::new(resolve_ty(index, inner, raws, stack)?)),
+        Ty::Map(key, value) => Ty::Map(
+            Box::new(resolve_ty(index, key, raws, stack)?),
+            Box::new(resolve_ty(index, value, raws, stack)?),
         ),
         Ty::Record(name) | Ty::Enum(name) => resolve_named(index, name, raws, stack)?,
     })
@@ -774,6 +786,21 @@ fn resolve_call_name(index: usize, name: &str, raws: &[RawInfo]) -> R<String> {
         "int_to_text",
         "parse_int",
         "parse_bool",
+        "ends_with",
+        "text_index_of",
+        "split",
+        "join",
+        "list_empty",
+        "list_singleton",
+        "list_prepend",
+        "list_append",
+        "map_empty",
+        "map_put",
+        "map_get",
+        "map_contains",
+        "map_size",
+        "json_parse",
+        "json_encode",
     ];
     if BUILTINS.contains(&name) {
         return Ok(name.to_string());

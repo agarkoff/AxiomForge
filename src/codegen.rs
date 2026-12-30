@@ -77,6 +77,21 @@ struct Runtime {
     deep_copy: FuncId,
     array_relocate: FuncId,
     return_escape: FuncId,
+    text_index_of: FuncId,
+    text_split: FuncId,
+    text_join: FuncId,
+    ends_with: FuncId,
+    list_empty: FuncId,
+    list_singleton: FuncId,
+    list_prepend: FuncId,
+    list_append: FuncId,
+    map_empty: FuncId,
+    map_put: FuncId,
+    map_get: FuncId,
+    map_contains: FuncId,
+    map_size: FuncId,
+    json_parse: FuncId,
+    json_encode: FuncId,
 }
 
 fn declare_runtime(module: &mut ObjectModule) -> R<Runtime> {
@@ -100,6 +115,10 @@ fn declare_runtime(module: &mut ObjectModule) -> R<Runtime> {
         "axiom_make_none",
         "axiom_make_ok",
         "axiom_make_err",
+        "axiom_list_singleton",
+        "axiom_map_size",
+        "axiom_json_parse",
+        "axiom_json_encode",
     ];
     let binary = [
         "axiom_add",
@@ -125,19 +144,30 @@ fn declare_runtime(module: &mut ObjectModule) -> R<Runtime> {
         "axiom_write_file",
         "axiom_deep_copy",
         "axiom_array_relocate",
+        "axiom_text_index_of",
+        "axiom_text_split",
+        "axiom_text_join",
+        "axiom_text_ends_with",
+        "axiom_list_prepend",
+        "axiom_list_append",
     ];
     let ternary = [
         "axiom_array_set",
         "axiom_array_slice",
         "axiom_text_slice",
         "axiom_return_escape",
+        "axiom_map_get",
+        "axiom_map_contains",
     ];
+    let quad = ["axiom_map_put"];
     let zeroarg = [
         "axiom_loop_enter",
         "axiom_loop_iter_begin",
         "axiom_loop_iter_commit",
         "axiom_loop_exit_begin",
         "axiom_loop_exit_commit",
+        "axiom_list_empty",
+        "axiom_map_empty",
     ];
     let mut ids: Map<String, FuncId> = Map::new();
     for name in zeroarg {
@@ -178,6 +208,19 @@ fn declare_runtime(module: &mut ObjectModule) -> R<Runtime> {
         sig.params.push(AbiParam::new(I64));
         sig.params.push(AbiParam::new(I64));
         sig.params.push(AbiParam::new(I64));
+        sig.returns.push(AbiParam::new(I64));
+        ids.insert(
+            name.into(),
+            module
+                .declare_function(name, Linkage::Import, &sig)
+                .map_err(|e| format!("codegen: {e}"))?,
+        );
+    }
+    for name in quad {
+        let mut sig = module.make_signature();
+        for _ in 0..4 {
+            sig.params.push(AbiParam::new(I64));
+        }
         sig.returns.push(AbiParam::new(I64));
         ids.insert(
             name.into(),
@@ -244,12 +287,36 @@ fn declare_runtime(module: &mut ObjectModule) -> R<Runtime> {
         deep_copy: ids["axiom_deep_copy"],
         array_relocate: ids["axiom_array_relocate"],
         return_escape: ids["axiom_return_escape"],
+        text_index_of: ids["axiom_text_index_of"],
+        text_split: ids["axiom_text_split"],
+        text_join: ids["axiom_text_join"],
+        ends_with: ids["axiom_text_ends_with"],
+        list_empty: ids["axiom_list_empty"],
+        list_singleton: ids["axiom_list_singleton"],
+        list_prepend: ids["axiom_list_prepend"],
+        list_append: ids["axiom_list_append"],
+        map_empty: ids["axiom_map_empty"],
+        map_put: ids["axiom_map_put"],
+        map_get: ids["axiom_map_get"],
+        map_contains: ids["axiom_map_contains"],
+        map_size: ids["axiom_map_size"],
+        json_parse: ids["axiom_json_parse"],
+        json_encode: ids["axiom_json_encode"],
     })
 }
 
 fn truthy(b: &mut FunctionBuilder, value: Value) -> Value {
     let zero = b.ins().iconst(I64, 0);
     b.ins().icmp(IntCC::NotEqual, value, zero)
+}
+
+fn key_kind(ty: &Ty) -> R<u64> {
+    match ty {
+        Ty::Bool => Ok(0),
+        Ty::Int(..) => Ok(1),
+        Ty::Text => Ok(2),
+        _ => Err("Map key must be Bool, Integer or Text".into()),
+    }
 }
 
 #[derive(Clone)]
@@ -373,10 +440,7 @@ impl DescTable {
                 variants: vec![],
             },
             Ty::Record(name) => {
-                let rec = module
-                    .records
-                    .iter()
-                    .find(|r| &r.name == name)
+                let rec = find_record_decl(module, name)
                     .ok_or_else(|| format!("codegen: unknown record {name}"))?;
                 let mut fields = vec![];
                 for (_, fty) in &rec.fields {
@@ -391,10 +455,7 @@ impl DescTable {
                 }
             }
             Ty::Enum(name) => {
-                let decl = module
-                    .enums
-                    .iter()
-                    .find(|e| &e.name == name)
+                let decl = find_enum_decl(module, name)
                     .ok_or_else(|| format!("codegen: unknown enum {name}"))?;
                 let mut variants: Vec<Vec<u32>> = vec![];
                 for (_, payload) in &decl.variants {
@@ -423,6 +484,20 @@ impl DescTable {
                 kind: 7,
                 a: self.intern(ok, module)?,
                 b: self.intern(err, module)?,
+                fields: vec![],
+                variants: vec![],
+            },
+            Ty::List(elem) => DescDef {
+                kind: 8,
+                a: self.intern(elem, module)?,
+                b: 0,
+                fields: vec![],
+                variants: vec![],
+            },
+            Ty::Map(key, value) => DescDef {
+                kind: 9,
+                a: self.intern(key, module)?,
+                b: self.intern(value, module)?,
                 fields: vec![],
                 variants: vec![],
             },
@@ -476,10 +551,15 @@ struct Layout {
 
 fn build_layout(module: &Module) -> R<Layout> {
     let mut record_fields = Map::new();
+    for rec in builtin_records() {
+        record_fields.insert(rec.name.clone(), rec.fields);
+    }
     for rec in &module.records {
         record_fields.insert(rec.name.clone(), rec.fields.clone());
     }
     let mut enum_variants = Map::new();
+    let json = builtin_json_enum();
+    enum_variants.insert(json.name.clone(), json.variants);
     for decl in &module.enums {
         enum_variants.insert(decl.name.clone(), decl.variants.clone());
     }
@@ -584,7 +664,11 @@ impl Cg<'_> {
         if let Some(encoded) = op.strip_prefix("@typed:") {
             return decode_ty(encoded);
         }
-        if x.1.is_empty() && !op.starts_with("record_new:") && !op.starts_with("enum_new:") {
+        if x.1.is_empty()
+            && !op.starts_with("record_new:")
+            && !op.starts_with("enum_new:")
+            && !op.starts_with('@')
+        {
             if matches!(op, "true" | "false") {
                 return Ok(Ty::Bool);
             }
@@ -597,9 +681,11 @@ impl Cg<'_> {
             return Err(format!("codegen: unknown type for variable {op}").into());
         }
         match op {
-            "neg" | "-" | "*" | "/" | "%" | "@length" => Ok(Ty::Int(None, None)),
+            "neg" | "-" | "*" | "/" | "%" | "@length" | "@text_index_of" | "@map_size" => {
+                Ok(Ty::Int(None, None))
+            }
             "not" | "and" | "or" | "==" | "!=" | "<" | "<=" | ">" | ">=" | "forall_b"
-            | "exists_b" | "@starts_with" => Ok(Ty::Bool),
+            | "exists_b" | "@starts_with" | "@ends_with" | "@map_contains" => Ok(Ty::Bool),
             "+" => {
                 if self.expr_type(&x.1[0], types)? == Ty::Text {
                     Ok(Ty::Text)
@@ -607,7 +693,22 @@ impl Cg<'_> {
                     Ok(Ty::Int(None, None))
                 }
             }
-            "@concat" | "@trim" | "@int_to_text" => Ok(Ty::Text),
+            "@concat" | "@trim" | "@int_to_text" | "@join" | "@json_encode" => Ok(Ty::Text),
+            "@split" => Ok(Ty::List(Box::new(Ty::Text))),
+            "@json_parse" => Ok(Ty::Result(
+                Box::new(Ty::Enum("Json".into())),
+                Box::new(Ty::Text),
+            )),
+            "@list_singleton" => Ok(Ty::List(Box::new(self.expr_type(&x.1[0], types)?))),
+            "@list_prepend" => self.expr_type(&x.1[1], types),
+            "@list_append" | "@map_put" => self.expr_type(&x.1[0], types),
+            "@map_get" => match self.expr_type(&x.1[0], types)? {
+                Ty::Map(_, value) => Ok(Ty::Option(value)),
+                _ => Err("codegen: map_get expects a Map".into()),
+            },
+            "@list_empty" | "@map_empty" => {
+                Err("codegen: list_empty/map_empty requires type context".into())
+            }
             "@parse_int" => Ok(Ty::Result(
                 Box::new(Ty::Int(None, None)),
                 Box::new(Ty::Text),
@@ -623,7 +724,7 @@ impl Cg<'_> {
                 Err(_) => self.expr_type(&x.1[2], types),
             },
             "index" => match self.expr_type(&x.1[0], types)? {
-                Ty::Array(elem) | Ty::Slice(elem) => Ok(*elem),
+                Ty::Array(elem) | Ty::Slice(elem) | Ty::List(elem) => Ok(*elem),
                 Ty::Text => Ok(Ty::Text),
                 _ => Err("codegen: index expects an array or slice".into()),
             },
@@ -659,6 +760,9 @@ impl Cg<'_> {
                         .ok_or("codegen: malformed match arm")?;
                     let (variant, pats_text) =
                         rest.split_once(':').ok_or("codegen: malformed match arm")?;
+                    if variant == "_" {
+                        return self.expr_type(&arm.1[0], types);
+                    }
                     if let Some((_, payload)) = variants.iter().find(|(v, _)| v == variant) {
                         let pats: Vec<&str> = if pats_text.is_empty() {
                             vec![]
@@ -737,7 +841,11 @@ impl Cg<'_> {
             };
             return Ok(self.call_rt(b, id, &[value]));
         }
-        if x.1.is_empty() && !op.starts_with("record_new:") && !op.starts_with("enum_new:") {
+        if x.1.is_empty()
+            && !op.starts_with("record_new:")
+            && !op.starts_with("enum_new:")
+            && !op.starts_with('@')
+        {
             if let Ok(n) = op.parse::<N>() {
                 return Ok(self.literal(b, &n));
             }
@@ -800,6 +908,78 @@ impl Cg<'_> {
             let a = self.emit(b, &x.1[0], vals, types)?;
             return Ok(self.call_rt(b, self.rt.parse_bool, &[a]));
         }
+        if op == "@text_index_of" {
+            let a = self.emit(b, &x.1[0], vals, types)?;
+            let c = self.emit(b, &x.1[1], vals, types)?;
+            return Ok(self.call_rt(b, self.rt.text_index_of, &[a, c]));
+        }
+        if op == "@ends_with" {
+            let a = self.emit(b, &x.1[0], vals, types)?;
+            let c = self.emit(b, &x.1[1], vals, types)?;
+            return Ok(self.call_rt(b, self.rt.ends_with, &[a, c]));
+        }
+        if op == "@split" {
+            let a = self.emit(b, &x.1[0], vals, types)?;
+            let c = self.emit(b, &x.1[1], vals, types)?;
+            return Ok(self.call_rt(b, self.rt.text_split, &[a, c]));
+        }
+        if op == "@join" {
+            let a = self.emit(b, &x.1[0], vals, types)?;
+            let c = self.emit(b, &x.1[1], vals, types)?;
+            return Ok(self.call_rt(b, self.rt.text_join, &[a, c]));
+        }
+        if op == "@list_empty" {
+            return Ok(self.call_rt(b, self.rt.list_empty, &[]));
+        }
+        if op == "@list_singleton" {
+            let a = self.emit(b, &x.1[0], vals, types)?;
+            return Ok(self.call_rt(b, self.rt.list_singleton, &[a]));
+        }
+        if op == "@list_prepend" {
+            let a = self.emit(b, &x.1[0], vals, types)?;
+            let xs = self.emit(b, &x.1[1], vals, types)?;
+            return Ok(self.call_rt(b, self.rt.list_prepend, &[a, xs]));
+        }
+        if op == "@list_append" {
+            let a = self.emit(b, &x.1[0], vals, types)?;
+            let xs = self.emit(b, &x.1[1], vals, types)?;
+            return Ok(self.call_rt(b, self.rt.list_append, &[a, xs]));
+        }
+        if op == "@map_empty" {
+            return Ok(self.call_rt(b, self.rt.map_empty, &[]));
+        }
+        if op == "@map_put" {
+            let m = self.emit(b, &x.1[0], vals, types)?;
+            let k = self.emit(b, &x.1[1], vals, types)?;
+            let v = self.emit(b, &x.1[2], vals, types)?;
+            let kind = key_kind(&self.expr_type(&x.1[1], types)?)?;
+            let kind = b.ins().iconst(I64, kind as i64);
+            return Ok(self.call_rt(b, self.rt.map_put, &[m, k, v, kind]));
+        }
+        if op == "@map_get" || op == "@map_contains" {
+            let m = self.emit(b, &x.1[0], vals, types)?;
+            let k = self.emit(b, &x.1[1], vals, types)?;
+            let kind = key_kind(&self.expr_type(&x.1[1], types)?)?;
+            let kind = b.ins().iconst(I64, kind as i64);
+            let id = if op == "@map_get" {
+                self.rt.map_get
+            } else {
+                self.rt.map_contains
+            };
+            return Ok(self.call_rt(b, id, &[m, k, kind]));
+        }
+        if op == "@map_size" {
+            let m = self.emit(b, &x.1[0], vals, types)?;
+            return Ok(self.call_rt(b, self.rt.map_size, &[m]));
+        }
+        if op == "@json_parse" {
+            let a = self.emit(b, &x.1[0], vals, types)?;
+            return Ok(self.call_rt(b, self.rt.json_parse, &[a]));
+        }
+        if op == "@json_encode" {
+            let a = self.emit(b, &x.1[0], vals, types)?;
+            return Ok(self.call_rt(b, self.rt.json_encode, &[a]));
+        }
         if op == "@old" {
             return Err("codegen: old is not executable".into());
         }
@@ -829,8 +1009,6 @@ impl Cg<'_> {
                 if x.1.len() != 2 || !x.1[1].1.is_empty() {
                     return Err("codegen: malformed field access".into());
                 }
-                let base = self.emit(b, &x.1[0], vals, types)?;
-                let field = &x.1[1].0;
                 let base_ty = self.expr_type(&x.1[0], types)?;
                 let Ty::Record(name) = base_ty else {
                     return Err("codegen: field access expects a record".into());
@@ -840,10 +1018,12 @@ impl Cg<'_> {
                     .record_fields
                     .get(&name)
                     .ok_or_else(|| format!("codegen: unknown record {name}"))?;
+                let field = &x.1[1].0;
                 let index = fields
                     .iter()
                     .position(|(n, _)| n == field)
                     .ok_or_else(|| format!("codegen: unknown field {field} in {name}"))?;
+                let base = self.emit(b, &x.1[0], vals, types)?;
                 let mem = MemFlagsData::trusted();
                 Ok(b.ins().load(I64, mem, base, (index * 8) as i32))
             }
@@ -970,24 +1150,36 @@ impl Cg<'_> {
                         .strip_prefix("arm:")
                         .ok_or("codegen: malformed match arm")?;
                     let (variant, _) = rest.split_once(':').ok_or("codegen: malformed arm")?;
-                    let tag_idx = match &scrut_ty {
-                        Ty::Option(_) => match variant {
-                            "Some" => 1,
-                            "None" => 0,
-                            _ => return Err(format!("codegen: unknown variant {variant}").into()),
-                        },
-                        Ty::Result(..) => match variant {
-                            "Ok" => 0,
-                            "Err" => 1,
-                            _ => return Err(format!("codegen: unknown variant {variant}").into()),
-                        },
-                        Ty::Enum(name) => self
-                            .layout
-                            .enum_variants
-                            .get(name)
-                            .and_then(|vs| vs.iter().position(|(v, _)| v == variant))
-                            .ok_or_else(|| format!("codegen: unknown variant {variant}"))?,
-                        _ => return Err("codegen: match expects an enum".into()),
+                    let tag_idx = if variant == "_" {
+                        0
+                    } else {
+                        match &scrut_ty {
+                            Ty::Option(_) => match variant {
+                                "Some" => 1,
+                                "None" => 0,
+                                _ => {
+                                    return Err(
+                                        format!("codegen: unknown variant {variant}").into()
+                                    );
+                                }
+                            },
+                            Ty::Result(..) => match variant {
+                                "Ok" => 0,
+                                "Err" => 1,
+                                _ => {
+                                    return Err(
+                                        format!("codegen: unknown variant {variant}").into()
+                                    );
+                                }
+                            },
+                            Ty::Enum(name) => self
+                                .layout
+                                .enum_variants
+                                .get(name)
+                                .and_then(|vs| vs.iter().position(|(v, _)| v == variant))
+                                .ok_or_else(|| format!("codegen: unknown variant {variant}"))?,
+                            _ => return Err("codegen: match expects an enum".into()),
+                        }
                     };
                     arm_tags.push(tag_idx);
                 }
@@ -1011,10 +1203,15 @@ impl Cg<'_> {
                         .ok_or("codegen: malformed match arm")?;
                     let (variant, pats_text) =
                         rest.split_once(':').ok_or("codegen: malformed arm")?;
-                    let (_, payload) = variants_decl
-                        .iter()
-                        .find(|(v, _)| v == variant)
-                        .ok_or_else(|| format!("codegen: unknown variant {variant}"))?;
+                    let payload: Vec<Ty> = if variant == "_" {
+                        vec![]
+                    } else {
+                        variants_decl
+                            .iter()
+                            .find(|(v, _)| v == variant)
+                            .map(|(_, payload)| payload.clone())
+                            .ok_or_else(|| format!("codegen: unknown variant {variant}"))?
+                    };
                     let pats: Vec<&str> = if pats_text.is_empty() {
                         vec![]
                     } else {
@@ -1803,7 +2000,13 @@ fn param_kind(ty: &Ty) -> u8 {
         Ty::Text => 4,
         Ty::Array(elem) if elem.boolean() => 3,
         Ty::Array(_) => 2,
-        Ty::Record(_) | Ty::Enum(_) | Ty::Option(_) | Ty::Result(..) | Ty::Slice(_) => 0,
+        Ty::Record(_)
+        | Ty::Enum(_)
+        | Ty::Option(_)
+        | Ty::Result(..)
+        | Ty::Slice(_)
+        | Ty::List(_)
+        | Ty::Map(..) => 0,
     }
 }
 
@@ -1819,7 +2022,9 @@ fn result_kind(ty: Option<&Ty>) -> u8 {
             | Ty::Enum(_)
             | Ty::Option(_)
             | Ty::Result(..)
-            | Ty::Slice(_),
+            | Ty::Slice(_)
+            | Ty::List(_)
+            | Ty::Map(..),
         ) => 2,
     }
 }
