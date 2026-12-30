@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Reproduce the S1 guard/release/Rust benchmark table.
+"""Reproduce the guard/release/Rust benchmark table for S1-S3.
 
 Usage:
     python bench/run.py
@@ -20,7 +20,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 BENCH = ROOT / "bench"
-RUNS = 5
+RUNS = 11
 
 BENCHMARKS = [
     {
@@ -41,8 +41,8 @@ BENCHMARKS = [
     },
     {
         "name": "numeric_loop",
-        "args": lambda: ["1000000"],
-        "note": "10^6 multiply/modulo steps (S2 pending)",
+        "args": lambda: ["5000000"],
+        "note": "5 * 10^6 multiply/modulo steps",
     },
     {
         "name": "text_json",
@@ -107,7 +107,7 @@ def display_path(path: str) -> str:
 
 def render_report(rows: list[dict], compiler: str, z3: str) -> str:
     lines = []
-    lines.append("# AxiomForge · Результаты устранения доказанных проверок (S1, первый срез)")
+    lines.append("# AxiomForge · Результаты устранения доказанных проверок (S1–S3)")
     lines.append("")
     lines.append("Отчёт сгенерирован командой `python bench/run.py --write-report docs/check-elision-results.md`.")
     lines.append("")
@@ -150,7 +150,8 @@ def render_report(rows: list[dict], compiler: str, z3: str) -> str:
     lines.append("")
     lines.append("- **array_pass**: все 32 чтения массива доказаны (`BoundsRead`); release снимает 32 проверки и ускоряет цикл на 10^6 итераций.")
     lines.append("- **binary_search**: доказанные `a[mid]` и границы окна; release снимает проверки индексации, но на коротких итерациях заметную долю занимают арены циклов M1 и вызовы точной арифметики.")
-    lines.append("- **numeric_loop** и **text_json**: срез S1 не снимает арифметические/текстовые проверки (это S2/S3); guard и release совпадают, соответственно равны и числа. S2 требует доказанных диапазонов операндов и ещё не реализован.")
+    lines.append("- **numeric_loop**: инвариант ограничивает `acc` коротким диапазоном; S2 снимает машинные `imul`/`iadd`/`srem` для `acc`, тогда как шаг счётчика и сравнение цикла остаются проверяемыми, потому что `rounds` не ограничен сверху.")
+    lines.append("- **text_json**: текстовые и JSON-операции (`split`/`join`/`json_*`) не оптимизируются срезами S2/S3, элизий 0; разница времени — шум измерения. Срезы и `assert` проверяются отдельными дифференциальными тестами.")
     lines.append("- Guard-режим на всех программах сохраняет прежний машинный код и статистически показывает `guards_elided = 0`; release применяет только записи `ProofSet` из артефакта `AXIOM_VERIFIED_V3`.")
     lines.append("")
     return "\n".join(lines)

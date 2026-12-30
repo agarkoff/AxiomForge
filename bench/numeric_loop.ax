@@ -1,6 +1,6 @@
-// Numeric benchmark: LCG-style multiply/modulo loop. S2 (machine arithmetic)
-// is not part of the S1 slice; guard and release therefore both call the
-// exact-integer runtime here.
+// Numeric benchmark: LCG-style multiply/modulo loop. The invariant bounds
+// `acc` to the short range, so S2 proves all arithmetic in the update is
+// short and release emits machine multiply/add/remainder instead of calls.
 entry proc numeric_loop(rounds: Integer) -> Integer
     require rounds >= 0
     ensure true
@@ -9,6 +9,7 @@ entry proc numeric_loop(rounds: Integer) -> Integer
     var acc: Integer := 1;
     while i < rounds
         invariant 0 <= i and i <= rounds
+        invariant 0 <= acc and acc < 2147483648
         decreases rounds - i
     {
         acc := (acc * 1103515245 + 12345) % 2147483648;

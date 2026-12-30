@@ -119,6 +119,9 @@ fn alloc_big_box(value: Big) -> u64 {
     ptr as u64
 }
 fn alloc_text_box(value: String) -> u64 {
+    if value.len() as u128 > SMALL_MAX as u128 {
+        fault("text length is too large");
+    }
     let ptr = Box::into_raw(Box::new(value));
     with_arena(|m| {
         let id = m.target();
@@ -779,6 +782,13 @@ pub extern "C" fn axiom_text_slice(ptr: u64, lo: u64, hi: u64) -> u64 {
     make_text(chars[lower..upper].iter().collect())
 }
 #[unsafe(no_mangle)]
+pub extern "C" fn axiom_text_slice_unchecked(ptr: u64, lo: u64, hi: u64) -> u64 {
+    let lower = decode_small(lo) as usize;
+    let upper = decode_small(hi) as usize;
+    let chars: Vec<char> = text_ref(ptr).chars().collect();
+    make_text(chars[lower..upper].iter().collect())
+}
+#[unsafe(no_mangle)]
 pub extern "C" fn axiom_text_eq(a: u64, b: u64) -> u64 {
     bool_value(text_ref(a) == text_ref(b))
 }
@@ -1137,6 +1147,16 @@ pub extern "C" fn axiom_array_slice(ptr: u64, lo: u64, hi: u64) -> u64 {
     if lower > upper || upper > arr.len as usize {
         fault("array slice out of bounds");
     }
+    let values = unsafe {
+        std::slice::from_raw_parts(arr.data, arr.len as usize)[lower..upper].to_vec()
+    };
+    make_array(values)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_array_slice_unchecked(ptr: u64, lo: u64, hi: u64) -> u64 {
+    let arr = array_ref(ptr);
+    let lower = decode_small(lo) as usize;
+    let upper = decode_small(hi) as usize;
     let values = unsafe {
         std::slice::from_raw_parts(arr.data, arr.len as usize)[lower..upper].to_vec()
     };

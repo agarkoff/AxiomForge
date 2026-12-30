@@ -43,6 +43,7 @@ struct Runtime {
     array_get: FuncId,
     array_set: FuncId,
     array_slice: FuncId,
+    array_slice_unchecked: FuncId,
     fail: FuncId,
     alloc: FuncId,
     text_literal: FuncId,
@@ -55,6 +56,7 @@ struct Runtime {
     text_ge: FuncId,
     text_concat: FuncId,
     text_slice: FuncId,
+    text_slice_unchecked: FuncId,
     starts_with: FuncId,
     trim: FuncId,
     parse_int: FuncId,
@@ -172,7 +174,9 @@ fn declare_runtime(module: &mut ObjectModule) -> R<Runtime> {
     let ternary = [
         "axiom_array_set",
         "axiom_array_slice",
+        "axiom_array_slice_unchecked",
         "axiom_text_slice",
+        "axiom_text_slice_unchecked",
         "axiom_return_escape",
         "axiom_map_get",
         "axiom_map_contains",
@@ -277,6 +281,7 @@ fn declare_runtime(module: &mut ObjectModule) -> R<Runtime> {
         array_get: ids["axiom_array_get"],
         array_set: ids["axiom_array_set"],
         array_slice: ids["axiom_array_slice"],
+        array_slice_unchecked: ids["axiom_array_slice_unchecked"],
         fail,
         alloc: ids["axiom_alloc"],
         text_literal: ids["axiom_text_literal"],
@@ -289,6 +294,7 @@ fn declare_runtime(module: &mut ObjectModule) -> R<Runtime> {
         text_ge: ids["axiom_text_ge"],
         text_concat: ids["axiom_text_concat"],
         text_slice: ids["axiom_text_slice"],
+        text_slice_unchecked: ids["axiom_text_slice_unchecked"],
         starts_with: ids["axiom_text_starts_with"],
         trim: ids["axiom_text_trim"],
         parse_int: ids["axiom_parse_int"],
@@ -735,6 +741,108 @@ impl Cg<'_> {
         elided
     }
 
+    fn take_short_div_guard(&mut self, node: Option<u64>, kind: ProofKind) -> bool {
+        let elided = self.mode == ElisionMode::Release
+            && node.is_some_and(|node_id| {
+                self.proofs
+                    .is_proven(self.symbol, node_id, ProofKind::NonZeroDivisor)
+                    && self.proofs.is_proven(self.symbol, node_id, kind)
+            });
+        self.stats.borrow_mut().record_guard(kind, elided);
+        elided
+    }
+
+    fn decode_small(&mut self, b: &mut FunctionBuilder, value: Value) -> Value {
+        let one = b.ins().iconst(I64, 1);
+        b.ins().sshr(value, one)
+    }
+
+    fn encode_small_value(&mut self, b: &mut FunctionBuilder, value: Value) -> Value {
+        let one = b.ins().iconst(I64, 1);
+        let shifted = b.ins().ishl(value, one);
+        b.ins().bor(shifted, one)
+    }
+
+    fn emit_short_arith(
+        &mut self,
+        b: &mut FunctionBuilder,
+        op: &str,
+        lhs: Value,
+        rhs: Value,
+        node: Option<u64>,
+    ) -> Value {
+        let (kind, allow_div) = match op {
+            "+" => (ProofKind::ShortAdd, false),
+            "-" => (ProofKind::ShortSub, false),
+            "*" => (ProofKind::ShortMul, false),
+            "/" => (ProofKind::ShortDiv, true),
+            "%" => (ProofKind::ShortRem, true),
+            _ => unreachable!(),
+        };
+        let elided = if allow_div {
+            self.take_short_div_guard(node, kind)
+        } else {
+            self.take_guard(node, kind)
+        };
+        if elided {
+            let a = self.decode_small(b, lhs);
+            let c = self.decode_small(b, rhs);
+            let value = match op {
+                "+" => b.ins().iadd(a, c),
+                "-" => b.ins().isub(a, c),
+                "*" => b.ins().imul(a, c),
+                "/" => b.ins().sdiv(a, c),
+                "%" => b.ins().srem(a, c),
+                _ => unreachable!(),
+            };
+            return self.encode_small_value(b, value);
+        }
+        let id = match op {
+            "+" => self.rt.add,
+            "-" => self.rt.sub,
+            "*" => self.rt.mul,
+            "/" => self.rt.div,
+            "%" => self.rt.rem,
+            _ => unreachable!(),
+        };
+        self.call_rt(b, id, &[lhs, rhs])
+    }
+
+    fn emit_short_cmp(
+        &mut self,
+        b: &mut FunctionBuilder,
+        op: &str,
+        lhs: Value,
+        rhs: Value,
+        node: Option<u64>,
+    ) -> Value {
+        if self.take_guard(node, ProofKind::ShortCmp) {
+            let a = self.decode_small(b, lhs);
+            let c = self.decode_small(b, rhs);
+            let cc = match op {
+                "==" => IntCC::Equal,
+                "!=" => IntCC::NotEqual,
+                "<" => IntCC::SignedLessThan,
+                "<=" => IntCC::SignedLessThanOrEqual,
+                ">" => IntCC::SignedGreaterThan,
+                ">=" => IntCC::SignedGreaterThanOrEqual,
+                _ => unreachable!(),
+            };
+            let flag = b.ins().icmp(cc, a, c);
+            return b.ins().uextend(I64, flag);
+        }
+        let id = match op {
+            "==" => self.rt.eq,
+            "!=" => self.rt.ne,
+            "<" => self.rt.lt,
+            "<=" => self.rt.le,
+            ">" => self.rt.gt,
+            ">=" => self.rt.ge,
+            _ => unreachable!(),
+        };
+        self.call_rt(b, id, &[lhs, rhs])
+    }
+
     fn emit_proven_index_load(
         &mut self,
         b: &mut FunctionBuilder,
@@ -828,7 +936,7 @@ impl Cg<'_> {
     }
 
     fn expr_type(&self, x: &E, types: &Map<String, Ty>) -> R<Ty> {
-        let op = x.0.as_str();
+        let (op, _) = split_node_id(x.0.as_str());
         if op == "text_lit" {
             return Ok(Ty::Text);
         }
@@ -986,7 +1094,7 @@ impl Cg<'_> {
         vals: &Map<String, Value>,
         types: &Map<String, Ty>,
     ) -> R<Value> {
-        let op = x.0.as_str();
+        let (op, node_id) = split_node_id(x.0.as_str());
         if op == "true" {
             return Ok(b.ins().iconst(I64, 1));
         }
@@ -1062,8 +1170,15 @@ impl Cg<'_> {
                     let base = self.emit(b, &x.1[0], vals, types)?;
                     let lo = self.emit(b, &x.1[1], vals, types)?;
                     let hi = self.emit(b, &x.1[2], vals, types)?;
+                    let elided = self.take_guard(node_id, ProofKind::SliceRange);
                     let id = if ty == Ty::Text {
-                        self.rt.text_slice
+                        if elided {
+                            self.rt.text_slice_unchecked
+                        } else {
+                            self.rt.text_slice
+                        }
+                    } else if elided {
+                        self.rt.array_slice_unchecked
                     } else {
                         self.rt.array_slice
                     };
@@ -1187,7 +1302,7 @@ impl Cg<'_> {
                 let array = self.emit(b, &x.1[0], vals, types)?;
                 let index = self.emit(b, &x.1[1], vals, types)?;
                 if matches!(base_ty, Ty::Array(_) | Ty::Slice(_))
-                    && self.take_guard(index_node_id(op), ProofKind::BoundsRead)
+                    && self.take_guard(node_id, ProofKind::BoundsRead)
                 {
                     return Ok(self.emit_proven_index_load(b, array, index));
                 }
@@ -1476,6 +1591,11 @@ impl Cg<'_> {
             }
             "neg" => {
                 let a = self.emit(b, &x.1[0], vals, types)?;
+                if self.take_guard(node_id, ProofKind::ShortNeg) {
+                    let value = self.decode_small(b, a);
+                    let negated = b.ins().ineg(value);
+                    return Ok(self.encode_small_value(b, negated));
+                }
                 Ok(self.call_rt(b, self.rt.neg, &[a]))
             }
             "if" => {
@@ -1541,6 +1661,8 @@ impl Cg<'_> {
                         self.rt.text_ne
                     };
                     Ok(self.call_rt(b, id, &[a, c]))
+                } else if matches!(lty, Ty::Int(..)) {
+                    Ok(self.emit_short_cmp(b, op, a, c, node_id))
                 } else {
                     let id = if op == "==" { self.rt.eq } else { self.rt.ne };
                     Ok(self.call_rt(b, id, &[a, c]))
@@ -1550,20 +1672,23 @@ impl Cg<'_> {
                 let lty = self.expr_type(&x.1[0], types)?;
                 let a = self.emit(b, &x.1[0], vals, types)?;
                 let c = self.emit(b, &x.1[1], vals, types)?;
-                let id = if lty == Ty::Text {
-                    match op {
+                if lty == Ty::Text {
+                    let id = match op {
                         "<" => self.rt.text_lt,
                         "<=" => self.rt.text_le,
                         ">" => self.rt.text_gt,
                         _ => self.rt.text_ge,
-                    }
-                } else {
-                    match op {
-                        "<" => self.rt.lt,
-                        "<=" => self.rt.le,
-                        ">" => self.rt.gt,
-                        _ => self.rt.ge,
-                    }
+                    };
+                    return Ok(self.call_rt(b, id, &[a, c]));
+                }
+                if matches!(lty, Ty::Int(..)) {
+                    return Ok(self.emit_short_cmp(b, op, a, c, node_id));
+                }
+                let id = match op {
+                    "<" => self.rt.lt,
+                    "<=" => self.rt.le,
+                    ">" => self.rt.gt,
+                    _ => self.rt.ge,
                 };
                 Ok(self.call_rt(b, id, &[a, c]))
             }
@@ -1573,6 +1698,9 @@ impl Cg<'_> {
                 let c = self.emit(b, &x.1[1], vals, types)?;
                 if op == "+" && lty == Ty::Text {
                     return Ok(self.call_rt(b, self.rt.text_concat, &[a, c]));
+                }
+                if matches!(lty, Ty::Int(..)) {
+                    return Ok(self.emit_short_arith(b, op, a, c, node_id));
                 }
                 let id = match op {
                     "+" => self.rt.add,
@@ -1931,9 +2059,12 @@ fn emit_proc_stmts(
                     let _ = cg.call_rt(b, cg.rt.array_set, &[ptr, idx, val]);
                 }
             }
-            Stmt::Assert(cond) => {
+            Stmt::Assert(cond, node) => {
                 let vals = snapshot(b, vars);
                 let value = cg.emit(b, cond, &vals, types)?;
+                if cg.take_guard((*node != 0).then_some(*node), ProofKind::AssertTrue) {
+                    continue;
+                }
                 let ok_block = b.create_block();
                 let fail_block = b.create_block();
                 let cond = truthy(b, value);
@@ -2598,7 +2729,7 @@ fn collect_text_literals_stmts(stmts: &[Stmt], out: &mut Vec<String>) {
                 }
                 collect_text_literals_stmts(body, out);
             }
-            Stmt::Assert(cond) => collect_text_literals_expr(cond, out),
+            Stmt::Assert(cond, _) => collect_text_literals_expr(cond, out),
             Stmt::Return(Some(value)) => collect_text_literals_expr(value, out),
             Stmt::Call { args, .. } => {
                 for arg in args {

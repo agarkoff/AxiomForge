@@ -1200,8 +1200,8 @@ fn translate_stmts(
                     .collect::<R<Vec<_>>>()?,
                 body: translate_stmts(body, index, raws, const_exprs, &scope)?,
             },
-            Stmt::Assert(cond) => {
-                Stmt::Assert(translate_expr(cond, index, raws, const_exprs, &scope)?)
+            Stmt::Assert(cond, _) => {
+                Stmt::Assert(translate_expr(cond, index, raws, const_exprs, &scope)?, 0)
             }
             Stmt::Return(value) => Stmt::Return(
                 value
@@ -1259,11 +1259,66 @@ fn translate_stmts(
     Ok(out)
 }
 
+fn needs_node_id(op: &str) -> bool {
+    matches!(
+        op,
+        "index"
+            | "+"
+            | "-"
+            | "*"
+            | "/"
+            | "%"
+            | "neg"
+            | "<"
+            | "<="
+            | ">"
+            | ">="
+            | "=="
+            | "!="
+            | "@slice"
+    )
+}
+
 fn assign_expr_node_ids(x: &mut E, next: &mut u64) {
-    if x.0 == "index" {
+    if x.0 == "text_lit" {
+        return;
+    }
+    if needs_node_id(&x.0) {
         let id = *next;
         *next += 1;
-        x.0 = format!("index#{id}");
+        x.0 = format!("{}#{id}", x.0);
+    }
+    match x.0.as_str() {
+        "field" => {
+            assign_expr_node_ids(&mut x.1[0], next);
+            return;
+        }
+        s if s.starts_with("record_new:") => {
+            for i in (1..x.1.len()).step_by(2) {
+                assign_expr_node_ids(&mut x.1[i], next);
+            }
+            return;
+        }
+        "record_update" => {
+            assign_expr_node_ids(&mut x.1[0], next);
+            for i in (2..x.1.len()).step_by(2) {
+                assign_expr_node_ids(&mut x.1[i], next);
+            }
+            return;
+        }
+        "forall_b" | "exists_b" => {
+            for i in 1..x.1.len() {
+                assign_expr_node_ids(&mut x.1[i], next);
+            }
+            return;
+        }
+        "forall_u" | "exists_u" => {
+            if x.1.len() > 1 {
+                assign_expr_node_ids(&mut x.1[1], next);
+            }
+            return;
+        }
+        _ => {}
     }
     for child in &mut x.1 {
         assign_expr_node_ids(child, next);
@@ -1296,7 +1351,11 @@ fn assign_stmt_node_ids(stmts: &mut [Stmt], next: &mut u64) {
                 assign_expr_node_ids(cond, next);
                 assign_stmt_node_ids(body, next);
             }
-            Stmt::Assert(cond) => assign_expr_node_ids(cond, next),
+            Stmt::Assert(cond, node) => {
+                *node = *next;
+                *next += 1;
+                assign_expr_node_ids(cond, next);
+            }
             Stmt::Return(Some(value)) => assign_expr_node_ids(value, next),
             Stmt::Block(body) => assign_stmt_node_ids(body, next),
             Stmt::Call { args, .. } => {

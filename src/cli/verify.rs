@@ -8,7 +8,21 @@ use crate::modules;
 use crate::outcome;
 use crate::proofs::ProofSet;
 
-pub(super) fn run(mut options: Options) -> R<()> {
+pub(super) fn run(options: Options) -> R<()> {
+    // Symbolic execution of large event-driven modules is deeply recursive on
+    // Windows' default main-thread stack; run it on a dedicated stack.
+    let handle = std::thread::Builder::new()
+        .name("axiom-verify".into())
+        .stack_size(16 * 1024 * 1024)
+        .spawn(move || run_inner(options))
+        .map_err(|e| format!("cannot start verification thread: {e}"))?;
+    match handle.join() {
+        Ok(result) => result,
+        Err(_) => Err("verification worker panicked".into()),
+    }
+}
+
+fn run_inner(mut options: Options) -> R<()> {
     use std::io::BufRead;
     let mut gate = String::new();
     std::io::stdin()

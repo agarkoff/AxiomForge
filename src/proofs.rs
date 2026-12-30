@@ -11,15 +11,29 @@ pub(crate) enum ProofKind {
     NonZeroDivisor,
     SliceRange,
     AssertTrue,
+    ShortAdd,
+    ShortSub,
+    ShortMul,
+    ShortDiv,
+    ShortRem,
+    ShortNeg,
+    ShortCmp,
 }
 
 impl ProofKind {
-    pub(crate) const ALL: [ProofKind; 5] = [
+    pub(crate) const ALL: [ProofKind; 12] = [
         Self::BoundsRead,
         Self::BoundsWrite,
         Self::NonZeroDivisor,
         Self::SliceRange,
         Self::AssertTrue,
+        Self::ShortAdd,
+        Self::ShortSub,
+        Self::ShortMul,
+        Self::ShortDiv,
+        Self::ShortRem,
+        Self::ShortNeg,
+        Self::ShortCmp,
     ];
 
     pub(crate) fn as_str(self) -> &'static str {
@@ -29,6 +43,13 @@ impl ProofKind {
             Self::NonZeroDivisor => "NonZeroDivisor",
             Self::SliceRange => "SliceRange",
             Self::AssertTrue => "AssertTrue",
+            Self::ShortAdd => "ShortAdd",
+            Self::ShortSub => "ShortSub",
+            Self::ShortMul => "ShortMul",
+            Self::ShortDiv => "ShortDiv",
+            Self::ShortRem => "ShortRem",
+            Self::ShortNeg => "ShortNeg",
+            Self::ShortCmp => "ShortCmp",
         }
     }
 

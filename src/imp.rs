@@ -173,7 +173,7 @@ fn check_expr(
     expected: Option<&Ty>,
 ) -> R<Ty> {
     budget::tick()?;
-    let op = x.0.as_str();
+    let (op, _) = split_node_id(x.0.as_str());
     if op == "text_lit" {
         if x.1.len() != 1 || !x.1[0].1.is_empty() {
             return Err("malformed text literal".into());
@@ -1128,7 +1128,7 @@ fn check_stmts(
                     loop_depth + 1,
                 )?;
             }
-            Stmt::Assert(cond) => {
+            Stmt::Assert(cond, _) => {
                 let env = env_of(vars);
                 if check_expr(cond, &env, ctx, &Map::new(), false, false, Some(&Ty::Bool))?
                     != Ty::Bool
@@ -1577,7 +1577,8 @@ fn typecheck_module(module: &Module) -> R<()> {
         }
     }
     fn collect_expr_calls(x: &E, out: &mut BTreeSet<String>) {
-        if let Some(name) = x.0.strip_prefix('@')
+        let (op, _) = split_node_id(x.0.as_str());
+        if let Some(name) = op.strip_prefix('@')
             && !registry::is_builtin_function(name)
         {
             out.insert(name.to_string());
@@ -2014,6 +2015,37 @@ struct PendingSite {
     condition: String,
 }
 
+const SHORT_MIN_TEXT: &str = "-4611686018427387904";
+const SHORT_MAX_TEXT: &str = "4611686018427387903";
+
+fn short_range(term: &str) -> String {
+    format!("(and (<= {SHORT_MIN_TEXT} {term}) (<= {term} {SHORT_MAX_TEXT}))")
+}
+
+fn short_range_all(terms: &[&str]) -> String {
+    let mut out = "true".to_string();
+    for term in terms {
+        out = and_s(out, short_range(term));
+    }
+    out
+}
+
+#[derive(Clone)]
+struct PendingProof {
+    node_id: u64,
+    kind: ProofKind,
+    goal: String,
+    guards: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+struct ProofQuery {
+    node_id: u64,
+    kind: ProofKind,
+    assumptions: Vec<String>,
+    goal: String,
+}
+
 #[derive(Default)]
 struct SmtBuilder {
     datatypes: String,
@@ -2084,11 +2116,50 @@ struct Vc<'a> {
     current_measure: Option<String>,
     current_symbol: String,
     pending_sites: Vec<PendingSite>,
+    pending_proofs: Vec<PendingProof>,
+    proof_guards: Vec<String>,
+    proof_queries: Vec<ProofQuery>,
     rec_assumptions: Vec<String>,
     invariant_stack: Vec<String>,
 }
 
 impl Vc<'_> {
+    fn record_short_proof(
+        &mut self,
+        node_id: Option<u64>,
+        bound: &Map<String, SVal>,
+        kind: ProofKind,
+        goal: String,
+    ) {
+        if !bound.is_empty() {
+            return;
+        }
+        let Some(node_id) = node_id else {
+            return;
+        };
+        self.pending_proofs.push(PendingProof {
+            node_id,
+            kind,
+            goal,
+            guards: self.proof_guards.clone(),
+        });
+    }
+
+    fn flush_proofs(&mut self, assumptions: &[String]) {
+        for pending in self.pending_proofs.drain(..) {
+            let mut all = assumptions.to_vec();
+            all.extend(pending.guards);
+            let mut seen = BTreeSet::new();
+            all.retain(|item| seen.insert(item.clone()));
+            self.proof_queries.push(ProofQuery {
+                node_id: pending.node_id,
+                kind: pending.kind,
+                assumptions: all,
+                goal: pending.goal,
+            });
+        }
+    }
+
     fn take_sites(&mut self, goal: &str) -> Vec<(u64, ProofKind)> {
         let mut taken = Vec::new();
         self.pending_sites.retain(|site| {
@@ -2253,7 +2324,7 @@ impl Vc<'_> {
         result: Option<&SVal>,
     ) -> R<Ty> {
         budget::tick()?;
-        let op = x.0.as_str();
+        let (op, _) = split_node_id(x.0.as_str());
         if op == "text_lit" {
             return Ok(Ty::Text);
         }
@@ -2450,7 +2521,7 @@ impl Vc<'_> {
         expected: Option<&Ty>,
     ) -> R<(String, String)> {
         budget::tick()?;
-        let op = x.0.as_str();
+        let (op, node_id) = split_node_id(x.0.as_str());
         if op == "text_lit" {
             if x.1.len() != 1 || !x.1[0].1.is_empty() {
                 return Err("malformed text literal".into());
@@ -2568,6 +2639,13 @@ impl Vc<'_> {
                 let (hi, dhi) = self.encode(&x.1[2], state, old, bound, result)?;
                 let mut def = and_s(and_s(db, dlo), dhi);
                 let bounds = format!("(and (<= 0 {lo}) (<= {lo} {hi}) (<= {hi} (str.len {base})))");
+                if let Some(node_id) = node_id {
+                    self.pending_sites.push(PendingSite {
+                        node_id,
+                        kind: ProofKind::SliceRange,
+                        condition: bounds.clone(),
+                    });
+                }
                 def = and_s(def, bounds);
                 let term = format!("(str.substr {base} {lo} (- {hi} {lo}))");
                 return Ok((term, def));
@@ -2577,6 +2655,13 @@ impl Vc<'_> {
             let (hi, dhi) = self.encode(&x.1[2], state, old, bound, result)?;
             let mut def = and_s(and_s(da, dlo), dhi);
             let bounds = format!("(and (<= 0 {lo}) (<= {lo} {hi}) (<= {hi} {}))", arr.len);
+            if let Some(node_id) = node_id {
+                self.pending_sites.push(PendingSite {
+                    node_id,
+                    kind: ProofKind::SliceRange,
+                    condition: bounds.clone(),
+                });
+            }
             def = and_s(def, bounds);
             let key = arr_key(&arr.elem);
             let data = self.smt.slice_data(&arr.elem, &arr.elems, &lo, &hi)?;
@@ -2710,7 +2795,14 @@ impl Vc<'_> {
         match op {
             "neg" => {
                 let (a, da) = enc(self, &x.1[0])?;
-                Ok((format!("(- {a})"), da))
+                let term = format!("(- {a})");
+                self.record_short_proof(
+                    node_id,
+                    bound,
+                    ProofKind::ShortNeg,
+                    short_range_all(&[&a, &term]),
+                );
+                Ok((term, da))
             }
             "not" => {
                 let (a, da) = enc(self, &x.1[0])?;
@@ -2733,7 +2825,7 @@ impl Vc<'_> {
                 let (idx, di) = enc(self, &x.1[1])?;
                 let bounds = format!("(and (<= 0 {idx}) (< {idx} {}))", arr.len);
                 if matches!(base_ty, Ty::Array(_) | Ty::Slice(_))
-                    && let Some(node_id) = index_node_id(op)
+                    && let Some(node_id) = node_id
                 {
                     self.pending_sites.push(PendingSite {
                         node_id,
@@ -2802,10 +2894,17 @@ impl Vc<'_> {
                         .ok()
                         .or_else(|| self.infer_ty(&x.1[2], state, bound, result).ok())
                 });
-                let (a, da) =
-                    self.encode_typed(&x.1[1], state, old, bound, result, branch_ty.as_ref())?;
-                let (b, db) =
-                    self.encode_typed(&x.1[2], state, old, bound, result, branch_ty.as_ref())?;
+                let saved = self.proof_guards.len();
+                self.proof_guards.push(c.clone());
+                let then_result =
+                    self.encode_typed(&x.1[1], state, old, bound, result, branch_ty.as_ref());
+                self.proof_guards.truncate(saved);
+                let (a, da) = then_result?;
+                self.proof_guards.push(format!("(not {c})"));
+                let else_result =
+                    self.encode_typed(&x.1[2], state, old, bound, result, branch_ty.as_ref());
+                self.proof_guards.truncate(saved);
+                let (b, db) = else_result?;
                 Ok((
                     format!("(ite {c} {a} {b})"),
                     and_s(dc, format!("(ite {c} {da} {db})")),
@@ -2813,7 +2912,11 @@ impl Vc<'_> {
             }
             "and" => {
                 let (a, da) = enc(self, &x.1[0])?;
-                let (b, db) = enc(self, &x.1[1])?;
+                let saved = self.proof_guards.len();
+                self.proof_guards.push(a.clone());
+                let rhs = enc(self, &x.1[1]);
+                self.proof_guards.truncate(saved);
+                let (b, db) = rhs?;
                 Ok((
                     format!("(and {a} {b})"),
                     and_s(da, format!("(=> {a} {db})")),
@@ -2821,7 +2924,11 @@ impl Vc<'_> {
             }
             "or" => {
                 let (a, da) = enc(self, &x.1[0])?;
-                let (b, db) = enc(self, &x.1[1])?;
+                let saved = self.proof_guards.len();
+                self.proof_guards.push(format!("(not {a})"));
+                let rhs = enc(self, &x.1[1]);
+                self.proof_guards.truncate(saved);
+                let (b, db) = rhs?;
                 Ok((
                     format!("(or {a} {b})"),
                     and_s(da, format!("(=> (not {a}) {db})")),
@@ -2836,17 +2943,42 @@ impl Vc<'_> {
                 }
                 let (a, da) = enc(self, &x.1[0])?;
                 let (b, db) = enc(self, &x.1[1])?;
-                Ok((format!("(+ {a} {b})"), and_s(da, db)))
+                let term = format!("(+ {a} {b})");
+                self.record_short_proof(
+                    node_id,
+                    bound,
+                    ProofKind::ShortAdd,
+                    short_range_all(&[&a, &b, &term]),
+                );
+                Ok((term, and_s(da, db)))
             }
-            "-" | "*" | "==" | "!=" => {
+            "-" | "*" => {
                 let (a, da) = enc(self, &x.1[0])?;
                 let (b, db) = enc(self, &x.1[1])?;
-                let s = match op {
-                    "==" => "=",
-                    "!=" => "distinct",
-                    _ => op,
+                let term = format!("({op} {a} {b})");
+                let kind = if op == "-" {
+                    ProofKind::ShortSub
+                } else {
+                    ProofKind::ShortMul
                 };
-                Ok((format!("({s} {a} {b})"), and_s(da, db)))
+                self.record_short_proof(node_id, bound, kind, short_range_all(&[&a, &b, &term]));
+                Ok((term, and_s(da, db)))
+            }
+            "==" | "!=" => {
+                let lty = self.infer_ty(&x.1[0], state, bound, result)?;
+                let (a, da) = enc(self, &x.1[0])?;
+                let (b, db) = enc(self, &x.1[1])?;
+                let s = if op == "==" { "=" } else { "distinct" };
+                let term = format!("({s} {a} {b})");
+                if matches!(lty, Ty::Int(..)) {
+                    self.record_short_proof(
+                        node_id,
+                        bound,
+                        ProofKind::ShortCmp,
+                        short_range_all(&[&a, &b]),
+                    );
+                }
+                Ok((term, and_s(da, db)))
             }
             "<" | "<=" | ">" | ">=" => {
                 let lty = self.infer_ty(&x.1[0], state, bound, result)?;
@@ -2862,6 +2994,14 @@ impl Vc<'_> {
                 } else {
                     format!("({op} {a} {b})")
                 };
+                if matches!(lty, Ty::Int(..)) {
+                    self.record_short_proof(
+                        node_id,
+                        bound,
+                        ProofKind::ShortCmp,
+                        short_range_all(&[&a, &b]),
+                    );
+                }
                 Ok((term, and_s(da, db)))
             }
             "/" | "%" => {
@@ -2875,7 +3015,26 @@ impl Vc<'_> {
                 } else {
                     format!("(- {a} (* {b} {q}))")
                 };
-                Ok((term, and_s(and_s(da, db), format!("(distinct {b} 0)"))))
+                let nonzero = format!("(distinct {b} 0)");
+                if let Some(node_id) = node_id {
+                    self.pending_sites.push(PendingSite {
+                        node_id,
+                        kind: ProofKind::NonZeroDivisor,
+                        condition: nonzero.clone(),
+                    });
+                }
+                let safe_min = format!("(not (and (= {a} {SHORT_MIN_TEXT}) (= {b} -1)))");
+                let condition = and_s(
+                    short_range_all(&[&a, &b, &term]),
+                    and_s(nonzero.clone(), safe_min),
+                );
+                let kind = if op == "/" {
+                    ProofKind::ShortDiv
+                } else {
+                    ProofKind::ShortRem
+                };
+                self.record_short_proof(node_id, bound, kind, condition);
+                Ok((term, and_s(and_s(da, db), nonzero)))
             }
             "field" => {
                 if x.1.len() != 2 || !x.1[1].1.is_empty() {
@@ -3126,7 +3285,7 @@ impl Vc<'_> {
         result: Option<&SVal>,
         expected: Option<&Ty>,
     ) -> R<(String, String)> {
-        let op = x.0.as_str();
+        let (op, _) = split_node_id(x.0.as_str());
         if builtin_id(op) == Some(registry::BuiltinFn::TextIndexOf) {
             if x.1.len() != 2 {
                 return Err("text_index_of expects two arguments".into());
@@ -3472,6 +3631,7 @@ fn check_return(
             check_defined(vc, &ctx, def.clone(), "return value");
             let ctx2 = add_ctx(&ctx, &[def]);
             check_domain(vc, &ctx2, ty, &term, "return result domain")?;
+            vc.flush_proofs(&ctx2);
             let res = SVal {
                 term,
                 ty: ty.clone(),
@@ -3579,6 +3739,7 @@ fn exec_builtin_call(
         arg_terms.push(term);
     }
     let pre_ctx = add_ctx(&ctx, &arg_assumes);
+    vc.flush_proofs(&pre_ctx);
     use registry::BuiltinProc as P;
     match registry::builtin_proc_id(name) {
         Some(P::SleepMs) => {
@@ -3768,6 +3929,7 @@ fn exec_call(
             );
         }
     }
+    vc.flush_proofs(&ctx2);
     let (pterm, pdef) = encode_to_smt(vc, &callee.p, &callee_pre, None)?;
     check_defined(vc, &ctx2, pdef.clone(), "callee precondition definedness");
     check_goal(vc, &add_ctx(&ctx2, &[pdef]), pterm, "callee precondition");
@@ -3991,6 +4153,20 @@ fn exec_while(
         inv_loop_defs.push(d);
     }
     let (cond_term, cond_def) = encode_to_smt(vc, cond, &loop_state, None)?;
+    let mut cond_ctx = base.to_vec();
+    cond_ctx.extend(inv_loop_defs.iter().cloned());
+    cond_ctx.extend(inv_loop_terms.iter().cloned());
+    check_defined(
+        vc,
+        &cond_ctx,
+        cond_def.clone(),
+        "loop condition definedness",
+    );
+    let mut cond_proof_ctx = cond_ctx.clone();
+    if cond_def != "true" {
+        cond_proof_ctx.push(cond_def.clone());
+    }
+    vc.flush_proofs(&cond_proof_ctx);
     let mut head_assume = vec![];
     for d in &inv_loop_defs {
         if d != "true" {
@@ -4105,6 +4281,11 @@ fn exec_stmts(
                     let ctx2 = add_ctx(&ctx, &[def]);
                     check_domain(vc, &ctx2, ty, &term, "local initializer domain")?;
                     let dom = vc.domain(ty, &term)?;
+                    let mut proof_ctx = ctx2.clone();
+                    if dom != "true" {
+                        proof_ctx.push(dom.clone());
+                    }
+                    vc.flush_proofs(&proof_ctx);
                     let mut st = path.state.clone();
                     st.vars.insert(
                         name.clone(),
@@ -4136,6 +4317,11 @@ fn exec_stmts(
                     let ctx2 = add_ctx(&ctx, &[def]);
                     check_domain(vc, &ctx2, &target.ty, &term, "assignment domain")?;
                     let dom = vc.domain(&target.ty, &term)?;
+                    let mut proof_ctx = ctx2.clone();
+                    if dom != "true" {
+                        proof_ctx.push(dom.clone());
+                    }
+                    vc.flush_proofs(&proof_ctx);
                     let mut st = path.state.clone();
                     st.vars.insert(
                         name.clone(),
@@ -4170,7 +4356,7 @@ fn exec_stmts(
                     let (val, dv) = encode_expected(vc, value, &path.state, None, Some(&arr.elem))?;
                     check_defined(vc, &ctx, di.clone(), "array index definedness");
                     check_defined(vc, &ctx, dv.clone(), "array value definedness");
-                    let ctx2 = add_ctx(&ctx, &[di, dv]);
+                    let ctx2 = add_ctx(&ctx, &[di.clone(), dv.clone()]);
                     let bounds = format!("(and (<= 0 {idx}) (< {idx} {}))", arr.len);
                     if *node != 0 {
                         vc.pending_sites.push(PendingSite {
@@ -4181,6 +4367,7 @@ fn exec_stmts(
                     }
                     check_goal(vc, &ctx2, bounds, "array index bounds");
                     check_domain(vc, &ctx2, &arr.elem, &val, "array element domain")?;
+                    vc.flush_proofs(&add_ctx(&ctx, &[di, dv]));
                     let mut st = path.state.clone();
                     let new_elems = format!("(store {} {idx} {val})", arr.elems);
                     st.arrays.insert(
@@ -4197,10 +4384,18 @@ fn exec_stmts(
                         control: Control::Normal,
                     });
                 }
-                Stmt::Assert(cond) => {
+                Stmt::Assert(cond, node) => {
                     let (t, d) = encode_to_smt(vc, cond, &path.state, None)?;
                     check_defined(vc, &ctx, d.clone(), "assert definedness");
-                    let ctx2 = add_ctx(&ctx, &[d]);
+                    let ctx2 = add_ctx(&ctx, std::slice::from_ref(&d));
+                    vc.flush_proofs(&ctx2);
+                    if *node != 0 {
+                        vc.pending_sites.push(PendingSite {
+                            node_id: *node,
+                            kind: ProofKind::AssertTrue,
+                            condition: t.clone(),
+                        });
+                    }
                     check_goal(vc, &ctx2, t.clone(), "assertion");
                     let mut assume = path.assume;
                     assume.push(t);
@@ -4221,6 +4416,7 @@ fn exec_stmts(
                     let (ct, cd) = encode_to_smt(vc, cond, &path.state, None)?;
                     check_defined(vc, &ctx, cd.clone(), "if condition definedness");
                     let cond_ctx = add_ctx(&ctx, &[cd]);
+                    vc.flush_proofs(&cond_ctx);
                     let mut then_ctx = cond_ctx.clone();
                     then_ctx.push(ct.clone());
                     let mut then_path = Path {
@@ -4324,6 +4520,7 @@ fn verify_pure_function(vc: &mut Vc, f: &Fun) -> R<()> {
     let mut base2 = add_ctx(&base, &[bd]);
     base2.extend(vc.rec_assumptions.clone());
     check_domain(vc, &base2, &f.out, &bt, "body result domain")?;
+    vc.flush_proofs(&base2);
     let result = SVal {
         term: bt,
         ty: f.out.clone(),
@@ -4878,7 +5075,7 @@ struct DataFeatures {
 }
 
 fn scan_feature_expr(x: &E, features: &mut DataFeatures) {
-    let op = x.0.as_str();
+    let (op, _) = split_node_id(x.0.as_str());
     if is_index_op(op) {
         features.list_ops = true;
     }
@@ -4980,7 +5177,7 @@ fn scan_feature_stmts(stmts: &[Stmt], features: &mut DataFeatures) {
                 }
                 scan_feature_stmts(body, features);
             }
-            Stmt::Assert(expr) => scan_feature_expr(expr, features),
+            Stmt::Assert(expr, _) => scan_feature_expr(expr, features),
             Stmt::Return(Some(value)) => scan_feature_expr(value, features),
             Stmt::Block(body) => scan_feature_stmts(body, features),
             Stmt::Call { args, mode, .. } => {
@@ -5165,7 +5362,131 @@ fn datatype_declarations(
     Ok(out)
 }
 
-fn collect_proven(vc: &Vc, out: &mut Vec<ProvenObligation>) {
+fn solve_proof_queries(
+    smt: &SmtBuilder,
+    queries: &[ProofQuery],
+    z3: &str,
+) -> Vec<(u64, ProofKind)> {
+    if queries.is_empty() {
+        return vec![];
+    }
+    let remaining = match budget::remaining_ms() {
+        Ok(ms) => ms,
+        Err(_) => return vec![],
+    };
+    if remaining < 500 {
+        return vec![];
+    }
+    let mut declarations = String::new();
+    for (name, sort) in &smt.decls {
+        declarations += &format!("(declare-const {name} {sort})\n");
+    }
+    let mut extra_decls = String::new();
+    for decl in &smt.extra_decls {
+        extra_decls += decl;
+        extra_decls.push('\n');
+    }
+    let mut groups: Map<Vec<String>, Vec<usize>> = Map::new();
+    for (index, query) in queries.iter().enumerate() {
+        groups
+            .entry(query.assumptions.clone())
+            .or_default()
+            .push(index);
+    }
+    let mut script = format!(
+        "(set-option :timeout 80)\n(set-option :memory_max_size {})\n{}{extra_decls}{declarations}",
+        budget::memory_mb(),
+        smt.datatypes
+    );
+    let mut ordered = Vec::with_capacity(queries.len());
+    for (assumptions, indices) in groups {
+        script.push_str("(push 1)\n");
+        for assumption in &assumptions {
+            script.push_str(&format!("(assert {assumption})\n"));
+        }
+        for index in indices {
+            let query = &queries[index];
+            script.push_str(&format!(
+                "; proof {} {}\n(push 1)\n(assert (not {}))\n(check-sat)\n(pop 1)\n",
+                query.node_id,
+                query.kind.as_str(),
+                query.goal
+            ));
+            ordered.push(index);
+        }
+        script.push_str("(pop 1)\n");
+    }
+    let cap_ms = (remaining / 3).clamp(150, 800);
+    let Ok(mut child) = Command::new(z3)
+        .args(["-in", "-smt2"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    else {
+        return vec![];
+    };
+    let Some(mut stdin) = child.stdin.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return vec![];
+    };
+    if stdin.write_all(script.as_bytes()).is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+        return vec![];
+    }
+    drop(stdin);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(cap_ms);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                break;
+            }
+        }
+    }
+    let Ok(output) = child.wait_with_output() else {
+        return vec![];
+    };
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let lines: Vec<&str> = stdout
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    if lines.len() != ordered.len()
+        || lines
+            .iter()
+            .any(|line| !matches!(*line, "sat" | "unsat" | "unknown" | "timeout"))
+    {
+        return vec![];
+    }
+    let mut proven: Map<(u64, ProofKind), bool> = Map::new();
+    for query in queries {
+        proven.entry((query.node_id, query.kind)).or_insert(true);
+    }
+    for (position, index) in ordered.iter().enumerate() {
+        let query = &queries[*index];
+        if lines[position] != "unsat" {
+            proven.insert((query.node_id, query.kind), false);
+        }
+    }
+    proven
+        .into_iter()
+        .filter_map(|((node_id, kind), ok)| ok.then_some((node_id, kind)))
+        .collect()
+}
+
+fn collect_proven(vc: &Vc, z3: &str, out: &mut Vec<ProvenObligation>) {
     for check in &vc.smt.obligations {
         for &(node_id, kind) in &check.sites {
             out.push(ProvenObligation {
@@ -5174,6 +5495,13 @@ fn collect_proven(vc: &Vc, out: &mut Vec<ProvenObligation>) {
                 kind,
             });
         }
+    }
+    for (node_id, kind) in solve_proof_queries(&vc.smt, &vc.proof_queries, z3) {
+        out.push(ProvenObligation {
+            symbol: vc.current_symbol.clone(),
+            node_id,
+            kind,
+        });
     }
 }
 
@@ -5219,6 +5547,9 @@ pub(super) fn verify_module(
             current_measure: None,
             current_symbol: rec.name.clone(),
             pending_sites: vec![],
+            pending_proofs: vec![],
+            proof_guards: vec![],
+            proof_queries: vec![],
             rec_assumptions: vec![],
             invariant_stack: vec![],
         };
@@ -5257,7 +5588,7 @@ pub(super) fn verify_module(
         }
         run_solver(&vc.smt, z3)
             .map_err(|d| locate_verify(d, &rec.loc, &rec.name).context(rec.name.clone()))?;
-        collect_proven(&vc, &mut proven);
+        collect_proven(&vc, z3, &mut proven);
         lines.push(format!("{}: verified record invariant", rec.name));
     }
     // Verify pure functions first.
@@ -5276,6 +5607,9 @@ pub(super) fn verify_module(
             current_measure: None,
             current_symbol: f.name.clone(),
             pending_sites: vec![],
+            pending_proofs: vec![],
+            proof_guards: vec![],
+            proof_queries: vec![],
             rec_assumptions: vec![],
             invariant_stack: vec![],
         };
@@ -5283,7 +5617,7 @@ pub(super) fn verify_module(
             .map_err(|d| locate_verify(d, &f.loc, &f.name).context(f.name.clone()))?;
         run_solver(&vc.smt, z3)
             .map_err(|d| locate_verify(d, &f.loc, &f.name).context(f.name.clone()))?;
-        collect_proven(&vc, &mut proven);
+        collect_proven(&vc, z3, &mut proven);
         let body = f.body.as_ref().ok_or("missing body")?;
         lines.push(format!("{}: verified {body}", f.name));
     }
@@ -5306,6 +5640,9 @@ pub(super) fn verify_module(
             current_measure: None,
             current_symbol: p.name.clone(),
             pending_sites: vec![],
+            pending_proofs: vec![],
+            proof_guards: vec![],
+            proof_queries: vec![],
             rec_assumptions: vec![],
             invariant_stack: vec![],
         };
@@ -5313,7 +5650,7 @@ pub(super) fn verify_module(
             .map_err(|d| locate_verify(d, &p.loc, &p.name).context(p.name.clone()))?;
         run_solver(&vc.smt, z3)
             .map_err(|d| locate_verify(d, &p.loc, &p.name).context(p.name.clone()))?;
-        collect_proven(&vc, &mut proven);
+        collect_proven(&vc, z3, &mut proven);
         lines.push(format!("{}: verified proc", p.name));
     }
     Ok((module, lines, proven))

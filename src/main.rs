@@ -40,8 +40,16 @@ pub(crate) fn is_index_op(op: &str) -> bool {
     op == "index" || op.starts_with("index#")
 }
 
-pub(crate) fn index_node_id(op: &str) -> Option<u64> {
-    op.strip_prefix("index#")?.parse().ok()
+pub(crate) fn split_node_id(op: &str) -> (&str, Option<u64>) {
+    if let Some((base, id)) = op.rsplit_once('#')
+        && !base.is_empty()
+        && !id.is_empty()
+        && id.bytes().all(|b| b.is_ascii_digit())
+        && let Ok(node_id) = id.parse::<u64>()
+    {
+        return (base, Some(node_id));
+    }
+    (op, None)
 }
 
 fn e(s: &str, v: Vec<E>) -> E {
@@ -59,7 +67,7 @@ fn both(a: E, b: E) -> E {
 impl std::fmt::Display for E {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         let a = &self.1;
-        match self.0.as_str() {
+        match split_node_id(self.0.as_str()).0 {
             s if a.is_empty()
                 && !s.starts_with('@')
                 && !s.starts_with("record_new:")
@@ -226,7 +234,7 @@ enum Stmt {
         decreases: Vec<E>,
         body: Vec<Stmt>,
     },
-    Assert(E),
+    Assert(E, u64),
     Return(Option<E>),
     Block(Vec<Stmt>),
     Break,
@@ -955,7 +963,7 @@ impl Parser {
         if self.take("assert") {
             let cond = self.expr(0)?;
             self.need(";")?;
-            return Ok(Stmt::Assert(cond));
+            return Ok(Stmt::Assert(cond, 0));
         }
         if self.take("return") {
             if self.take(";") {
