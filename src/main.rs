@@ -1046,6 +1046,7 @@ impl Parser {
                 let ty = self.ty()?;
                 self.need("=")?;
                 let expr = self.expr(0)?;
+                self.take(";");
                 module.consts.push(ConstDecl { name, ty, expr });
                 continue;
             }

@@ -75,6 +75,17 @@ fn module_artifact_detects_imported_source_tamper() {
 }
 
 #[test]
+fn const_declaration_accepts_optional_semicolon() {
+    let module = parse_module(
+        "const X: Integer = 1;\nconst Y: Integer = X\nentry fn main() -> Integer\n    ensure result == Y\n    body Y\n",
+    )
+    .unwrap();
+    assert_eq!(module.consts.len(), 2);
+    assert_eq!(module.consts[0].name, "X");
+    assert_eq!(module.consts[1].name, "Y");
+}
+
+#[test]
 fn entry_is_declared_in_source() {
     let module = parse_module("entry fn f()->Integer ensure result==1 body 1").unwrap();
     assert!(module.funs[0].entry);
