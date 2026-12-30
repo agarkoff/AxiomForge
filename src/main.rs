@@ -1,11 +1,11 @@
 use num_bigint::BigInt as N;
-use std::collections::BTreeMap as Map;
+use std::collections::{BTreeMap as Map, BTreeSet};
 mod outcome;
-use outcome::{Diagnostic, Kind, Obligation, Verification};
+use outcome::{Diagnostic, Kind};
 type R<T> = Result<T, Diagnostic>;
+type Env = Map<String, N>;
 mod budget;
-mod contract;
-mod derive;
+mod modules;
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Ty {
     Bool,
@@ -19,12 +19,6 @@ enum Ty {
     Result(Box<Ty>, Box<Ty>),
 }
 impl Ty {
-    fn range(&self) -> (Option<N>, Option<N>) {
-        match self {
-            Self::Int(a, b) => (a.clone(), b.clone()),
-            _ => unreachable!(),
-        }
-    }
     fn boolean(&self) -> bool {
         matches!(self, Self::Bool)
     }
@@ -104,6 +98,7 @@ impl std::fmt::Display for E {
                     )
                 }
             }
+            s if s.starts_with("@typed:") => write!(f, "{}", a[0]),
             "match" => {
                 write!(f, "(match {} {{", a[0])?;
                 for arm in &a[1..] {
@@ -213,6 +208,20 @@ struct Module {
     procs: Vec<Proc>,
     records: Vec<RecordDecl>,
     enums: Vec<EnumDecl>,
+    imports: Vec<ImportDecl>,
+    consts: Vec<ConstDecl>,
+    aliases: Vec<(String, Ty)>,
+}
+#[derive(Clone, Debug)]
+struct ImportDecl {
+    name: String,
+    alias: String,
+}
+#[derive(Clone, Debug)]
+struct ConstDecl {
+    name: String,
+    ty: Ty,
+    expr: E,
 }
 #[derive(Clone, Debug)]
 struct RecordDecl {
@@ -229,6 +238,7 @@ struct Parser {
     t: Vec<String>,
     i: usize,
     types: Map<String, Ty>,
+    aliases: BTreeSet<String>,
     nesting: usize,
 }
 impl Parser {
@@ -260,8 +270,17 @@ impl Parser {
     }
     fn name(&mut self) -> R<String> {
         let s = self.pop()?;
-        if !ident(&s)||"fn proc type entry Array Integer Bool Text String Slice Option Result true false if then else not and or in result require requires ensure ensures body var let while invariant decreases assert return reads modifies effects forall exists old length call break continue record enum match".split_whitespace().any(|w|w==s){return Err(format!("invalid name {s}").into())}
+        if !ident(&s)||"fn proc type entry Array Integer Bool Text String Slice Option Result true false if then else not and or in result require requires ensure ensures body var let while invariant decreases assert return reads modifies effects forall exists old length call break continue record enum match import as const".split_whitespace().any(|w|w==s){return Err(format!("invalid name {s}").into())}
         Ok(s)
+    }
+    fn qualified_name(&mut self) -> R<String> {
+        let first = self.name()?;
+        if self.aliases.contains(&first) && self.take(".") {
+            let second = self.name()?;
+            Ok(format!("{first}.{second}"))
+        } else {
+            Ok(first)
+        }
     }
     fn bound(&mut self) -> R<N> {
         let neg = self.take("-");
@@ -271,6 +290,10 @@ impl Parser {
     }
     fn ty(&mut self) -> R<Ty> {
         let s = self.pop()?;
+        if ident(&s) && self.take(".") {
+            let name = self.name()?;
+            return Ok(Ty::Record(format!("{s}.{name}")));
+        }
         match s.as_str() {
             "Bool" => Ok(Ty::Bool),
             "Integer" if self.take("[") => {
@@ -551,6 +574,22 @@ impl Parser {
             _ if s == "Some" || s == "Ok" || s == "Err" => {
                 Err(format!("{s} expects one argument").into())
             }
+            _ if ident(s) && self.aliases.contains(s) && self.peek() == "." => {
+                self.pop()?;
+                let member = self.name()?;
+                let qual = format!("{s}.{member}");
+                if self.peek() == "::" {
+                    return self.parse_enum_new(&qual);
+                }
+                if self.peek() == "{" && self.record_literal_ahead() {
+                    return self.parse_record_new(&qual);
+                }
+                if self.peek() == "(" {
+                    self.pop()?;
+                    return self.parse_call_expr(&qual);
+                }
+                Ok(leaf(&qual))
+            }
             _ if ident(s) && self.peek() == "::" => self.parse_enum_new(s),
             _ if ident(s) && self.is_record_type(s) && self.record_literal_ahead() => {
                 self.parse_record_new(s)
@@ -649,7 +688,7 @@ impl Parser {
         Ok(body)
     }
     fn parse_call_args(&mut self) -> R<(String, Vec<E>)> {
-        let name = self.name()?;
+        let name = self.qualified_name()?;
         self.need("(")?;
         let mut args = vec![];
         if !self.take(")") {
@@ -806,16 +845,63 @@ impl Parser {
         let mut entry_seen = false;
         while !self.peek().is_empty() {
             budget::tick()?;
+            if self.take("import") {
+                let name = self.name()?;
+                let alias = if self.take("as") {
+                    self.name()?
+                } else {
+                    name.clone()
+                };
+                if module.imports.iter().any(|i| i.name == name) {
+                    return Err(format!("duplicate import of {name}").into());
+                }
+                if module.imports.iter().any(|i| i.alias == alias)
+                    || self.types.contains_key(&alias)
+                    || module.funs.iter().any(|f| f.name == alias)
+                    || module.procs.iter().any(|p| p.name == alias)
+                    || module.consts.iter().any(|c| c.name == alias)
+                {
+                    return Err(format!(
+                        "name conflict: import alias {alias} conflicts with another declaration"
+                    )
+                    .into());
+                }
+                module.imports.push(ImportDecl { name, alias });
+                continue;
+            }
+            if self.take("const") {
+                let name = self.name()?;
+                if module.imports.iter().any(|i| i.alias == name) {
+                    return Err(format!("name conflict with import alias {name}").into());
+                }
+                if self.types.contains_key(&name)
+                    || module.funs.iter().any(|f| f.name == name)
+                    || module.procs.iter().any(|p| p.name == name)
+                    || module.consts.iter().any(|c| c.name == name)
+                {
+                    return Err(format!("duplicate {name}").into());
+                }
+                self.need(":")?;
+                let ty = self.ty()?;
+                self.need("=")?;
+                let expr = self.expr(0)?;
+                module.consts.push(ConstDecl { name, ty, expr });
+                continue;
+            }
             let is_entry = self.take("entry");
             if self.take("record") {
                 if is_entry {
                     return Err("entry must be followed by fn or proc".into());
                 }
                 let name = self.name()?;
+                if module.imports.iter().any(|i| i.alias == name) {
+                    return Err(format!("name conflict with import alias {name}").into());
+                }
                 if module.funs.iter().any(|f| f.name == name)
                     || module.procs.iter().any(|p| p.name == name)
                     || module.records.iter().any(|r| r.name == name)
                     || module.enums.iter().any(|e| e.name == name)
+                    || module.consts.iter().any(|c| c.name == name)
                     || self.types.contains_key(&name)
                 {
                     return Err(format!("duplicate {name}").into());
@@ -855,10 +941,14 @@ impl Parser {
                     return Err("entry must be followed by fn or proc".into());
                 }
                 let name = self.name()?;
+                if module.imports.iter().any(|i| i.alias == name) {
+                    return Err(format!("name conflict with import alias {name}").into());
+                }
                 if module.funs.iter().any(|f| f.name == name)
                     || module.procs.iter().any(|p| p.name == name)
                     || module.records.iter().any(|r| r.name == name)
                     || module.enums.iter().any(|e| e.name == name)
+                    || module.consts.iter().any(|c| c.name == name)
                     || self.types.contains_key(&name)
                 {
                     return Err(format!("duplicate {name}").into());
@@ -898,8 +988,12 @@ impl Parser {
                     return Err("entry must be followed by fn or proc".into());
                 }
                 let name = self.name()?;
+                if module.imports.iter().any(|i| i.alias == name) {
+                    return Err(format!("name conflict with import alias {name}").into());
+                }
                 if module.funs.iter().any(|f| f.name == name)
                     || module.procs.iter().any(|p| p.name == name)
+                    || module.consts.iter().any(|c| c.name == name)
                     || self.types.contains_key(&name)
                 {
                     return Err(format!("duplicate {name}").into());
@@ -909,6 +1003,7 @@ impl Parser {
                 if matches!(t, Ty::Bool | Ty::Int(None, None) | Ty::Array(_)) {
                     return Err("expected range".into());
                 }
+                module.aliases.push((name.clone(), t.clone()));
                 self.types.insert(name, t);
                 continue;
             }
@@ -917,8 +1012,12 @@ impl Parser {
                 self.need("fn")?;
             }
             let name = self.name()?;
+            if module.imports.iter().any(|i| i.alias == name) {
+                return Err(format!("name conflict with import alias {name}").into());
+            }
             if module.funs.iter().any(|f| f.name == name)
                 || module.procs.iter().any(|p| p.name == name)
+                || module.consts.iter().any(|c| c.name == name)
                 || self.types.contains_key(&name)
             {
                 return Err(format!("duplicate {name}").into());
@@ -1032,7 +1131,14 @@ impl Parser {
                 entry: is_entry,
             });
         }
-        if module.funs.is_empty() && module.procs.is_empty() {
+        if module.funs.is_empty()
+            && module.procs.is_empty()
+            && module.consts.is_empty()
+            && module.records.is_empty()
+            && module.enums.is_empty()
+            && module.aliases.is_empty()
+            && module.imports.is_empty()
+        {
             return Err("no functions".into());
         }
         Ok(module)
@@ -1040,6 +1146,102 @@ impl Parser {
 }
 fn ident(s: &str) -> bool {
     s.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+}
+fn encode_ty(ty: &Ty) -> String {
+    match ty {
+        Ty::Bool => "Bool".into(),
+        Ty::Int(l, h) => format!(
+            "Int({},{})",
+            l.as_ref().map(ToString::to_string).unwrap_or_default(),
+            h.as_ref().map(ToString::to_string).unwrap_or_default()
+        ),
+        Ty::Text => "Text".into(),
+        Ty::Array(inner) => format!("Array({})", encode_ty(inner)),
+        Ty::Slice(inner) => format!("Slice({})", encode_ty(inner)),
+        Ty::Record(name) => format!("Record({name})"),
+        Ty::Enum(name) => format!("Enum({name})"),
+        Ty::Option(inner) => format!("Option({})", encode_ty(inner)),
+        Ty::Result(ok, err) => format!("Result({},{})", encode_ty(ok), encode_ty(err)),
+    }
+}
+fn decode_ty(text: &str) -> R<Ty> {
+    fn parse(input: &str, pos: &mut usize) -> R<Ty> {
+        let rest = &input[*pos..];
+        if rest.starts_with("Bool") {
+            *pos += 4;
+            return Ok(Ty::Bool);
+        }
+        if rest.starts_with("Text") {
+            *pos += 4;
+            return Ok(Ty::Text);
+        }
+        for (prefix, kind) in [("Array(", 0u8), ("Slice(", 1), ("Option(", 2)] {
+            if rest.starts_with(prefix) {
+                *pos += prefix.len();
+                let inner = parse(input, pos)?;
+                if !input[*pos..].starts_with(')') {
+                    return Err("malformed encoded type".into());
+                }
+                *pos += 1;
+                let inner = Box::new(inner);
+                return Ok(match kind {
+                    0 => Ty::Array(inner),
+                    1 => Ty::Slice(inner),
+                    _ => Ty::Option(inner),
+                });
+            }
+        }
+        if let Some(body) = rest.strip_prefix("Result(") {
+            let _ = body;
+            *pos += "Result(".len();
+            let ok = parse(input, pos)?;
+            if !input[*pos..].starts_with(',') {
+                return Err("malformed encoded type".into());
+            }
+            *pos += 1;
+            let err = parse(input, pos)?;
+            if !input[*pos..].starts_with(')') {
+                return Err("malformed encoded type".into());
+            }
+            *pos += 1;
+            return Ok(Ty::Result(Box::new(ok), Box::new(err)));
+        }
+        if let Some(end) = rest.find(')') {
+            if rest.starts_with("Int(") {
+                let body = &rest[4..end];
+                let (l, h) = body.split_once(',').ok_or("malformed encoded type")?;
+                let l = if l.is_empty() {
+                    None
+                } else {
+                    Some(l.parse().map_err(|_| "malformed encoded type")?)
+                };
+                let h = if h.is_empty() {
+                    None
+                } else {
+                    Some(h.parse().map_err(|_| "malformed encoded type")?)
+                };
+                *pos += end + 1;
+                return Ok(Ty::Int(l, h));
+            }
+            if rest.starts_with("Record(") {
+                let name = rest["Record(".len()..end].to_string();
+                *pos += end + 1;
+                return Ok(Ty::Record(name));
+            }
+            if rest.starts_with("Enum(") {
+                let name = rest["Enum(".len()..end].to_string();
+                *pos += end + 1;
+                return Ok(Ty::Enum(name));
+            }
+        }
+        Err("malformed encoded type".into())
+    }
+    let mut pos = 0;
+    let ty = parse(text, &mut pos)?;
+    if pos != text.len() {
+        return Err("malformed encoded type".into());
+    }
+    Ok(ty)
 }
 fn parse_module(src: &str) -> R<Module> {
     budget::source(src.len())?;
@@ -1117,646 +1319,30 @@ fn parse_module(src: &str) -> R<Module> {
         t.push(rest[..n].to_string());
         i += n;
     }
+    let mut aliases = BTreeSet::new();
+    for k in 0..t.len() {
+        if t[k] == "import" && k + 1 < t.len() {
+            let name = &t[k + 1];
+            let alias = if k + 3 < t.len() && t[k + 2] == "as" {
+                &t[k + 3]
+            } else {
+                name
+            };
+            if ident(name) && ident(alias) {
+                aliases.insert(alias.clone());
+            }
+        }
+    }
     let mut p = Parser {
         t,
         i: 0,
         types: Map::new(),
+        aliases,
         nesting: 0,
     };
     p.module()
         .map_err(|m| m.context(format!("token {}", p.i + 1)))
 }
-fn parse(src: &str) -> R<Vec<Fun>> {
-    let module = parse_module(src)?;
-    if !module.procs.is_empty() {
-        return Err("procedures require the imperative verification path".into());
-    }
-    Ok(module.funs)
-}
-fn check(x: &E, env: &Map<String, bool>) -> R<bool> {
-    let a = x.1.iter().map(|v| check(v, env)).collect::<R<Vec<_>>>()?;
-    match (x.0.as_str(), a.as_slice()) {
-        ("true" | "false", []) => Ok(true),
-        (s, []) if s.parse::<N>().is_ok() => Ok(false),
-        (s, []) => env
-            .get(s)
-            .copied()
-            .ok_or_else(|| Diagnostic::from(format!("unknown name {s}"))),
-        ("not", [true])
-        | ("and" | "or", [true, true])
-        | ("<" | ">" | "<=" | ">=", [false, false]) => Ok(true),
-        ("==" | "!=", [l, r]) if l == r => Ok(true),
-        ("neg", [false]) | ("+" | "-" | "*" | "/" | "%", [false, false]) => Ok(false),
-        ("guard", [true, r]) => Ok(*r),
-        ("if", [true, l, r]) if l == r => Ok(*l),
-        _ => Err(format!("type error: {x}").into()),
-    }
-}
-fn subst(x: &E, m: &Map<String, E>) -> E {
-    if x.1.is_empty()
-        && let Some(y) = m.get(&x.0)
-    {
-        return y.clone();
-    }
-    e(&x.0, x.1.iter().map(|z| subst(z, m)).collect())
-}
-fn domain(t: &Ty, x: E) -> E {
-    let mut d = leaf("true");
-    if let Ty::Int(l, h) = t {
-        for (op, b) in [(">=", l), ("<=", h)] {
-            if let Some(v) = b {
-                d = both(d, bin(op, x.clone(), leaf(&v.to_string())))
-            }
-        }
-    }
-    d
-}
-type Env = Map<String, N>;
-fn eval(x: &E, m: &Env) -> R<N> {
-    budget::tick()?;
-    let op = x.0.as_str();
-    let z = N::from(0);
-    let one = N::from(1);
-    if x.1.is_empty() {
-        return match op {
-            "true" => Ok(one),
-            "false" => Ok(z),
-            _ => m
-                .get(op)
-                .cloned()
-                .or_else(|| op.parse().ok())
-                .ok_or_else(|| Diagnostic::new(Kind::Internal, format!("unknown {op}"))),
-        };
-    }
-    let a = eval(&x.1[0], m)?;
-    match op {
-        "neg" => return Ok(-a),
-        "not" => return Ok(one - a),
-        "if" => return eval(&x.1[if a == z { 2 } else { 1 }], m),
-        "and" if a == z => return Ok(z),
-        "or" if a == one => return Ok(one),
-        "guard" if a == z => return Err(Diagnostic::new(Kind::Undefined, "invalid call")),
-        _ => (),
-    }
-    let b = eval(&x.1[1], m)?;
-    budget::integer(&a)?;
-    budget::integer(&b)?;
-    if op == "*" {
-        budget::bits(a.bits().saturating_add(b.bits()))?;
-    }
-
-    let value = match op {
-        "guard" | "and" | "or" => b,
-        "+" => a + b,
-        "-" => a - b,
-        "*" => a * b,
-        "/" | "%" if b == z => return Err(Diagnostic::new(Kind::Undefined, "division by zero")),
-        "/" => a / b,
-        "%" => a % b,
-        _ => N::from(match op {
-            "==" => a == b,
-            "!=" => a != b,
-            ">" => a > b,
-            "<" => a < b,
-            ">=" => a >= b,
-            "<=" => a <= b,
-            _ => unreachable!(),
-        } as u8),
-    };
-    budget::integer(&value)?;
-    Ok(value)
-}
-fn yes(x: &E, m: &Env) -> R<bool> {
-    Ok(eval(x, m)? == N::from(1))
-}
-fn values(t: &Ty) -> (Vec<N>, bool) {
-    if t.boolean() {
-        return (vec![0.into(), 1.into()], true);
-    }
-    let (l, h) = t.range();
-    if let (Some(a), Some(b)) = (&l, &h)
-        && b - a < N::from(256)
-    {
-        let mut v = vec![];
-        let mut x = a.clone();
-        while &x <= b {
-            v.push(x.clone());
-            x += 1
-        }
-        return (v, true);
-    }
-    let mut v: Vec<N> = (-2..=4).map(N::from).collect();
-    for n in [&l, &h].into_iter().flatten() {
-        v.extend([n - 1, n.clone(), n + 1])
-    }
-    v.retain(|n| l.as_ref().is_none_or(|a| a <= n) && h.as_ref().is_none_or(|b| n <= b));
-    v.sort();
-    v.dedup();
-    (v, false)
-}
-fn divisor_nonzero(x: &E, f: &Fun) -> bool {
-    interval(x, f).is_some_and(|(l, h)| match (l, h) {
-        (Some(a), Some(b)) => a > N::from(0) || b < N::from(0),
-        _ => false,
-    })
-}
-fn total_expr(x: &E, f: &Fun) -> bool {
-    if x.1.is_empty() {
-        return matches!(x.0.as_str(), "true" | "false")
-            || x.0.parse::<N>().is_ok()
-            || f.args.iter().any(|(k, _)| k == &x.0);
-    }
-    match x.0.as_str() {
-        "neg" | "not" => total_expr(&x.1[0], f),
-        "+" | "-" | "*" | "and" | "or" | "==" | "!=" | "<" | "<=" | ">" | ">=" => {
-            x.1.iter().all(|a| total_expr(a, f))
-        }
-        "if" => {
-            x.1.len() == 3
-                && total_expr(&x.1[0], f)
-                && total_expr(&x.1[1], f)
-                && total_expr(&x.1[2], f)
-        }
-        "/" | "%" => {
-            x.1.len() == 2
-                && total_expr(&x.1[0], f)
-                && total_expr(&x.1[1], f)
-                && divisor_nonzero(&x.1[1], f)
-        }
-        _ => false,
-    }
-}
-fn interval(x: &E, f: &Fun) -> Option<(Option<N>, Option<N>)> {
-    budget::tick().ok()?;
-    if x.1.is_empty() {
-        if let Ok(n) = x.0.parse::<N>() {
-            return Some((Some(n.clone()), Some(n)));
-        }
-        return f
-            .args
-            .iter()
-            .find(|(k, _)| k == &x.0)
-            .map(|(_, t)| t.range());
-    }
-    if x.0 == "if" {
-        if x.1.len() != 3 || !total_expr(&x.1[0], f) {
-            return None;
-        }
-        let (l1, h1) = interval(&x.1[1], f)?;
-        let (l2, h2) = interval(&x.1[2], f)?;
-        let low = match (l1, l2) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            _ => None,
-        };
-        let high = match (h1, h2) {
-            (Some(a), Some(b)) => Some(a.max(b)),
-            _ => None,
-        };
-        return Some((low, high));
-    }
-    if !matches!(x.0.as_str(), "neg" | "+" | "-" | "*" | "/") {
-        return None;
-    }
-    let (l, h) = interval(&x.1[0], f)?;
-    if x.0 == "neg" {
-        return Some((h.map(|n| -n), l.map(|n| -n)));
-    }
-    if !matches!(x.0.as_str(), "+" | "-" | "*" | "/") {
-        return None;
-    }
-    let (a, b) = interval(&x.1[1], f)?;
-    match x.0.as_str() {
-        "+" => Some((l.zip(a).map(|(x, y)| x + y), h.zip(b).map(|(x, y)| x + y))),
-        "-" => Some((l.zip(b).map(|(x, y)| x - y), h.zip(a).map(|(x, y)| x - y))),
-        "/" => {
-            let d = a?;
-            if d != b? || d <= N::from(0) {
-                return None;
-            }
-            Some((l.map(|n| n / &d), h.map(|n| n / &d)))
-        }
-        _ => {
-            for left in [&l, &h].into_iter().flatten() {
-                for right in [&a, &b].into_iter().flatten() {
-                    budget::bits(left.bits().saturating_add(right.bits())).ok()?;
-                }
-            }
-            // Constant factors preserve one-sided and unbounded intervals.
-            for (factor, upper, x, y) in [(&l, &h, &a, &b), (&a, &b, &l, &h)] {
-                if let Some(k) = factor
-                    && factor == upper
-                {
-                    if k == &N::from(0) {
-                        return Some((Some(0.into()), Some(0.into())));
-                    }
-                    let pair = (x.as_ref().map(|n| n * k), y.as_ref().map(|n| n * k));
-                    return Some(if k < &N::from(0) {
-                        (pair.1, pair.0)
-                    } else {
-                        pair
-                    });
-                }
-            }
-            if let (Some(l), Some(a)) = (&l, &a)
-                && l >= &N::from(0)
-                && a >= &N::from(0)
-            {
-                let low = l * a;
-                let high = h.zip(b).map(|(x, y)| x * y);
-                return Some((Some(low), high));
-            }
-            let (l, h, a, b) = (l?, h?, a?, b?);
-            let v = [&l * &a, &l * &b, &h * &a, &h * &b];
-            Some((v.iter().min().cloned(), v.iter().max().cloned()))
-        }
-    }
-}
-fn equality(f: &Fun) -> Option<E> {
-    if f.q.0 != "==" {
-        return None;
-    }
-    for i in 0..2 {
-        if f.q.1[i] == leaf("result") {
-            let v = &f.q.1[1 - i];
-            if !mentions(v, "result") {
-                return Some(v.clone());
-            }
-        }
-    }
-    linear::solve(f)
-}
-fn mentions(x: &E, s: &str) -> bool {
-    x.0 == s || x.1.iter().any(|a| mentions(a, s))
-}
-mod linear;
-mod order;
-fn symbolic(f: &Fun, b: &E) -> bool {
-    if f.p != leaf("true") {
-        return false;
-    }
-    let Some(rhs) = equality(f) else {
-        return false;
-    };
-    if f.out.boolean() {
-        return rhs == *b && total_expr(b, f);
-    }
-    if rhs != *b && !linear::equivalent(&rhs, b) {
-        return false;
-    }
-    let Some((l, h)) = interval(b, f) else {
-        return false;
-    };
-    let (a, z) = f.out.range();
-    a.is_none_or(|n| l.is_some_and(|v| v >= n)) && z.is_none_or(|n| h.is_some_and(|v| v <= n))
-}
-trait Solver {
-    fn prove(&self, f: &Fun, b: &E) -> Verification;
-}
-struct Builtin;
-impl Solver for Builtin {
-    fn prove(&self, f: &Fun, b: &E) -> Verification {
-        Self::check(f, b).into()
-    }
-}
-impl Builtin {
-    fn check(f: &Fun, b: &E) -> R<Verification> {
-        budget::tick()?;
-        let (mut ys, mut finite_y) = values(&f.out);
-        if f.args
-            .iter()
-            .any(|(_, t)| matches!(t, Ty::Int(None, _) | Ty::Int(_, None)))
-            && symbolic(f, b)
-        {
-            return Ok(Verification::Proven);
-        }
-        let mut full = true;
-        let mut total = 1usize;
-        let mut axes = vec![];
-        for (_, t) in &f.args {
-            let (v, all) = values(t);
-            full &= all;
-            total = total.saturating_mul(v.len());
-            axes.push(v)
-        }
-        if total > 20000 && symbolic(f, b) {
-            return Ok(Verification::Proven);
-        }
-        // Keep exhaustive checking for small finite domains. Only replace
-        // the search space if we can exhaust the entire order abstraction.
-        if (!full || !finite_y || total > 20000 || total.saturating_mul(ys.len()) > 200_000)
-            && let Some(points) = order::representatives(f, b)
-        {
-            let reduced: Vec<_> = f
-                .args
-                .iter()
-                .map(|(_, t)| order::axis(t, &points))
-                .collect();
-            let size = reduced
-                .iter()
-                .fold(1usize, |acc, v| acc.saturating_mul(v.len()));
-            let outputs = order::axis(&f.out, &points);
-            if size <= 20000 && size.saturating_mul(outputs.len()) <= 200_000 {
-                axes = reduced;
-                ys = outputs;
-                total = size;
-                full = true;
-                finite_y = true;
-            }
-        }
-        let enumerate = finite_y && total.saturating_mul(ys.len()) <= 200_000;
-        let mut witness = false;
-        for idx in 0..total.min(20000) {
-            budget::tick()?;
-            let mut m = Env::new();
-            let mut j = idx;
-            for ((k, _), v) in f.args.iter().zip(&axes) {
-                m.insert(k.clone(), v[j % v.len()].clone());
-                j /= v.len()
-            }
-            let mut test = || -> R<bool> {
-                budget::phase(format!(
-                    "{}: precondition definedness and nonempty domain",
-                    f.name
-                ))?;
-                if !yes(&f.p, &m).map_err(|d| d.into_refutation(Obligation::PreconditionDefined))? {
-                    return Ok(false);
-                }
-                budget::phase(format!("{}: body safety", f.name))?;
-                let actual = eval(b, &m).map_err(|d| d.into_refutation(Obligation::BodySafety));
-                if let Err(m) = &actual
-                    && budget::terminal(m)
-                {
-                    return Err(m.clone());
-                }
-                let mut found: Option<N> = None;
-                let mut outputs = ys.clone();
-                if !enumerate {
-                    outputs.truncate(8);
-                    if let Ok(n) = &actual {
-                        outputs.extend([n.clone(), n + 1, n - 1])
-                    }
-                }
-                budget::phase(format!(
-                    "{}: postcondition definedness, existence and uniqueness",
-                    f.name
-                ))?;
-                for y in outputs {
-                    m.insert("result".into(), y.clone());
-                    if yes(&domain(&f.out, leaf("result")), &m)?
-                        && yes(&f.q, &m)
-                            .map_err(|d| d.into_refutation(Obligation::PostconditionDefined))?
-                    {
-                        if let Some(old) = &found
-                            && old != &y
-                        {
-                            return Err(Diagnostic::refuted(
-                                Obligation::Uniqueness,
-                                vec![old.clone(), y.clone()],
-                                format!("ambiguous results: {old}, {y}"),
-                            ));
-                        }
-                        found = Some(y);
-                    }
-                }
-                if enumerate && found.is_none() {
-                    return Err(Diagnostic::refuted(
-                        Obligation::Existence,
-                        vec![],
-                        "no result satisfies contract",
-                    ));
-                }
-                budget::phase(format!("{}: result domain and postcondition", f.name))?;
-                let n = actual?;
-                m.insert("result".into(), n.clone());
-                if !yes(&domain(&f.out, leaf("result")), &m)? {
-                    return Err(Diagnostic::refuted(
-                        Obligation::ResultDomain,
-                        vec![n.clone()],
-                        format!("result {n} outside domain"),
-                    ));
-                }
-                if !yes(&f.q, &m)
-                    .map_err(|d| d.into_refutation(Obligation::PostconditionDefined))?
-                {
-                    return Err(Diagnostic::refuted(
-                        Obligation::Postcondition,
-                        vec![n.clone()],
-                        format!("contract violated: result {n}"),
-                    ));
-                }
-                Ok(true)
-            };
-
-            let res = test();
-            m.remove("result");
-            witness |= res.map_err(|err| err.with_inputs(&m))?;
-        }
-        if full && total <= 20000 {
-            if !witness {
-                return Err(Diagnostic::refuted(
-                    Obligation::DomainNonempty,
-                    vec![],
-                    "empty precondition",
-                ));
-            }
-            if enumerate || equality(f).is_some() {
-                return Ok(Verification::Proven);
-            }
-        }
-        Ok(if symbolic(f, b) {
-            Verification::Proven
-        } else {
-            Verification::NotApplicable(Diagnostic::new(
-                Kind::NotApplicable,
-                "unproved: built-in methods do not cover this obligation",
-            ))
-        })
-    }
-}
-#[derive(Default)]
-struct Choices(Vec<E>);
-impl Choices {
-    fn push(&mut self, x: E) -> R<()> {
-        budget::charge(&x)?;
-        self.0.push(x);
-        Ok(())
-    }
-    fn extend(&mut self, x: impl IntoIterator<Item = E>) -> R<()> {
-        for v in x {
-            self.push(v)?
-        }
-        Ok(())
-    }
-}
-fn ready(x: &E, done: &Map<String, Fun>) -> bool {
-    x.0.strip_prefix('@').is_none_or(|n| done.contains_key(n)) && x.1.iter().all(|z| ready(z, done))
-}
-#[cfg(test)]
-fn run(src: &str, explicit: bool, z3: Option<&str>) -> R<Vec<String>> {
-    let _scope = budget::Scope::new(budget::Limits::default());
-    run_module(src, explicit, z3)
-}
-fn lines_for(funs: &[Fun]) -> Vec<String> {
-    funs.iter()
-        .map(|f| {
-            format!(
-                "{}: verified {}",
-                f.name,
-                f.body.as_ref().expect("verified body")
-            )
-        })
-        .collect()
-}
-struct VerifiedModule {
-    funs: Vec<Fun>,
-    lines: Vec<String>,
-}
-#[cfg(test)]
-fn run_module(src: &str, explicit: bool, z3: Option<&str>) -> R<Vec<String>> {
-    Ok(verify_module(src, explicit, z3)?.lines)
-}
-fn verify_module(src: &str, explicit: bool, z3: Option<&str>) -> R<VerifiedModule> {
-    let module = parse_module(src)?;
-    if imp::is_legacy_module(&module) {
-        let funs = verify_module_legacy(src, explicit, z3)?;
-        let lines = lines_for(&funs);
-        return Ok(VerifiedModule { funs, lines });
-    }
-    let (module, lines) = imp::verify_module(module, z3)?;
-    Ok(VerifiedModule {
-        funs: module.funs,
-        lines,
-    })
-}
-fn verify_module_legacy(src: &str, explicit: bool, z3: Option<&str>) -> R<Vec<Fun>> {
-    let mut todo = parse(src)?;
-    let mut done = Map::new();
-    let mut verified_funs = vec![];
-    while !todo.is_empty() {
-        budget::tick()?;
-        let pos = todo
-            .iter()
-            .position(|f| f.body.as_ref().is_none_or(|b| ready(b, &done)))
-            .ok_or("unknown function or cycle")?;
-        let f = todo.remove(pos);
-        budget::phase(format!("{}: type checking and synthesis", f.name))?;
-        let mut env: Map<_, _> = f
-            .args
-            .iter()
-            .map(|(k, t)| (k.clone(), t.boolean()))
-            .collect();
-        if !check(&f.p, &env)? {
-            return Err("require must be Bool".into());
-        }
-        env.insert("result".into(), f.out.boolean());
-        if !check(&f.q, &env)? {
-            return Err("ensure must be Bool".into());
-        }
-        env.remove("result");
-        let result = || -> R<(E, E)> {
-            let mut choices = Choices::default();
-            if let Some(x) = &f.body {
-                choices.push(x.clone())?
-            } else if explicit {
-                return Err("body required".into());
-            } else if let Some(x) = derive::candidate(&f) {
-                choices.push(x)?
-            } else {
-                for (k, t) in &f.args {
-                    if t.boolean() == f.out.boolean() {
-                        choices.push(leaf(k))?
-                    }
-                }
-                if f.out.boolean() {
-                    choices.extend([leaf("true"), leaf("false")])?
-                } else {
-                    choices.extend([leaf("0"), leaf("1")])?;
-                    let inputs: Vec<_> = f
-                        .args
-                        .iter()
-                        .filter(|(_, t)| !t.boolean())
-                        .map(|(k, _)| leaf(k))
-                        .collect();
-                    // Build bounded selection trees over all numeric parameters.
-                    if (3..=6).contains(&inputs.len()) {
-                        for op in [">=", "<="] {
-                            let mut best = inputs[0].clone();
-                            for y in &inputs[1..] {
-                                best = e(
-                                    "if",
-                                    vec![bin(op, best.clone(), y.clone()), best, y.clone()],
-                                );
-                            }
-                            choices.push(best)?;
-                        }
-                    }
-                    for (i, (a, t)) in f.args.iter().enumerate() {
-                        if t.boolean() {
-                            continue;
-                        }
-                        for (b, u) in &f.args[i + 1..] {
-                            if u.boolean() {
-                                continue;
-                            }
-                            for op in [">=", "<="] {
-                                choices.push(e(
-                                    "if",
-                                    vec![bin(op, leaf(a), leaf(b)), leaf(a), leaf(b)],
-                                ))?;
-                            }
-                        }
-                    }
-                }
-            }
-            let mut last = Diagnostic::new(Kind::NotApplicable, "unproved");
-            for x in choices.0 {
-                budget::phase(format!("{}: candidate and call contracts", f.name))?;
-                budget::candidate()?;
-                let (proof_function, b) = contract::abstract_calls(&f, &x, &done)?;
-                let proof_env = proof_function
-                    .args
-                    .iter()
-                    .map(|(n, t)| (n.clone(), t.boolean()))
-                    .collect();
-
-                if check(&b, &proof_env)? != f.out.boolean() {
-                    return Err("body type mismatch".into());
-                }
-                let proof = if let Some(path) = z3 {
-                    Z3(path).prove(&proof_function, &b)
-                } else {
-                    Builtin.prove(&proof_function, &b)
-                };
-                budget::tick()?;
-                match proof {
-                    Verification::Proven => return Ok((x, b)),
-                    Verification::Refuted(d) if f.body.is_some() || d.contract_failure() => {
-                        return Err(d);
-                    }
-                    Verification::Refuted(d)
-                    | Verification::NotApplicable(d)
-                    | Verification::Unknown(d) => last = d,
-                    Verification::BudgetExhausted(d) | Verification::InternalError(d) => {
-                        return Err(d);
-                    }
-                }
-            }
-            Err(if f.body.is_some() {
-                last
-            } else {
-                last.context("synthesis incomplete")
-            })
-        };
-        let (x, _) = result().map_err(|m| m.context(f.name.clone()))?;
-        let mut verified = f;
-        verified.body = Some(x);
-        verified_funs.push(verified.clone());
-        done.insert(verified.name.clone(), verified);
-    }
-    Ok(verified_funs)
-}
-mod smt;
-use smt::Z3;
 mod codegen;
 mod imp;
 mod worker;
@@ -1764,7 +1350,6 @@ mod worker;
 struct Options {
     command: String,
     path: String,
-    explicit: bool,
     z3: Option<String>,
     out: Option<String>,
     emit_verified: Option<String>,
@@ -1773,16 +1358,15 @@ struct Options {
 }
 impl Options {
     fn parse(args: &[String]) -> R<Self> {
-        let usage = "axiom check|synthesize|compile FILE [--no-synth] [--z3 PATH] [--out PATH] [--time-ms N] [--memory-mb N] [--candidates N] [--steps N] [--nodes N] [--stats]";
+        let usage = "axiom check|compile FILE [--z3 PATH] [--out PATH] [--time-ms N] [--memory-mb N] [--candidates N] [--steps N] [--nodes N] [--stats]";
         let mut a = args.iter();
         let command = a.next().ok_or(usage)?.clone();
-        if !matches!(command.as_str(), "check" | "synthesize" | "compile") {
+        if !matches!(command.as_str(), "check" | "compile") {
             return Err(usage.into());
         }
         let mut o = Self {
             command,
             path: a.next().ok_or(usage)?.clone(),
-            explicit: false,
             z3: None,
             out: None,
             emit_verified: None,
@@ -1791,7 +1375,7 @@ impl Options {
         };
         while let Some(k) = a.next() {
             match k.as_str() {
-                "--no-synth" => o.explicit = true,
+                "--no-synth" => {}
                 "--stats" => o.stats = true,
                 "--z3" => o.z3 = Some(a.next().ok_or(usage)?.clone()),
                 "--out" => o.out = Some(a.next().ok_or(usage)?.clone()),
@@ -1820,115 +1404,27 @@ impl Options {
         Ok(o)
     }
 }
-fn read_source(path: &str, limit: usize) -> R<String> {
-    use std::io::Read;
-    let mut source = String::new();
-    std::fs::File::open(path)
-        .map_err(|e| e.to_string())?
-        .take(limit as u64 + 1)
-        .read_to_string(&mut source)
-        .map_err(|e| e.to_string())?;
-    Ok(source)
-}
-fn parse_body_text(text: &str) -> R<E> {
-    let f = parse(&format!("fn __body()->Integer ensure true body {text}"))?
-        .into_iter()
-        .next()
-        .ok_or("invalid verified body")?;
-    f.body.ok_or_else(|| "invalid verified body".into())
-}
-const ARTIFACT_MAGIC: &str = "AXIOM_VERIFIED_V1\n";
 const ARTIFACT_MARKER: &str = "__AXIOM_ARTIFACT_SHA256__ ";
 fn sha256_hex(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     let digest = Sha256::digest(bytes);
     digest.iter().map(|b| format!("{b:02x}")).collect()
 }
-fn build_verified_artifact(source: &str, bodies: &str) -> Vec<u8> {
-    let header = format!(
-        "{ARTIFACT_MAGIC}source_len {}\nsource_sha256 {}\n",
-        source.len(),
-        sha256_hex(source.as_bytes())
-    );
-    let mut out = header.into_bytes();
-    out.extend_from_slice(source.as_bytes());
-    out.push(b'\n');
-    out.extend_from_slice(bodies.as_bytes());
-    out
-}
-fn parse_verified_artifact(bytes: &[u8]) -> R<(String, String)> {
-    fn take_line(input: &[u8]) -> R<(&[u8], &[u8])> {
-        let pos = input
-            .iter()
-            .position(|&b| b == b'\n')
-            .ok_or("truncated verified artifact header")?;
-        Ok((&input[..pos], &input[pos + 1..]))
-    }
-    let rest = bytes
-        .strip_prefix(ARTIFACT_MAGIC.as_bytes())
-        .ok_or("invalid verified artifact header")?;
-    let (len_line, rest) = take_line(rest)?;
-    let len_line = std::str::from_utf8(len_line).map_err(|_| "invalid artifact length")?;
-    let len_text = len_line
-        .strip_prefix("source_len ")
-        .ok_or("missing source length in artifact")?;
-    let source_len: usize = len_text
-        .parse()
-        .map_err(|_| "invalid source length in artifact")?;
-    let (hash_line, rest) = take_line(rest)?;
-    let hash_line = std::str::from_utf8(hash_line).map_err(|_| "invalid artifact hash")?;
-    let expected_source_hash = hash_line
-        .strip_prefix("source_sha256 ")
-        .ok_or("missing source hash in artifact")?;
-    if rest.len() < source_len + 1 {
-        return Err("truncated source snapshot in artifact".into());
-    }
-    let source_bytes = &rest[..source_len];
-    if sha256_hex(source_bytes) != expected_source_hash {
-        return Err("source snapshot hash mismatch in verified artifact".into());
-    }
-    if rest[source_len] != b'\n' {
-        return Err("malformed source snapshot separator in artifact".into());
-    }
-    let source = std::str::from_utf8(source_bytes)
-        .map_err(|_| "source snapshot in artifact is not UTF-8")?
-        .to_string();
-    let bodies = std::str::from_utf8(&rest[source_len + 1..])
-        .map_err(|_| "bodies in artifact are not UTF-8")?
-        .to_string();
-    Ok((source, bodies))
-}
-fn compile_from_artifact(options: &Options, source: &str, artifact: &str) -> R<()> {
-    budget::source(source.len())?;
-    if source.len() > options.limits.source_bytes {
+fn compile_from_artifact(
+    options: &Options,
+    program: &modules::LoadedProgram,
+    _bodies: &str,
+) -> R<()> {
+    let total_source: usize = program.modules.iter().map(|m| m.source.len()).sum();
+    budget::source(total_source)?;
+    if total_source > options.limits.source_bytes {
         return Err("verified source snapshot exceeds source limit".into());
     }
-    let mut module = parse_module(source)?;
-    if imp::is_legacy_module(&module) {
-        let mut bodies: Map<String, String> = Map::new();
-        for line in artifact.lines() {
-            if line.is_empty() {
-                continue;
-            }
-            let (name, expr) = line.split_once('\t').ok_or("invalid verified artifact")?;
-            if bodies.insert(name.to_string(), expr.to_string()).is_some() {
-                return Err("duplicate verified body".into());
-            }
-        }
-        for f in &mut module.funs {
-            let expr = bodies
-                .remove(&f.name)
-                .ok_or_else(|| format!("missing verified body for {}", f.name))?;
-            f.body = Some(parse_body_text(&expr)?);
-        }
-        if !bodies.is_empty() {
-            return Err("unexpected verified artifact entries".into());
-        }
-    } else {
-        for f in &module.funs {
-            if f.body.is_none() {
-                return Err(format!("missing body for {}", f.name).into());
-            }
+    let linked = modules::link_program(program)?;
+    let module = linked.module;
+    for f in &module.funs {
+        if f.body.is_none() {
+            return Err(format!("missing body for {}", f.name).into());
         }
     }
     let out = options
@@ -2009,8 +1505,8 @@ fn cli() -> R<()> {
             if sha256_hex(&artifact_bytes) != expected_hash {
                 return Err("verified artifact hash mismatch; refusing to compile".into());
             }
-            let (source, bodies) = parse_verified_artifact(&artifact_bytes)?;
-            return compile_from_artifact(&options, &source, &bodies);
+            let (program, bodies) = modules::decode_artifact(&artifact_bytes)?;
+            return compile_from_artifact(&options, &program, &bodies);
         }
         return worker::supervise(&args, &options.limits);
     }
@@ -2027,22 +1523,24 @@ fn cli() -> R<()> {
     let source_limit = options.limits.source_bytes;
     let _scope = budget::Scope::new(options.limits);
     let result = || -> R<(Vec<String>, Option<String>)> {
-        let source = read_source(&options.path, source_limit)?;
-        budget::source(source.len())?;
-        let verified = verify_module(&source, options.explicit, options.z3.as_deref())?;
+        let loaded = modules::load_program(&options.path, source_limit)?;
+        let linked = modules::link_program(&loaded)?;
+        let metas = linked.modules;
+        let (verified_module, lines) = imp::verify_module(linked.module, options.z3.as_deref())
+            .map_err(|error| modules::annotate_diagnostic(error, &metas))?;
         let marker = if let Some(path) = &options.emit_verified {
             let mut bodies = String::new();
-            for f in &verified.funs {
+            for f in &verified_module.funs {
                 let body = f.body.as_ref().ok_or("internal: missing verified body")?;
                 bodies.push_str(&format!("{}\t{}\n", f.name, body));
             }
-            let artifact = build_verified_artifact(&source, &bodies);
+            let artifact = modules::encode_artifact(&loaded, &bodies);
             std::fs::write(path, &artifact).map_err(|e| e.to_string())?;
             Some(format!("{ARTIFACT_MARKER}{}", sha256_hex(&artifact)))
         } else {
             None
         };
-        Ok((verified.lines, marker))
+        Ok((lines, marker))
     }();
     if options.stats {
         let s = budget::stats();
@@ -2069,8 +1567,3 @@ fn main() {
 
 #[cfg(test)]
 mod tests;
-
-#[cfg(test)]
-mod oracle_tests;
-#[cfg(test)]
-mod resource_tests;

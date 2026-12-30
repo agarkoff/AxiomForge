@@ -1,0 +1,14 @@
+import lib as l
+
+const DOUBLE_LIMIT: Integer = l.LIMIT * 2
+
+entry proc main(x: Integer, y: Integer) -> Integer
+    require x >= 0 and y >= 0
+    require x + 5 <= l.LIMIT
+    ensure result == x + 29
+{
+    let p: l.Point = l.Point { x: x, y: y };
+    let q: l.Point = call l.bump(p, 5);
+    let n: Integer = l.add(q.x, 3);
+    return n + DOUBLE_LIMIT + 1;
+}

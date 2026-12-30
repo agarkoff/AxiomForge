@@ -1,0 +1,21 @@
+record Point {
+    x: Integer,
+    y: Integer,
+    invariant x >= 0
+    invariant y >= 0
+}
+
+const LIMIT: Integer = 10
+
+fn add(a: Integer, b: Integer) -> Integer
+    ensure result == a + b
+    body a + b
+
+proc bump(p: Point, amount: Integer) -> Point
+    require amount >= 0
+    require p.x + amount <= LIMIT
+    ensure result.x == p.x + amount
+    ensure result.y == p.y
+{
+    return Point { x: p.x + amount, y: p.y };
+}

@@ -6,54 +6,6 @@ use std::collections::BTreeSet;
 use std::io::Write;
 use std::process::{Command, Stdio};
 
-fn is_legacy_ty(t: &Ty) -> bool {
-    matches!(t, Ty::Bool | Ty::Int(..))
-}
-
-fn has_new_ops(x: &E) -> bool {
-    matches!(
-        x.0.as_str(),
-        "index"
-            | "forall_b"
-            | "exists_b"
-            | "forall_u"
-            | "exists_u"
-            | "@old"
-            | "@length"
-            | "@slice"
-            | "@starts_with"
-            | "@parse_int"
-            | "@parse_bool"
-            | "@int_to_text"
-            | "@trim"
-            | "@concat"
-            | "field"
-            | "match"
-            | "text_lit"
-            | "option_none"
-            | "some"
-            | "ok"
-            | "err"
-            | "record_update"
-    ) || x.0.starts_with("record_new:")
-        || x.0.starts_with("enum_new:")
-        || x.1.iter().any(has_new_ops)
-}
-
-pub(super) fn is_legacy_module(module: &Module) -> bool {
-    module.records.is_empty()
-        && module.enums.is_empty()
-        && module.procs.is_empty()
-        && module.funs.iter().all(|f| {
-            f.args.iter().all(|(_, t)| is_legacy_ty(t))
-                && is_legacy_ty(&f.out)
-                && f.decreases.is_none()
-                && !has_new_ops(&f.p)
-                && !has_new_ops(&f.q)
-                && f.body.as_ref().is_none_or(|b| !has_new_ops(b))
-        })
-}
-
 fn kind_compatible(actual: &Ty, expected: &Ty) -> bool {
     match (actual, expected) {
         (Ty::Bool, Ty::Bool) => true,
@@ -149,6 +101,25 @@ fn check_expr(
             return Err("malformed text literal".into());
         }
         return Ok(Ty::Text);
+    }
+    if let Some(encoded) = op.strip_prefix("@typed:") {
+        if x.1.len() != 1 {
+            return Err("malformed typed expression".into());
+        }
+        let ty = decode_ty(encoded)?;
+        let actual = check_expr(
+            &x.1[0],
+            env,
+            ctx,
+            bound,
+            allow_old,
+            allow_unbounded,
+            Some(&ty),
+        )?;
+        if !kind_compatible(&actual, &ty) {
+            return Err("type mismatch in typed expression".into());
+        }
+        return Ok(ty);
     }
     if op == "option_none" {
         if x.1.is_empty()
@@ -1082,26 +1053,14 @@ fn typecheck_module(module: &Module) -> R<()> {
         .iter()
         .map(|e| (e.name.clone(), e.clone()))
         .collect();
-    let mut field_names = BTreeSet::new();
     for rec in &module.records {
         if rec.fields.is_empty() {
             return Err(format!("{}: record must have at least one field", rec.name).into());
         }
-        for (fname, _fty) in &rec.fields {
-            if !field_names.insert(fname.clone()) {
-                return Err(format!("duplicate field name {fname} across records").into());
-            }
-        }
     }
-    let mut variant_names = BTreeSet::new();
     for decl in &module.enums {
         if decl.variants.is_empty() {
             return Err(format!("{}: enum must have at least one variant", decl.name).into());
-        }
-        for (vname, _payload) in &decl.variants {
-            if !variant_names.insert(vname.clone()) {
-                return Err(format!("duplicate variant name {vname} across enums").into());
-            }
         }
     }
     for p in &module.procs {
@@ -1637,12 +1596,12 @@ impl Vc<'_> {
                 for (variant, payload) in &decl.variants {
                     let mut body = "true".to_string();
                     for (i, pty) in payload.iter().enumerate() {
-                        let sel = format!("(s_{variant}_{i} {term})");
+                        let sel = format!("(s_{name}${variant}${i} {term})");
                         let dom = self.domain(pty, &sel)?;
                         body = and_s(body, dom);
                     }
                     if body != "true" {
-                        let tester = format!("((_ is v_{variant}) {term})");
+                        let tester = format!("((_ is v_{name}${variant}) {term})");
                         out = and_s(out, format!("(=> {tester} {body})"));
                     }
                 }
@@ -1657,7 +1616,7 @@ impl Vc<'_> {
                 let mut out = "true".to_string();
                 let mut field_state = State::default();
                 for (field, fty) in &decl.fields {
-                    let sel = format!("(f_{field} {term})");
+                    let sel = format!("(f_{name}${field} {term})");
                     let dom = self.domain(fty, &sel)?;
                     out = and_s(out, dom);
                     field_state.vars.insert(
@@ -1733,6 +1692,9 @@ impl Vc<'_> {
         let op = x.0.as_str();
         if op == "text_lit" {
             return Ok(Ty::Text);
+        }
+        if let Some(encoded) = op.strip_prefix("@typed:") {
+            return decode_ty(encoded);
         }
         if x.1.is_empty() && !op.starts_with("record_new:") && !op.starts_with("enum_new:") {
             if matches!(op, "true" | "false") {
@@ -1902,6 +1864,13 @@ impl Vc<'_> {
                 return Err("malformed text literal".into());
             }
             return Ok((smt_string(&x.1[0].0), "true".into()));
+        }
+        if let Some(encoded) = op.strip_prefix("@typed:") {
+            if x.1.len() != 1 {
+                return Err("malformed typed expression".into());
+            }
+            let ty = decode_ty(encoded)?;
+            return self.encode_typed(&x.1[0], state, old, bound, result, Some(&ty));
         }
         if op == "option_none" {
             let Some(Ty::Option(inner)) = expected else {
@@ -2293,8 +2262,12 @@ impl Vc<'_> {
                 if x.1.len() != 2 || !x.1[1].1.is_empty() {
                     return Err("malformed field access".into());
                 }
+                let base_ty = self.infer_ty(&x.1[0], state, bound, result)?;
+                let Ty::Record(name) = base_ty else {
+                    return Err("field access expects a record".into());
+                };
                 let (base, def) = enc(self, &x.1[0])?;
-                Ok((format!("(f_{} {base})", x.1[1].0), def))
+                Ok((format!("(f_{name}${} {base})", x.1[1].0), def))
             }
             "record_update" => {
                 if x.1.is_empty() || !(x.1.len() - 1).is_multiple_of(2) {
@@ -2334,7 +2307,7 @@ impl Vc<'_> {
                         );
                         field_terms.push(term);
                     } else {
-                        let term = format!("(f_{field} {base})");
+                        let term = format!("(f_{name}${field} {base})");
                         field_state.vars.insert(
                             field.clone(),
                             SVal {
@@ -2417,9 +2390,9 @@ impl Vc<'_> {
                     terms.push(t);
                 }
                 let term = if terms.is_empty() {
-                    format!("v_{variant}")
+                    format!("v_{name}${variant}")
                 } else {
-                    format!("(v_{variant} {})", terms.join(" "))
+                    format!("(v_{name}${variant} {})", terms.join(" "))
                 };
                 Ok((term, def))
             }
@@ -2457,7 +2430,8 @@ impl Vc<'_> {
                             Ty::Result(ok, err) if variant == "Err" => {
                                 format!("({} {scrut})", res_sel("err", ok, err))
                             }
-                            _ => format!("(s_{variant}_{i} {scrut})"),
+                            Ty::Enum(name) => format!("(s_{name}${variant}${i} {scrut})"),
+                            _ => return Err("match expects an enum value".into()),
                         };
                         b.insert(
                             (*pat).into(),
@@ -2492,7 +2466,8 @@ impl Vc<'_> {
                             };
                             format!("((_ is {tag}) {scrut})")
                         }
-                        _ => format!("((_ is v_{variant}) {scrut})"),
+                        Ty::Enum(name) => format!("((_ is v_{name}${variant}) {scrut})"),
+                        _ => format!("unknown match type {scrut_ty:?}"),
                     }
                 };
                 for i in (0..terms.len() - 1).rev() {
@@ -3689,7 +3664,7 @@ fn emit_datatype(
             let selectors = rec
                 .fields
                 .iter()
-                .map(|(field, fty)| Ok(format!("(f_{field} {})", sort_of(fty)?)))
+                .map(|(field, fty)| Ok(format!("(f_{name}${field} {})", sort_of(fty)?)))
                 .collect::<R<Vec<_>>>()?
                 .join(" ");
             let ctor = if selectors.is_empty() {
@@ -3718,14 +3693,17 @@ fn emit_datatype(
                 .iter()
                 .map(|(variant, payload)| {
                     if payload.is_empty() {
-                        Ok(format!("v_{variant}"))
+                        Ok(format!("v_{name}${variant}"))
                     } else {
                         Ok(format!(
-                            "(v_{variant} {})",
+                            "(v_{name}${variant} {})",
                             payload
                                 .iter()
                                 .enumerate()
-                                .map(|(i, pty)| Ok(format!("(s_{variant}_{i} {})", sort_of(pty)?)))
+                                .map(|(i, pty)| Ok(format!(
+                                    "(s_{name}${variant}${i} {})",
+                                    sort_of(pty)?
+                                )))
                                 .collect::<R<Vec<_>>>()?
                                 .join(" ")
                         ))
@@ -3944,7 +3922,7 @@ pub(super) fn verify_module(module: Module, z3: Option<&str>) -> R<(Module, Vec<
             rec_assumptions: vec![],
             invariant_stack: vec![],
         };
-        verify_pure_function(&mut vc, f)?;
+        verify_pure_function(&mut vc, f).map_err(|d| d.context(f.name.clone()))?;
         run_solver(&vc.smt, z3).map_err(|d| d.context(f.name.clone()))?;
         let body = f.body.as_ref().ok_or("missing body")?;
         lines.push(format!("{}: verified {body}", f.name));

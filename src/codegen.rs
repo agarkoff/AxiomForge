@@ -468,7 +468,6 @@ impl DescTable {
 }
 
 struct Layout {
-    field_index: Map<String, usize>,
     record_fields: Map<String, Vec<(String, Ty)>>,
     enum_variants: Map<String, Vec<(String, Vec<Ty>)>>,
     proc_modifies: Map<String, Vec<usize>>,
@@ -476,12 +475,8 @@ struct Layout {
 }
 
 fn build_layout(module: &Module) -> R<Layout> {
-    let mut field_index = Map::new();
     let mut record_fields = Map::new();
     for rec in &module.records {
-        for (i, (field, _)) in rec.fields.iter().enumerate() {
-            field_index.insert(field.clone(), i);
-        }
         record_fields.insert(rec.name.clone(), rec.fields.clone());
     }
     let mut enum_variants = Map::new();
@@ -499,7 +494,6 @@ fn build_layout(module: &Module) -> R<Layout> {
     }
     let descs = DescTable::build(module)?;
     Ok(Layout {
-        field_index,
         record_fields,
         enum_variants,
         proc_modifies,
@@ -586,6 +580,9 @@ impl Cg<'_> {
         let op = x.0.as_str();
         if op == "text_lit" {
             return Ok(Ty::Text);
+        }
+        if let Some(encoded) = op.strip_prefix("@typed:") {
+            return decode_ty(encoded);
         }
         if x.1.is_empty() && !op.starts_with("record_new:") && !op.starts_with("enum_new:") {
             if matches!(op, "true" | "false") {
@@ -721,6 +718,12 @@ impl Cg<'_> {
             let id_val = b.ins().iconst(I64, id as i64);
             return Ok(self.call_rt(b, self.rt.text_literal, &[id_val]));
         }
+        if x.0.starts_with("@typed:") {
+            if x.1.len() != 1 {
+                return Err("codegen: malformed typed expression".into());
+            }
+            return self.emit(b, &x.1[0], vals, types);
+        }
         if op == "option_none" {
             let zero = b.ins().iconst(I64, 0);
             return Ok(self.call_rt(b, self.rt.make_none, &[zero]));
@@ -828,11 +831,19 @@ impl Cg<'_> {
                 }
                 let base = self.emit(b, &x.1[0], vals, types)?;
                 let field = &x.1[1].0;
-                let index = *self
+                let base_ty = self.expr_type(&x.1[0], types)?;
+                let Ty::Record(name) = base_ty else {
+                    return Err("codegen: field access expects a record".into());
+                };
+                let fields = self
                     .layout
-                    .field_index
-                    .get(field)
-                    .ok_or_else(|| format!("codegen: unknown field {field}"))?;
+                    .record_fields
+                    .get(&name)
+                    .ok_or_else(|| format!("codegen: unknown record {name}"))?;
+                let index = fields
+                    .iter()
+                    .position(|(n, _)| n == field)
+                    .ok_or_else(|| format!("codegen: unknown field {field} in {name}"))?;
                 let mem = MemFlagsData::trusted();
                 Ok(b.ins().load(I64, mem, base, (index * 8) as i32))
             }

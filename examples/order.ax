@@ -1,16 +1,19 @@
-// The contract determines the selection. No body is supplied.
+// The contract determines the selection; the explicit bodies are checked too.
 fn minimum(a: Integer, b: Integer) -> Integer
     ensure result in {b, a}
     ensure a >= result
     ensure b >= result
+    body if a <= b then a else b
 
 fn largest(a: Integer, b: Integer, c: Integer) -> Integer
     ensure c <= result
     ensure result in {c, b, a}
     ensure result >= a
     ensure b <= result
+    body if a >= b then (if a >= c then a else c) else (if b >= c then b else c)
 
 fn earlier(start: Integer, finish: Integer) -> Integer
     require start < finish
     ensure result in {start, finish}
     ensure result != finish
+    body start
