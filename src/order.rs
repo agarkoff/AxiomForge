@@ -73,7 +73,9 @@ pub(super) fn axis(t: &Ty, points: &[N]) -> Vec<N> {
         | Ty::Record(_)
         | Ty::Enum(_)
         | Ty::Option(_)
-        | Ty::Result(..) => vec![],
+        | Ty::Result(..)
+        | Ty::List(_)
+        | Ty::Map(..) => vec![],
         Ty::Int(l, h) => points
             .iter()
             .filter(|n| l.as_ref().is_none_or(|a| a <= *n) && h.as_ref().is_none_or(|a| a >= *n))

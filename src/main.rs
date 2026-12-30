@@ -17,6 +17,8 @@ enum Ty {
     Enum(String),
     Option(Box<Ty>),
     Result(Box<Ty>, Box<Ty>),
+    List(Box<Ty>),
+    Map(Box<Ty>, Box<Ty>),
 }
 impl Ty {
     fn range(&self) -> (Option<N>, Option<N>) {
@@ -225,6 +227,110 @@ struct EnumDecl {
     name: String,
     variants: Vec<(String, Vec<Ty>)>,
 }
+
+fn builtin_json_enum() -> EnumDecl {
+    let json = Ty::Enum("Json".into());
+    EnumDecl {
+        name: "Json".into(),
+        variants: vec![
+            ("Null".into(), vec![]),
+            ("Bool".into(), vec![Ty::Bool]),
+            ("Int".into(), vec![Ty::Int(None, None)]),
+            ("Text".into(), vec![Ty::Text]),
+            ("Array".into(), vec![Ty::List(Box::new(json.clone()))]),
+            (
+                "Object".into(),
+                vec![Ty::Map(Box::new(Ty::Text), Box::new(json))],
+            ),
+        ],
+    }
+}
+
+fn builtin_records() -> Vec<RecordDecl> {
+    vec![
+        RecordDecl {
+            name: "HttpRequest".into(),
+            fields: vec![
+                ("method".into(), Ty::Text),
+                ("path".into(), Ty::Text),
+                ("query".into(), Ty::Text),
+                (
+                    "headers".into(),
+                    Ty::Map(Box::new(Ty::Text), Box::new(Ty::Text)),
+                ),
+                ("body".into(), Ty::Text),
+            ],
+            invariants: vec![e(
+                "and",
+                vec![
+                    bin(">", e("@length", vec![leaf("method")]), leaf("0")),
+                    bin(">", e("@length", vec![leaf("path")]), leaf("0")),
+                ],
+            )],
+        },
+        RecordDecl {
+            name: "HttpResponse".into(),
+            fields: vec![
+                ("status".into(), Ty::Int(None, None)),
+                (
+                    "headers".into(),
+                    Ty::Map(Box::new(Ty::Text), Box::new(Ty::Text)),
+                ),
+                ("body".into(), Ty::Text),
+            ],
+            invariants: vec![e(
+                "and",
+                vec![
+                    bin(">=", leaf("status"), leaf("100")),
+                    bin("<=", leaf("status"), leaf("599")),
+                ],
+            )],
+        },
+    ]
+}
+
+fn builtin_records_map() -> Map<String, RecordDecl> {
+    builtin_records()
+        .into_iter()
+        .map(|r| (r.name.clone(), r))
+        .collect()
+}
+
+fn builtin_enums_map(module: &Module) -> Map<String, EnumDecl> {
+    let mut map: Map<String, EnumDecl> = module
+        .enums
+        .iter()
+        .map(|e| (e.name.clone(), e.clone()))
+        .collect();
+    map.entry("Json".into()).or_insert_with(builtin_json_enum);
+    map
+}
+
+fn all_records_map(module: &Module) -> Map<String, RecordDecl> {
+    let mut map = builtin_records_map();
+    for rec in &module.records {
+        map.insert(rec.name.clone(), rec.clone());
+    }
+    map
+}
+
+fn find_enum_decl(module: &Module, name: &str) -> Option<EnumDecl> {
+    module
+        .enums
+        .iter()
+        .find(|e| e.name == name)
+        .cloned()
+        .or_else(|| (name == "Json").then(builtin_json_enum))
+}
+
+fn find_record_decl(module: &Module, name: &str) -> Option<RecordDecl> {
+    module
+        .records
+        .iter()
+        .find(|r| r.name == name)
+        .cloned()
+        .or_else(|| builtin_records().into_iter().find(|r| r.name == name))
+}
 struct Parser {
     t: Vec<String>,
     i: usize,
@@ -260,7 +366,38 @@ impl Parser {
     }
     fn name(&mut self) -> R<String> {
         let s = self.pop()?;
-        if !ident(&s)||"fn proc type entry Array Integer Bool Text String Slice Option Result true false if then else not and or in result require requires ensure ensures body var let while invariant decreases assert return reads modifies effects forall exists old length call break continue record enum match".split_whitespace().any(|w|w==s){return Err(format!("invalid name {s}").into())}
+        if !ident(&s)||"fn proc type entry Array Integer Bool Text String Slice Option Result true false if then else not and or in result require requires ensure ensures var let while invariant decreases assert return reads modifies effects forall exists old length call break continue record enum match".split_whitespace().any(|w|w==s){return Err(format!("invalid name {s}").into())}
+        Ok(s)
+    }
+    fn variant_name(&mut self) -> R<String> {
+        let s = self.pop()?;
+        if !ident(&s)
+            || matches!(
+                s.as_str(),
+                "true"
+                    | "false"
+                    | "if"
+                    | "then"
+                    | "else"
+                    | "match"
+                    | "let"
+                    | "var"
+                    | "while"
+                    | "return"
+                    | "call"
+                    | "in"
+                    | "and"
+                    | "or"
+                    | "not"
+                    | "fn"
+                    | "proc"
+                    | "record"
+                    | "enum"
+                    | "type"
+            )
+        {
+            return Err(format!("invalid variant name {s}").into());
+        }
         Ok(s)
     }
     fn bound(&mut self) -> R<N> {
@@ -324,6 +461,23 @@ impl Parser {
                 let err = self.ty()?;
                 self.need(">")?;
                 Ok(Ty::Result(Box::new(ok), Box::new(err)))
+            }
+            "List" => {
+                self.need("<")?;
+                let inner = self.ty()?;
+                self.need(">")?;
+                Ok(Ty::List(Box::new(inner)))
+            }
+            "Map" => {
+                self.need("<")?;
+                let key = self.ty()?;
+                self.need(",")?;
+                let value = self.ty()?;
+                self.need(">")?;
+                if !matches!(key, Ty::Bool | Ty::Int(..) | Ty::Text) {
+                    return Err("Map key must be Bool, Integer or Text".into());
+                }
+                Ok(Ty::Map(Box::new(key), Box::new(value)))
             }
             _ => self
                 .types
@@ -437,7 +591,7 @@ impl Parser {
             if self.take("}") {
                 break;
             }
-            let variant = self.name()?;
+            let variant = self.variant_name()?;
             let mut pats = vec![];
             if self.take("(") && !self.take(")") {
                 loop {
@@ -460,7 +614,7 @@ impl Parser {
     }
     fn parse_enum_new(&mut self, name: &str) -> R<E> {
         self.pop()?;
-        let variant = self.name()?;
+        let variant = self.variant_name()?;
         let args = if self.peek() == "(" {
             self.parse_expr_list()?
         } else {
@@ -869,7 +1023,7 @@ impl Parser {
                     if self.take("}") {
                         break;
                     }
-                    let variant = self.name()?;
+                    let variant = self.variant_name()?;
                     if variants.iter().any(|(n, _)| n == &variant) {
                         return Err(format!("duplicate variant {variant}").into());
                     }
@@ -1117,10 +1271,15 @@ fn parse_module(src: &str) -> R<Module> {
         t.push(rest[..n].to_string());
         i += n;
     }
+    let mut types: Map<String, Ty> = Map::new();
+    types.insert("Json".into(), Ty::Enum("Json".into()));
+    for record in builtin_records() {
+        types.insert(record.name.clone(), Ty::Record(record.name));
+    }
     let mut p = Parser {
         t,
         i: 0,
-        types: Map::new(),
+        types,
         nesting: 0,
     };
     p.module()

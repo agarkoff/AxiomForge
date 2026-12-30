@@ -22,11 +22,26 @@ fn has_new_ops(x: &E) -> bool {
             | "@length"
             | "@slice"
             | "@starts_with"
+            | "@ends_with"
+            | "@text_index_of"
+            | "@split"
+            | "@join"
             | "@parse_int"
             | "@parse_bool"
             | "@int_to_text"
             | "@trim"
             | "@concat"
+            | "@list_empty"
+            | "@list_singleton"
+            | "@list_prepend"
+            | "@list_append"
+            | "@map_empty"
+            | "@map_put"
+            | "@map_get"
+            | "@map_contains"
+            | "@map_size"
+            | "@json_parse"
+            | "@json_encode"
             | "field"
             | "match"
             | "text_lit"
@@ -65,6 +80,8 @@ fn kind_compatible(actual: &Ty, expected: &Ty) -> bool {
         (Ty::Enum(a), Ty::Enum(b)) => a == b,
         (Ty::Option(a), Ty::Option(b)) => kind_compatible(a, b),
         (Ty::Result(a, b), Ty::Result(c, d)) => kind_compatible(a, c) && kind_compatible(b, d),
+        (Ty::List(a), Ty::List(b)) => kind_compatible(a, b),
+        (Ty::Map(ak, av), Ty::Map(bk, bv)) => kind_compatible(ak, bk) && kind_compatible(av, bv),
         _ => false,
     }
 }
@@ -82,6 +99,11 @@ fn join_types(a: &Ty, b: &Ty) -> Option<Ty> {
         (Ty::Result(a, b), Ty::Result(c, d)) => Some(Ty::Result(
             Box::new(join_types(a, c)?),
             Box::new(join_types(b, d)?),
+        )),
+        (Ty::List(a), Ty::List(b)) => join_types(a, b).map(|t| Ty::List(Box::new(t))),
+        (Ty::Map(ak, av), Ty::Map(bk, bv)) => Some(Ty::Map(
+            Box::new(join_types(ak, bk)?),
+            Box::new(join_types(av, bv)?),
         )),
         _ => None,
     }
@@ -202,7 +224,11 @@ fn check_expr(
         }
         return Ok(expected.cloned().ok_or("missing Result type")?);
     }
-    if x.1.is_empty() && !op.starts_with("record_new:") && !op.starts_with("enum_new:") {
+    if x.1.is_empty()
+        && !op.starts_with("record_new:")
+        && !op.starts_with("enum_new:")
+        && !op.starts_with('@')
+    {
         if matches!(op, "true" | "false") {
             return Ok(Ty::Bool);
         }
@@ -325,8 +351,8 @@ fn check_expr(
             let a = arg(0)?;
             let i = arg(1)?;
             let elem = match a {
-                Ty::Array(elem) | Ty::Slice(elem) => *elem,
-                _ => return Err("indexing expects an array".into()),
+                Ty::Array(elem) | Ty::Slice(elem) | Ty::List(elem) => *elem,
+                _ => return Err("indexing expects an array, slice or List".into()),
             };
             if !kind_compatible(&i, &int_ty()) {
                 return Err("array index must be Integer".into());
@@ -392,8 +418,8 @@ fn check_expr(
                 return Err("length expects one argument".into());
             }
             match arg(0)? {
-                Ty::Array(_) | Ty::Slice(_) | Ty::Text => Ok(int_ty()),
-                _ => Err("length expects an array, slice or Text".into()),
+                Ty::Array(_) | Ty::Slice(_) | Ty::Text | Ty::List(_) => Ok(int_ty()),
+                _ => Err("length expects an array, slice, List or Text".into()),
             }
         }
         "@slice" => {
@@ -410,15 +436,38 @@ fn check_expr(
                 _ => Err("slice expects Text or an array".into()),
             }
         }
-        "@starts_with" => {
+        "@starts_with" | "@ends_with" => {
             if x.1.len() != 2 {
-                return Err("starts_with expects two texts".into());
+                return Err(format!("{op} expects two texts").into());
             }
             if arg(0)? == Ty::Text && arg(1)? == Ty::Text {
                 Ok(Ty::Bool)
             } else {
-                Err("starts_with expects Text".into())
+                Err(format!("{op} expects Text").into())
             }
+        }
+        "@text_index_of" => {
+            if x.1.len() != 2 || arg(0)? != Ty::Text || arg(1)? != Ty::Text {
+                return Err("text_index_of expects two texts".into());
+            }
+            Ok(int_ty())
+        }
+        "@split" => {
+            if x.1.len() != 2 || arg(0)? != Ty::Text || arg(1)? != Ty::Text {
+                return Err("split expects two texts".into());
+            }
+            Ok(Ty::List(Box::new(Ty::Text)))
+        }
+        "@join" => {
+            if x.1.len() != 2 {
+                return Err("join expects a list of texts and a separator".into());
+            }
+            let parts = arg(0)?;
+            let sep = arg(1)?;
+            if !matches!(parts, Ty::List(ref inner) if **inner == Ty::Text) || sep != Ty::Text {
+                return Err("join expects List<Text> and Text".into());
+            }
+            Ok(Ty::Text)
         }
         "@concat" => {
             if x.1.len() != 2 {
@@ -453,6 +502,146 @@ fn check_expr(
                 return Err("parse_bool expects Text".into());
             }
             Ok(Ty::Result(Box::new(Ty::Bool), Box::new(Ty::Text)))
+        }
+        "@list_empty" => {
+            if !x.1.is_empty() {
+                return Err("list_empty expects no arguments".into());
+            }
+            match expected {
+                Some(Ty::List(inner)) => Ok(Ty::List(inner.clone())),
+                _ => Err("List type annotation required for list_empty".into()),
+            }
+        }
+        "@list_singleton" => {
+            if x.1.len() != 1 {
+                return Err("list_singleton expects one argument".into());
+            }
+            match expected {
+                Some(Ty::List(inner)) => {
+                    let actual = check_arg(0, Some(inner))?;
+                    if !kind_compatible(&actual, inner) {
+                        return Err("list_singleton element type mismatch".into());
+                    }
+                    Ok(Ty::List(inner.clone()))
+                }
+                _ => Err("List type context required for list_singleton".into()),
+            }
+        }
+        "@list_prepend" => {
+            if x.1.len() != 2 {
+                return Err("list_prepend expects element and list".into());
+            }
+            let list_expected = match expected {
+                Some(Ty::List(inner)) => Ty::List(inner.clone()),
+                _ => match arg(1)? {
+                    t @ Ty::List(_) => t,
+                    _ => return Err("list_prepend expects a List as second argument".into()),
+                },
+            };
+            let Ty::List(elem_ty) = &list_expected else {
+                unreachable!()
+            };
+            let item = check_arg(0, Some(elem_ty))?;
+            let list = check_arg(1, Some(&list_expected))?;
+            if !kind_compatible(&list, &list_expected) || !kind_compatible(&item, elem_ty) {
+                return Err("list_prepend type mismatch".into());
+            }
+            Ok(list_expected)
+        }
+        "@list_append" => {
+            if x.1.len() != 2 {
+                return Err("list_append expects two lists".into());
+            }
+            let list_expected = match expected {
+                Some(Ty::List(inner)) => Ty::List(inner.clone()),
+                _ => {
+                    let first = arg(0)?;
+                    match first {
+                        Ty::List(_) => first,
+                        _ => return Err("list_append expects List arguments".into()),
+                    }
+                }
+            };
+            let a = check_arg(0, Some(&list_expected))?;
+            let b = check_arg(1, Some(&list_expected))?;
+            if !kind_compatible(&a, &list_expected) || !kind_compatible(&b, &list_expected) {
+                return Err("list_append type mismatch".into());
+            }
+            Ok(list_expected)
+        }
+        "@map_empty" => {
+            if !x.1.is_empty() {
+                return Err("map_empty expects no arguments".into());
+            }
+            match expected {
+                Some(Ty::Map(key, value)) => Ok(Ty::Map(key.clone(), value.clone())),
+                _ => Err("Map type annotation required for map_empty".into()),
+            }
+        }
+        "@map_put" => {
+            if x.1.len() != 3 {
+                return Err("map_put expects map, key and value".into());
+            }
+            let map_expected = match expected {
+                Some(t @ Ty::Map(..)) => t.clone(),
+                _ => match arg(0)? {
+                    t @ Ty::Map(..) => t,
+                    _ => return Err("map_put expects a Map".into()),
+                },
+            };
+            let Ty::Map(key_ty, value_ty) = &map_expected else {
+                unreachable!()
+            };
+            let m = check_arg(0, Some(&map_expected))?;
+            let k = check_arg(1, Some(key_ty))?;
+            let v = check_arg(2, Some(value_ty))?;
+            if !kind_compatible(&m, &map_expected)
+                || !kind_compatible(&k, key_ty)
+                || !kind_compatible(&v, value_ty)
+            {
+                return Err("map_put type mismatch".into());
+            }
+            Ok(map_expected)
+        }
+        "@map_get" | "@map_contains" => {
+            if x.1.len() != 2 {
+                return Err(format!("{op} expects map and key").into());
+            }
+            let Ty::Map(key_ty, value_ty) = arg(0)? else {
+                return Err(format!("{op} expects a Map").into());
+            };
+            if !kind_compatible(&arg(1)?, &key_ty) {
+                return Err(format!("{op} key type mismatch").into());
+            }
+            if op == "@map_get" {
+                Ok(Ty::Option(value_ty))
+            } else {
+                Ok(Ty::Bool)
+            }
+        }
+        "@map_size" => {
+            if x.1.len() != 1 {
+                return Err("map_size expects one argument".into());
+            }
+            if !matches!(arg(0)?, Ty::Map(..)) {
+                return Err("map_size expects a Map".into());
+            }
+            Ok(int_ty())
+        }
+        "@json_parse" => {
+            if x.1.len() != 1 || arg(0)? != Ty::Text {
+                return Err("json_parse expects Text".into());
+            }
+            Ok(Ty::Result(
+                Box::new(Ty::Enum("Json".into())),
+                Box::new(Ty::Text),
+            ))
+        }
+        "@json_encode" => {
+            if x.1.len() != 1 || arg(0)? != Ty::Enum("Json".into()) {
+                return Err("json_encode expects Json".into());
+            }
+            Ok(Ty::Text)
         }
         "field" => {
             if x.1.len() != 2 || !x.1[1].1.is_empty() {
@@ -603,10 +792,42 @@ fn check_expr(
             let scrut_ty = arg(0)?;
             let variants = enum_variants(&scrut_ty, ctx)?;
             let mut covered = BTreeSet::new();
+            let mut wildcard = false;
             let mut result_ty: Option<Ty> = expected.cloned();
-            for arm in &x.1[1..] {
+            let arms = &x.1[1..];
+            for (arm_index, arm) in arms.iter().enumerate() {
                 let rest = arm.0.strip_prefix("arm:").ok_or("malformed match arm")?;
                 let (variant, pats_text) = rest.split_once(':').ok_or("malformed match arm")?;
+                if variant == "_" {
+                    if arm_index + 1 != arms.len() {
+                        return Err("wildcard match arm must be last".into());
+                    }
+                    if wildcard {
+                        return Err("duplicate wildcard match arm".into());
+                    }
+                    if !pats_text.is_empty() || arm.1.len() != 1 {
+                        return Err("wildcard match arm takes no pattern".into());
+                    }
+                    wildcard = true;
+                    let body_ty = check_expr(
+                        &arm.1[0],
+                        env,
+                        ctx,
+                        bound,
+                        allow_old,
+                        allow_unbounded,
+                        result_ty.as_ref(),
+                    )?;
+                    match &result_ty {
+                        None => result_ty = Some(body_ty),
+                        Some(prev) => {
+                            if !kind_compatible(&body_ty, prev) {
+                                return Err("match arms have different types".into());
+                            }
+                        }
+                    }
+                    continue;
+                }
                 if !covered.insert(variant.to_string()) {
                     return Err(format!("duplicate match arm {variant}").into());
                 }
@@ -653,7 +874,7 @@ fn check_expr(
                     }
                 }
             }
-            if covered.len() != variants.len() {
+            if !wildcard && covered.len() != variants.len() {
                 let label = match &scrut_ty {
                     Ty::Enum(name) => format!("match on {name} is not exhaustive"),
                     _ => "match is not exhaustive".into(),
@@ -1072,16 +1293,8 @@ fn typecheck_module(module: &Module) -> R<()> {
         .iter()
         .map(|p| (p.name.clone(), p.clone()))
         .collect();
-    let records: Map<String, RecordDecl> = module
-        .records
-        .iter()
-        .map(|r| (r.name.clone(), r.clone()))
-        .collect();
-    let enums: Map<String, EnumDecl> = module
-        .enums
-        .iter()
-        .map(|e| (e.name.clone(), e.clone()))
-        .collect();
+    let records: Map<String, RecordDecl> = all_records_map(module);
+    let enums: Map<String, EnumDecl> = builtin_enums_map(module);
     let mut field_names = BTreeSet::new();
     for rec in &module.records {
         if rec.fields.is_empty() {
@@ -1127,7 +1340,13 @@ fn typecheck_module(module: &Module) -> R<()> {
     fn unsupported_entry_ty(t: &Ty) -> bool {
         matches!(
             t,
-            Ty::Record(_) | Ty::Enum(_) | Ty::Option(_) | Ty::Result(..) | Ty::Slice(_)
+            Ty::Record(_)
+                | Ty::Enum(_)
+                | Ty::Option(_)
+                | Ty::Result(..)
+                | Ty::Slice(_)
+                | Ty::List(_)
+                | Ty::Map(..)
         )
     }
     for f in &module.funs {
@@ -1300,6 +1519,21 @@ fn typecheck_module(module: &Module) -> R<()> {
                     | "int_to_text"
                     | "parse_int"
                     | "parse_bool"
+                    | "ends_with"
+                    | "text_index_of"
+                    | "split"
+                    | "join"
+                    | "list_empty"
+                    | "list_singleton"
+                    | "list_prepend"
+                    | "list_append"
+                    | "map_empty"
+                    | "map_put"
+                    | "map_get"
+                    | "map_contains"
+                    | "map_size"
+                    | "json_parse"
+                    | "json_encode"
             )
         {
             out.insert(name.to_string());
@@ -1422,7 +1656,28 @@ fn ty_key(ty: &Ty) -> String {
         Ty::Enum(name) => format!("e_{name}"),
         Ty::Option(inner) => format!("o_{}", ty_key(inner)),
         Ty::Result(ok, err) => format!("q_{}_{}", ty_key(ok), ty_key(err)),
+        Ty::List(inner) => format!("l_{}", ty_key(inner)),
+        Ty::Map(key, value) => format!("m_{}_{}", ty_key(key), ty_key(value)),
     }
+}
+
+fn list_sort(elem: &Ty) -> String {
+    format!("Lst_{}", ty_key(elem))
+}
+fn map_sort(key: &Ty, value: &Ty) -> String {
+    format!("Map_{}_{}", ty_key(key), ty_key(value))
+}
+fn list_fn(prefix: &str, elem: &Ty) -> String {
+    format!("ax_list_{prefix}_{}", ty_key(elem))
+}
+fn map_fn(prefix: &str, key: &Ty, value: &Ty) -> String {
+    format!("ax_map_{prefix}_{}_{}", ty_key(key), ty_key(value))
+}
+fn smt_enum_tag(name: &str, variant: &str) -> String {
+    format!("v_{name}_{variant}")
+}
+fn smt_enum_sel(name: &str, variant: &str, index: usize) -> String {
+    format!("s_{name}_{variant}_{index}")
 }
 
 fn opt_key(inner: &Ty) -> String {
@@ -1457,6 +1712,8 @@ fn sort_of(ty: &Ty) -> R<String> {
         Ty::Array(elem) | Ty::Slice(elem) => Ok(format!("Arr_{}", arr_key(elem))),
         Ty::Option(inner) => Ok(format!("Opt_{}", opt_key(inner))),
         Ty::Result(ok, err) => Ok(format!("Res_{}", res_key(ok, err))),
+        Ty::List(inner) => Ok(list_sort(inner)),
+        Ty::Map(key, value) => Ok(map_sort(key, value)),
     }
 }
 
@@ -1637,17 +1894,18 @@ impl Vc<'_> {
                 for (variant, payload) in &decl.variants {
                     let mut body = "true".to_string();
                     for (i, pty) in payload.iter().enumerate() {
-                        let sel = format!("(s_{variant}_{i} {term})");
+                        let sel = format!("({} {term})", smt_enum_sel(name, variant, i));
                         let dom = self.domain(pty, &sel)?;
                         body = and_s(body, dom);
                     }
                     if body != "true" {
-                        let tester = format!("((_ is v_{variant}) {term})");
+                        let tester = format!("((_ is {}) {term})", smt_enum_tag(name, variant));
                         out = and_s(out, format!("(=> {tester} {body})"));
                     }
                 }
                 Ok(out)
             }
+            Ty::List(_) | Ty::Map(..) => Ok("true".into()),
             Ty::Record(name) => {
                 let decl = self
                     .records
@@ -1734,7 +1992,11 @@ impl Vc<'_> {
         if op == "text_lit" {
             return Ok(Ty::Text);
         }
-        if x.1.is_empty() && !op.starts_with("record_new:") && !op.starts_with("enum_new:") {
+        if x.1.is_empty()
+            && !op.starts_with("record_new:")
+            && !op.starts_with("enum_new:")
+            && !op.starts_with('@')
+        {
             if matches!(op, "true" | "false") {
                 return Ok(Ty::Bool);
             }
@@ -1761,8 +2023,28 @@ impl Vc<'_> {
         match op {
             "neg" => Ok(int_ty()),
             "not" | "and" | "or" | "==" | "!=" | "<" | "<=" | ">" | ">=" | "forall_b"
-            | "exists_b" | "forall_u" | "exists_u" | "@starts_with" => Ok(Ty::Bool),
-            "@length" => Ok(int_ty()),
+            | "exists_b" | "forall_u" | "exists_u" | "@starts_with" | "@ends_with"
+            | "@map_contains" => Ok(Ty::Bool),
+            "@length" | "@text_index_of" | "@map_size" => Ok(int_ty()),
+            "@split" => Ok(Ty::List(Box::new(Ty::Text))),
+            "@join" | "@json_encode" => Ok(Ty::Text),
+            "@list_singleton" => {
+                let inner = self.infer_ty(&x.1[0], state, bound, result)?;
+                Ok(Ty::List(Box::new(inner)))
+            }
+            "@list_prepend" => self.infer_ty(&x.1[1], state, bound, result),
+            "@list_append" | "@map_put" => self.infer_ty(&x.1[0], state, bound, result),
+            "@map_get" => match self.infer_ty(&x.1[0], state, bound, result)? {
+                Ty::Map(_, value) => Ok(Ty::Option(value)),
+                _ => Err("map_get expects a Map".into()),
+            },
+            "@json_parse" => Ok(Ty::Result(
+                Box::new(Ty::Enum("Json".into())),
+                Box::new(Ty::Text),
+            )),
+            "@list_empty" | "@map_empty" => {
+                Err(format!("{op} requires List or Map type context").into())
+            }
             "@int_to_text" | "@trim" | "@concat" | "@slice" => {
                 if op == "@slice" {
                     let base = self.infer_ty(&x.1[0], state, bound, result)?;
@@ -1803,6 +2085,9 @@ impl Vc<'_> {
                 for arm in &x.1[1..] {
                     let rest = arm.0.strip_prefix("arm:").ok_or("malformed match arm")?;
                     let (variant, pats_text) = rest.split_once(':').ok_or("malformed match arm")?;
+                    if variant == "_" {
+                        return self.infer_ty(&arm.1[0], state, bound, result);
+                    }
                     if let Some((_, payload)) = variants.iter().find(|(v, _)| v == variant) {
                         let pats: Vec<&str> = if pats_text.is_empty() {
                             vec![]
@@ -1829,9 +2114,9 @@ impl Vc<'_> {
             "index" => {
                 let base = self.infer_ty(&x.1[0], state, bound, result)?;
                 match base {
-                    Ty::Array(elem) | Ty::Slice(elem) => Ok(*elem),
+                    Ty::Array(elem) | Ty::Slice(elem) | Ty::List(elem) => Ok(*elem),
                     Ty::Text => Ok(Ty::Text),
-                    _ => Err("indexing expects an array".into()),
+                    _ => Err("indexing expects an array or List".into()),
                 }
             }
             "field" => {
@@ -1940,7 +2225,11 @@ impl Vc<'_> {
             let dom = self.domain(param, &term)?;
             return Ok((format!("({ctor} {term})"), and_s(def, dom)));
         }
-        if x.1.is_empty() && !op.starts_with("record_new:") && !op.starts_with("enum_new:") {
+        if x.1.is_empty()
+            && !op.starts_with("record_new:")
+            && !op.starts_with("enum_new:")
+            && !op.starts_with('@')
+        {
             if matches!(op, "true" | "false") {
                 return Ok((op.into(), "true".into()));
             }
@@ -1966,6 +2255,9 @@ impl Vc<'_> {
             }
             return Err(format!("unknown name {op}").into());
         }
+        if is_data_builtin(op) {
+            return self.encode_data_builtin(x, state, old, bound, result, expected);
+        }
         if op == "@old" {
             if x.1.len() != 1 {
                 return Err("old expects one argument".into());
@@ -1981,6 +2273,10 @@ impl Vc<'_> {
             if ty == Ty::Text {
                 let (t, d) = self.encode(&x.1[0], state, old, bound, result)?;
                 return Ok((format!("(str.len {t})"), d));
+            }
+            if let Ty::List(elem) = &ty {
+                let (t, d) = self.encode_typed(&x.1[0], state, old, bound, result, Some(&ty))?;
+                return Ok((format!("({} {t})", list_fn("len", elem)), d));
             }
             let (arr, d) = self.array_val(&x.1[0], state, old, bound)?;
             return Ok((arr.len, d));
@@ -2147,6 +2443,15 @@ impl Vc<'_> {
             "index" => {
                 if x.1.len() != 2 {
                     return Err("index expects two arguments".into());
+                }
+                let base_ty = self.infer_ty(&x.1[0], state, bound, result)?;
+                if let Ty::List(elem) = &base_ty {
+                    let (list, dl) =
+                        self.encode_typed(&x.1[0], state, old, bound, result, Some(&base_ty))?;
+                    let (idx, di) = enc(self, &x.1[1])?;
+                    let len = format!("({} {list})", list_fn("len", elem));
+                    let def = and_s(and_s(dl, di), format!("(and (<= 0 {idx}) (< {idx} {len}))"));
+                    return Ok((format!("({} {list} {idx})", list_fn("get", elem)), def));
                 }
                 let (arr, da) = self.array_val(&x.1[0], state, old, bound)?;
                 let (idx, di) = enc(self, &x.1[1])?;
@@ -2417,9 +2722,9 @@ impl Vc<'_> {
                     terms.push(t);
                 }
                 let term = if terms.is_empty() {
-                    format!("v_{variant}")
+                    smt_enum_tag(name, variant)
                 } else {
-                    format!("(v_{variant} {})", terms.join(" "))
+                    format!("({} {})", smt_enum_tag(name, variant), terms.join(" "))
                 };
                 Ok((term, def))
             }
@@ -2433,20 +2738,32 @@ impl Vc<'_> {
                 let mut variants = vec![];
                 let mut terms = vec![];
                 let mut defs = vec![];
-                for arm in &x.1[1..] {
+                let arms = &x.1[1..];
+                for (arm_index, arm) in arms.iter().enumerate() {
                     let rest = arm.0.strip_prefix("arm:").ok_or("malformed match arm")?;
                     let (variant, pats_text) = rest.split_once(':').ok_or("malformed match arm")?;
-                    let (_, payload) = variants_decl
-                        .iter()
-                        .find(|(v, _)| v == variant)
-                        .ok_or_else(|| format!("unknown match variant {variant}"))?;
+                    let payload: Vec<Ty> = if variant == "_" {
+                        if arm_index + 1 != arms.len() {
+                            return Err("wildcard match arm must be last".into());
+                        }
+                        if !pats_text.is_empty() {
+                            return Err("wildcard match arm takes no pattern".into());
+                        }
+                        vec![]
+                    } else {
+                        variants_decl
+                            .iter()
+                            .find(|(v, _)| v == variant)
+                            .map(|(_, payload)| payload.clone())
+                            .ok_or_else(|| format!("unknown match variant {variant}"))?
+                    };
                     let pats: Vec<&str> = if pats_text.is_empty() {
                         vec![]
                     } else {
                         pats_text.split(',').collect()
                     };
                     let mut b = bound.clone();
-                    for (i, (pat, pty)) in pats.iter().zip(payload).enumerate() {
+                    for (i, (pat, pty)) in pats.iter().zip(&payload).enumerate() {
                         let selector = match &scrut_ty {
                             Ty::Option(inner) if variant == "Some" => {
                                 format!("({} {scrut})", opt_sel("some", inner))
@@ -2457,7 +2774,10 @@ impl Vc<'_> {
                             Ty::Result(ok, err) if variant == "Err" => {
                                 format!("({} {scrut})", res_sel("err", ok, err))
                             }
-                            _ => format!("(s_{variant}_{i} {scrut})"),
+                            Ty::Enum(name) => {
+                                format!("({} {scrut})", smt_enum_sel(name, variant, i))
+                            }
+                            _ => return Err("match expects an enum".into()),
                         };
                         b.insert(
                             (*pat).into(),
@@ -2492,6 +2812,9 @@ impl Vc<'_> {
                             };
                             format!("((_ is {tag}) {scrut})")
                         }
+                        Ty::Enum(name) => {
+                            format!("((_ is {}) {scrut})", smt_enum_tag(name, variant))
+                        }
                         _ => format!("((_ is v_{variant}) {scrut})"),
                     }
                 };
@@ -2504,6 +2827,184 @@ impl Vc<'_> {
             }
             _ => Err(format!("unsupported expression {op}").into()),
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_data_builtin(
+        &mut self,
+        x: &E,
+        state: &State,
+        old: Option<&State>,
+        bound: &Map<String, SVal>,
+        result: Option<&SVal>,
+        expected: Option<&Ty>,
+    ) -> R<(String, String)> {
+        let op = x.0.as_str();
+        if op == "@text_index_of" {
+            if x.1.len() != 2 {
+                return Err("text_index_of expects two arguments".into());
+            }
+            let (a, da) = self.encode(&x.1[0], state, old, bound, result)?;
+            let (b, db) = self.encode(&x.1[1], state, old, bound, result)?;
+            return Ok((format!("(ax_text_index_of {a} {b})"), and_s(da, db)));
+        }
+        if op == "@ends_with" {
+            if x.1.len() != 2 {
+                return Err("ends_with expects two arguments".into());
+            }
+            let (a, da) = self.encode(&x.1[0], state, old, bound, result)?;
+            let (b, db) = self.encode(&x.1[1], state, old, bound, result)?;
+            return Ok((format!("(str.suffixof {b} {a})"), and_s(da, db)));
+        }
+        if op == "@split" {
+            if x.1.len() != 2 {
+                return Err("split expects two arguments".into());
+            }
+            let (a, da) = self.encode(&x.1[0], state, old, bound, result)?;
+            let (b, db) = self.encode(&x.1[1], state, old, bound, result)?;
+            return Ok((format!("(ax_text_split {a} {b})"), and_s(da, db)));
+        }
+        if op == "@join" {
+            if x.1.len() != 2 {
+                return Err("join expects two arguments".into());
+            }
+            let list_ty = Ty::List(Box::new(Ty::Text));
+            let (parts, dp) =
+                self.encode_typed(&x.1[0], state, old, bound, result, Some(&list_ty))?;
+            let (sep, ds) =
+                self.encode_typed(&x.1[1], state, old, bound, result, Some(&Ty::Text))?;
+            return Ok((format!("(ax_text_join {parts} {sep})"), and_s(dp, ds)));
+        }
+        if op == "@list_empty" {
+            let Some(Ty::List(elem)) = expected else {
+                return Err("List type context required for list_empty".into());
+            };
+            return Ok((list_fn("empty", elem), "true".into()));
+        }
+        if op == "@list_singleton" {
+            if x.1.len() != 1 {
+                return Err("list_singleton expects one argument".into());
+            }
+            let elem = match expected {
+                Some(Ty::List(elem)) => (**elem).clone(),
+                _ => self.infer_ty(&x.1[0], state, bound, result)?,
+            };
+            let (item, di) = self.encode_typed(&x.1[0], state, old, bound, result, Some(&elem))?;
+            let dom = self.domain(&elem, &item)?;
+            return Ok((
+                format!("({} {item})", list_fn("singleton", &elem)),
+                and_s(di, dom),
+            ));
+        }
+        if op == "@list_prepend" {
+            if x.1.len() != 2 {
+                return Err("list_prepend expects two arguments".into());
+            }
+            let elem = match expected {
+                Some(Ty::List(elem)) => (**elem).clone(),
+                _ => match self.infer_ty(&x.1[1], state, bound, result)? {
+                    Ty::List(elem) => *elem,
+                    _ => return Err("list_prepend expects a List".into()),
+                },
+            };
+            let list_ty = Ty::List(Box::new(elem.clone()));
+            let (item, di) = self.encode_typed(&x.1[0], state, old, bound, result, Some(&elem))?;
+            let item_dom = self.domain(&elem, &item)?;
+            let (list, dl) =
+                self.encode_typed(&x.1[1], state, old, bound, result, Some(&list_ty))?;
+            return Ok((
+                format!("({} {item} {list})", list_fn("prepend", &elem)),
+                and_s(and_s(di, item_dom), dl),
+            ));
+        }
+        if op == "@list_append" {
+            if x.1.len() != 2 {
+                return Err("list_append expects two arguments".into());
+            }
+            let elem = match expected {
+                Some(Ty::List(elem)) => (**elem).clone(),
+                _ => match self.infer_ty(&x.1[0], state, bound, result)? {
+                    Ty::List(elem) => *elem,
+                    _ => return Err("list_append expects List arguments".into()),
+                },
+            };
+            let list_ty = Ty::List(Box::new(elem.clone()));
+            let (a, da) = self.encode_typed(&x.1[0], state, old, bound, result, Some(&list_ty))?;
+            let (b, db) = self.encode_typed(&x.1[1], state, old, bound, result, Some(&list_ty))?;
+            return Ok((
+                format!("({} {a} {b})", list_fn("append", &elem)),
+                and_s(da, db),
+            ));
+        }
+        if op == "@map_empty" {
+            let Some(Ty::Map(key, value)) = expected else {
+                return Err("Map type context required for map_empty".into());
+            };
+            return Ok((map_fn("empty", key, value), "true".into()));
+        }
+        if op == "@map_put" {
+            if x.1.len() != 3 {
+                return Err("map_put expects three arguments".into());
+            }
+            let map_ty = match expected {
+                Some(t @ Ty::Map(..)) => t.clone(),
+                _ => match self.infer_ty(&x.1[0], state, bound, result)? {
+                    t @ Ty::Map(..) => t,
+                    _ => return Err("map_put expects a Map".into()),
+                },
+            };
+            let Ty::Map(key_ty, value_ty) = &map_ty else {
+                unreachable!()
+            };
+            let (m, dm) = self.encode_typed(&x.1[0], state, old, bound, result, Some(&map_ty))?;
+            let (k, dk) = self.encode_typed(&x.1[1], state, old, bound, result, Some(key_ty))?;
+            let kdom = self.domain(key_ty, &k)?;
+            let (v, dv) = self.encode_typed(&x.1[2], state, old, bound, result, Some(value_ty))?;
+            let vdom = self.domain(value_ty, &v)?;
+            return Ok((
+                format!("({} {m} {k} {v})", map_fn("put", key_ty, value_ty)),
+                and_s(and_s(and_s(dm, dk), and_s(kdom, dv)), vdom),
+            ));
+        }
+        if op == "@map_get" || op == "@map_contains" || op == "@map_size" {
+            if x.1.is_empty() {
+                return Err(format!("{op} expects arguments").into());
+            }
+            let map_ty = self.infer_ty(&x.1[0], state, bound, result)?;
+            let Ty::Map(key_ty, value_ty) = &map_ty else {
+                return Err(format!("{op} expects a Map").into());
+            };
+            let (m, dm) = self.encode_typed(&x.1[0], state, old, bound, result, Some(&map_ty))?;
+            if op == "@map_size" {
+                return Ok((format!("({} {m})", map_fn("size", key_ty, value_ty)), dm));
+            }
+            if x.1.len() != 2 {
+                return Err(format!("{op} expects two arguments").into());
+            }
+            let (k, dk) = self.encode_typed(&x.1[1], state, old, bound, result, Some(key_ty))?;
+            let kdom = self.domain(key_ty, &k)?;
+            let fn_prefix = if op == "@map_get" { "get" } else { "contains" };
+            return Ok((
+                format!("({} {m} {k})", map_fn(fn_prefix, key_ty, value_ty)),
+                and_s(and_s(dm, dk), kdom),
+            ));
+        }
+        if op == "@json_parse" {
+            if x.1.len() != 1 {
+                return Err("json_parse expects one argument".into());
+            }
+            let (a, da) = self.encode_typed(&x.1[0], state, old, bound, result, Some(&Ty::Text))?;
+            return Ok((format!("(ax_json_parse {a})"), da));
+        }
+        if op == "@json_encode" {
+            if x.1.len() != 1 {
+                return Err("json_encode expects one argument".into());
+            }
+            let json_ty = Ty::Enum("Json".into());
+            let (a, da) = self.encode_typed(&x.1[0], state, old, bound, result, Some(&json_ty))?;
+            return Ok((format!("(ax_json_encode {a})"), da));
+        }
+        Err(format!("unsupported data builtin {op}").into())
     }
 
     fn array_from_term(&self, elem: &Ty, term: &str) -> ArrVal {
@@ -2550,6 +3051,27 @@ impl Vc<'_> {
             _ => Err("array expression must be an array or slice".into()),
         }
     }
+}
+
+fn is_data_builtin(op: &str) -> bool {
+    matches!(
+        op,
+        "@text_index_of"
+            | "@ends_with"
+            | "@split"
+            | "@join"
+            | "@list_empty"
+            | "@list_singleton"
+            | "@list_prepend"
+            | "@list_append"
+            | "@map_empty"
+            | "@map_put"
+            | "@map_get"
+            | "@map_contains"
+            | "@map_size"
+            | "@json_parse"
+            | "@json_encode"
+    )
 }
 
 fn encode_to_smt(vc: &mut Vc, x: &E, state: &State, old: Option<&State>) -> R<(String, String)> {
@@ -2606,7 +3128,9 @@ fn make_initial_state(vc: &mut Vc, args: &[(String, Ty)]) -> R<(State, Vec<Strin
             | Ty::Record(_)
             | Ty::Enum(_)
             | Ty::Option(_)
-            | Ty::Result(..) => {
+            | Ty::Result(..)
+            | Ty::List(_)
+            | Ty::Map(..) => {
                 let sort = sort_of(ty)?;
                 let sym = vc.smt.fresh_const(&format!("s_{name}"), &sort);
                 let dom = vc.domain(ty, &sym)?;
@@ -3632,38 +4156,157 @@ fn run_solver(smt: &SmtBuilder, z3: &str) -> R<()> {
     Ok(())
 }
 
-fn collect_type_deps(ty: &Ty, out: &mut Vec<Ty>) {
+fn collect_all_types(
+    ty: &Ty,
+    records: &Map<String, RecordDecl>,
+    enums: &Map<String, EnumDecl>,
+    seen: &mut BTreeSet<String>,
+    out: &mut Vec<Ty>,
+) -> R<()> {
+    let key = format!("{ty:?}");
+    if !seen.insert(key) {
+        return Ok(());
+    }
     out.push(ty.clone());
     match ty {
-        Ty::Array(elem) | Ty::Slice(elem) | Ty::Option(elem) => collect_type_deps(elem, out),
-        Ty::Result(ok, err) => {
-            collect_type_deps(ok, out);
-            collect_type_deps(err, out);
+        Ty::Bool | Ty::Int(..) | Ty::Text => {}
+        Ty::Array(elem) | Ty::Slice(elem) | Ty::Option(elem) | Ty::List(elem) => {
+            collect_all_types(elem, records, enums, seen, out)?;
         }
-        _ => {}
+        Ty::Result(ok, err) => {
+            collect_all_types(ok, records, enums, seen, out)?;
+            collect_all_types(err, records, enums, seen, out)?;
+        }
+        Ty::Map(key, value) => {
+            collect_all_types(key, records, enums, seen, out)?;
+            collect_all_types(value, records, enums, seen, out)?;
+            collect_all_types(&Ty::Option(value.clone()), records, enums, seen, out)?;
+        }
+        Ty::Record(name) => {
+            if let Some(rec) = records.get(name) {
+                for (_, fty) in &rec.fields {
+                    collect_all_types(fty, records, enums, seen, out)?;
+                }
+            }
+        }
+        Ty::Enum(name) => {
+            if let Some(decl) = enums.get(name) {
+                for (_, payload) in &decl.variants {
+                    for pty in payload {
+                        collect_all_types(pty, records, enums, seen, out)?;
+                    }
+                }
+            }
+        }
     }
+    Ok(())
 }
 
-fn collect_stmt_type_deps(stmts: &[Stmt], out: &mut Vec<Ty>) {
-    for stmt in stmts {
-        match stmt {
-            Stmt::Let { ty, .. } => collect_type_deps(ty, out),
-            Stmt::Call {
-                mode: CallMode::Bind { ty, .. },
-                ..
-            } => collect_type_deps(ty, out),
-            Stmt::If {
-                then_body,
-                else_body,
-                ..
-            } => {
-                collect_stmt_type_deps(then_body, out);
-                collect_stmt_type_deps(else_body, out);
-            }
-            Stmt::While { body, .. } | Stmt::Block(body) => collect_stmt_type_deps(body, out),
-            _ => {}
-        }
+fn emit_list_functions(elem: &Ty, out: &mut String, with_axioms: bool) -> R<()> {
+    let lsort = list_sort(elem);
+    let esort = sort_of(elem)?;
+    let len = list_fn("len", elem);
+    let get = list_fn("get", elem);
+    let empty = list_fn("empty", elem);
+    let single = list_fn("singleton", elem);
+    let prepend = list_fn("prepend", elem);
+    let append = list_fn("append", elem);
+    out.push_str(&format!("(declare-fun {len} ({lsort}) Int)\n"));
+    out.push_str(&format!("(declare-fun {get} ({lsort} Int) {esort})\n"));
+    out.push_str(&format!("(declare-fun {empty} () {lsort})\n"));
+    out.push_str(&format!("(declare-fun {single} ({esort}) {lsort})\n"));
+    out.push_str(&format!(
+        "(declare-fun {prepend} ({esort} {lsort}) {lsort})\n"
+    ));
+    out.push_str(&format!(
+        "(declare-fun {append} ({lsort} {lsort}) {lsort})\n"
+    ));
+    if !with_axioms {
+        return Ok(());
     }
+    out.push_str(&format!(
+        "(assert (forall ((l {lsort})) (>= ({len} l) 0)))\n"
+    ));
+    out.push_str(&format!("(assert (= ({len} {empty}) 0))\n"));
+    out.push_str(&format!(
+        "(assert (forall ((x {esort})) (= ({len} ({single} x)) 1)))\n"
+    ));
+    out.push_str(&format!(
+        "(assert (forall ((x {esort}) (l {lsort})) (= ({len} ({prepend} x l)) (+ 1 ({len} l)))))\n"
+    ));
+    out.push_str(&format!(
+        "(assert (forall ((a {lsort}) (b {lsort})) (= ({len} ({append} a b)) (+ ({len} a) ({len} b)))))\n"
+    ));
+    out.push_str(&format!(
+        "(assert (forall ((x {esort}) (l {lsort})) (= ({get} ({prepend} x l) 0) x)))\n"
+    ));
+    out.push_str(&format!(
+        "(assert (forall ((x {esort}) (l {lsort}) (i Int)) (=> (> i 0) (= ({get} ({prepend} x l) i) ({get} l (- i 1))))))\n"
+    ));
+    out.push_str(&format!(
+        "(assert (forall ((x {esort})) (= ({get} ({single} x) 0) x)))\n"
+    ));
+    out.push_str(&format!(
+        "(assert (forall ((a {lsort}) (b {lsort}) (i Int)) (=> (and (>= i 0) (< i ({len} a))) (= ({get} ({append} a b) i) ({get} a i)))))\n"
+    ));
+    out.push_str(&format!(
+        "(assert (forall ((a {lsort}) (b {lsort}) (i Int)) (=> (and (>= i ({len} a)) (< i (+ ({len} a) ({len} b)))) (= ({get} ({append} a b) i) ({get} b (- i ({len} a)))))))\n"
+    ));
+    Ok(())
+}
+
+fn emit_map_functions(key: &Ty, value: &Ty, out: &mut String, with_axioms: bool) -> R<()> {
+    let msort = map_sort(key, value);
+    let ksort = sort_of(key)?;
+    let vsort = sort_of(value)?;
+    let optsort = sort_of(&Ty::Option(Box::new(value.clone())))?;
+    let none = opt_tag("none", value);
+    let some = opt_tag("some", value);
+    let empty = map_fn("empty", key, value);
+    let size = map_fn("size", key, value);
+    let put = map_fn("put", key, value);
+    let get = map_fn("get", key, value);
+    let contains = map_fn("contains", key, value);
+    out.push_str(&format!("(declare-fun {empty} () {msort})\n"));
+    out.push_str(&format!("(declare-fun {size} ({msort}) Int)\n"));
+    out.push_str(&format!(
+        "(declare-fun {put} ({msort} {ksort} {vsort}) {msort})\n"
+    ));
+    out.push_str(&format!(
+        "(declare-fun {get} ({msort} {ksort}) {optsort})\n"
+    ));
+    out.push_str(&format!(
+        "(declare-fun {contains} ({msort} {ksort}) Bool)\n"
+    ));
+    if !with_axioms {
+        return Ok(());
+    }
+    out.push_str(&format!(
+        "(assert (forall ((m {msort})) (>= ({size} m) 0)))\n"
+    ));
+    out.push_str(&format!("(assert (= ({size} {empty}) 0))\n"));
+    out.push_str(&format!(
+        "(assert (forall ((k {ksort})) (not ({contains} {empty} k))))\n"
+    ));
+    out.push_str(&format!(
+        "(assert (forall ((k {ksort})) (= ({get} {empty} k) {none})))\n"
+    ));
+    out.push_str(&format!(
+        "(assert (forall ((m {msort}) (k {ksort}) (v {vsort})) (= ({contains} ({put} m k v) k) true)))\n"
+    ));
+    out.push_str(&format!(
+        "(assert (forall ((m {msort}) (k {ksort}) (v {vsort})) (= ({get} ({put} m k v) k) ({some} v))))\n"
+    ));
+    out.push_str(&format!(
+        "(assert (forall ((m {msort}) (k1 {ksort}) (k2 {ksort}) (v {vsort})) (=> (not (= k1 k2)) (= ({contains} ({put} m k1 v) k2) ({contains} m k2)))))\n"
+    ));
+    out.push_str(&format!(
+        "(assert (forall ((m {msort}) (k1 {ksort}) (k2 {ksort}) (v {vsort})) (=> (not (= k1 k2)) (= ({get} ({put} m k1 v) k2) ({get} m k2)))))\n"
+    ));
+    out.push_str(&format!(
+        "(assert (forall ((m {msort}) (k {ksort}) (v {vsort})) (= ({size} ({put} m k v)) (ite ({contains} m k) ({size} m) (+ ({size} m) 1)))))\n"
+    ));
+    Ok(())
 }
 
 fn emit_datatype(
@@ -3717,15 +4360,20 @@ fn emit_datatype(
                 .variants
                 .iter()
                 .map(|(variant, payload)| {
+                    let tag = smt_enum_tag(name, variant);
                     if payload.is_empty() {
-                        Ok(format!("v_{variant}"))
+                        Ok(tag)
                     } else {
                         Ok(format!(
-                            "(v_{variant} {})",
+                            "({tag} {})",
                             payload
                                 .iter()
                                 .enumerate()
-                                .map(|(i, pty)| Ok(format!("(s_{variant}_{i} {})", sort_of(pty)?)))
+                                .map(|(i, pty)| Ok(format!(
+                                    "({} {})",
+                                    smt_enum_sel(name, variant, i),
+                                    sort_of(pty)?
+                                )))
                                 .collect::<R<Vec<_>>>()?
                                 .join(" ")
                         ))
@@ -3786,7 +4434,212 @@ fn emit_datatype(
             out.push_str(&format!("(declare-datatypes (({key} 0)) (({ctor})))\n"));
             Ok(())
         }
+        Ty::List(elem) => {
+            let key = list_sort(elem);
+            if !emitted.insert(key) {
+                return Ok(());
+            }
+            emit_datatype(elem, records, enums, emitted, out)?;
+            Ok(())
+        }
+        Ty::Map(key_ty, value_ty) => {
+            let key = map_sort(key_ty, value_ty);
+            if !emitted.insert(key) {
+                return Ok(());
+            }
+            emit_datatype(key_ty, records, enums, emitted, out)?;
+            emit_datatype(value_ty, records, enums, emitted, out)?;
+            Ok(())
+        }
     }
+}
+
+fn collect_stmt_all_types(
+    stmts: &[Stmt],
+    records: &Map<String, RecordDecl>,
+    enums: &Map<String, EnumDecl>,
+    seen: &mut BTreeSet<String>,
+    out: &mut Vec<Ty>,
+) -> R<()> {
+    for stmt in stmts {
+        match stmt {
+            Stmt::Let { ty, .. } => collect_all_types(ty, records, enums, seen, out)?,
+            Stmt::Call {
+                mode: CallMode::Bind { ty, .. },
+                ..
+            } => collect_all_types(ty, records, enums, seen, out)?,
+            Stmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                collect_stmt_all_types(then_body, records, enums, seen, out)?;
+                collect_stmt_all_types(else_body, records, enums, seen, out)?;
+            }
+            Stmt::While { body, .. } | Stmt::Block(body) => {
+                collect_stmt_all_types(body, records, enums, seen, out)?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct DataFeatures {
+    json: bool,
+    list: bool,
+    map: bool,
+    list_ops: bool,
+    map_ops: bool,
+    split_join: bool,
+    text_find: bool,
+}
+
+fn scan_feature_expr(x: &E, features: &mut DataFeatures) {
+    match x.0.as_str() {
+        "@json_parse" | "@json_encode" => features.json = true,
+        "@split" | "@join" => {
+            features.list = true;
+            features.list_ops = true;
+            features.split_join = true;
+        }
+        "@list_empty" => features.list = true,
+        "@list_singleton" | "@list_prepend" | "@list_append" => {
+            features.list = true;
+            features.list_ops = true;
+        }
+        "@map_empty" => features.map = true,
+        "@map_put" | "@map_get" | "@map_contains" | "@map_size" => {
+            features.map = true;
+            features.map_ops = true;
+        }
+        "@length" | "index" => features.list_ops = true,
+        "@text_index_of" => features.text_find = true,
+        s if s.starts_with("enum_new:Json:") => features.json = true,
+        _ => {}
+    }
+    for child in &x.1 {
+        scan_feature_expr(child, features);
+    }
+}
+
+fn scan_feature_ty(ty: &Ty, features: &mut DataFeatures) {
+    match ty {
+        Ty::List(inner) => {
+            features.list = true;
+            scan_feature_ty(inner, features);
+        }
+        Ty::Map(key, value) => {
+            features.map = true;
+            scan_feature_ty(key, features);
+            scan_feature_ty(value, features);
+        }
+        Ty::Enum(name) if name == "Json" => features.json = true,
+        Ty::Array(e) | Ty::Slice(e) | Ty::Option(e) => scan_feature_ty(e, features),
+        Ty::Result(a, b) => {
+            scan_feature_ty(a, features);
+            scan_feature_ty(b, features);
+        }
+        _ => {}
+    }
+}
+
+fn scan_feature_stmts(stmts: &[Stmt], features: &mut DataFeatures) {
+    for stmt in stmts {
+        match stmt {
+            Stmt::Let { ty, init, .. } => {
+                scan_feature_ty(ty, features);
+                scan_feature_expr(init, features);
+            }
+            Stmt::Assign { value, .. } => scan_feature_expr(value, features),
+            Stmt::IndexAssign { index, value, .. } => {
+                scan_feature_expr(index, features);
+                scan_feature_expr(value, features);
+            }
+            Stmt::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                scan_feature_expr(cond, features);
+                scan_feature_stmts(then_body, features);
+                scan_feature_stmts(else_body, features);
+            }
+            Stmt::While {
+                cond,
+                invariants,
+                decreases,
+                body,
+            } => {
+                scan_feature_expr(cond, features);
+                for inv in invariants {
+                    scan_feature_expr(inv, features);
+                }
+                for dec in decreases {
+                    scan_feature_expr(dec, features);
+                }
+                scan_feature_stmts(body, features);
+            }
+            Stmt::Assert(expr) => scan_feature_expr(expr, features),
+            Stmt::Return(Some(value)) => scan_feature_expr(value, features),
+            Stmt::Block(body) => scan_feature_stmts(body, features),
+            Stmt::Call { args, mode, .. } => {
+                for arg in args {
+                    scan_feature_expr(arg, features);
+                }
+                if let CallMode::Bind { ty, .. } = mode {
+                    scan_feature_ty(ty, features);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn module_data_features(module: &Module) -> DataFeatures {
+    let mut features = DataFeatures::default();
+    for rec in &module.records {
+        for (_, ty) in &rec.fields {
+            scan_feature_ty(ty, &mut features);
+        }
+        for inv in &rec.invariants {
+            scan_feature_expr(inv, &mut features);
+        }
+    }
+    for decl in &module.enums {
+        for (_, payload) in &decl.variants {
+            for ty in payload {
+                scan_feature_ty(ty, &mut features);
+            }
+        }
+    }
+    for f in &module.funs {
+        for (_, ty) in &f.args {
+            scan_feature_ty(ty, &mut features);
+        }
+        scan_feature_ty(&f.out, &mut features);
+        scan_feature_expr(&f.p, &mut features);
+        scan_feature_expr(&f.q, &mut features);
+        if let Some(body) = &f.body {
+            scan_feature_expr(body, &mut features);
+        }
+        if let Some(dec) = &f.decreases {
+            scan_feature_expr(dec, &mut features);
+        }
+    }
+    for p in &module.procs {
+        for (_, ty) in &p.args {
+            scan_feature_ty(ty, &mut features);
+        }
+        if let Some(ty) = &p.out {
+            scan_feature_ty(ty, &mut features);
+        }
+        scan_feature_expr(&p.p, &mut features);
+        scan_feature_expr(&p.q, &mut features);
+        scan_feature_stmts(&p.body, &mut features);
+    }
+    features
 }
 
 fn datatype_declarations(
@@ -3794,47 +4647,99 @@ fn datatype_declarations(
     records: &Map<String, RecordDecl>,
     enums: &Map<String, EnumDecl>,
 ) -> R<String> {
+    let features = module_data_features(module);
     let mut types = vec![];
+    let mut seen = BTreeSet::new();
     for rec in &module.records {
         for (_, ty) in &rec.fields {
-            collect_type_deps(ty, &mut types);
+            collect_all_types(ty, records, enums, &mut seen, &mut types)?;
         }
     }
     for decl in &module.enums {
         for (_, payload) in &decl.variants {
             for ty in payload {
-                collect_type_deps(ty, &mut types);
+                collect_all_types(ty, records, enums, &mut seen, &mut types)?;
             }
         }
     }
     for f in &module.funs {
         for (_, ty) in &f.args {
-            collect_type_deps(ty, &mut types);
+            collect_all_types(ty, records, enums, &mut seen, &mut types)?;
         }
-        collect_type_deps(&f.out, &mut types);
+        collect_all_types(&f.out, records, enums, &mut seen, &mut types)?;
     }
     for p in &module.procs {
         for (_, ty) in &p.args {
-            collect_type_deps(ty, &mut types);
+            collect_all_types(ty, records, enums, &mut seen, &mut types)?;
         }
         if let Some(ty) = &p.out {
-            collect_type_deps(ty, &mut types);
+            collect_all_types(ty, records, enums, &mut seen, &mut types)?;
         }
-        collect_stmt_type_deps(&p.body, &mut types);
+        collect_stmt_all_types(&p.body, records, enums, &mut seen, &mut types)?;
     }
-    collect_type_deps(&Ty::Option(Box::new(Ty::Text)), &mut types);
-    collect_type_deps(
-        &Ty::Result(Box::new(int_ty()), Box::new(Ty::Text)),
-        &mut types,
-    );
-    collect_type_deps(
-        &Ty::Result(Box::new(Ty::Bool), Box::new(Ty::Text)),
-        &mut types,
-    );
+    let mut roots = vec![
+        Ty::Option(Box::new(Ty::Text)),
+        Ty::Result(Box::new(int_ty()), Box::new(Ty::Text)),
+        Ty::Result(Box::new(Ty::Bool), Box::new(Ty::Text)),
+    ];
+    if features.list || features.split_join {
+        roots.push(Ty::List(Box::new(Ty::Text)));
+    }
+    if features.json {
+        roots.push(Ty::Enum("Json".into()));
+        roots.push(Ty::Result(
+            Box::new(Ty::Enum("Json".into())),
+            Box::new(Ty::Text),
+        ));
+    }
+    for ty in &roots {
+        collect_all_types(ty, records, enums, &mut seen, &mut types)?;
+    }
+
+    let mut sort_decls = BTreeSet::new();
+    for ty in &types {
+        match ty {
+            Ty::List(elem) => {
+                sort_decls.insert(format!("(declare-sort {} 0)", list_sort(elem)));
+            }
+            Ty::Map(key, value) => {
+                sort_decls.insert(format!("(declare-sort {} 0)", map_sort(key, value)));
+            }
+            _ => {}
+        }
+    }
     let mut out = String::new();
+    for decl in sort_decls {
+        out.push_str(&decl);
+        out.push('\n');
+    }
     let mut emitted = BTreeSet::new();
+    if features.json {
+        // Json's payload sorts are opaque List/Map sorts, so its datatype can
+        // be declared before Option<Json> and other types that mention Json.
+        emit_datatype(
+            &Ty::Enum("Json".into()),
+            records,
+            enums,
+            &mut emitted,
+            &mut out,
+        )?;
+    }
     for ty in &types {
         emit_datatype(ty, records, enums, &mut emitted, &mut out)?;
+    }
+    let mut emitted_lists = BTreeSet::new();
+    let mut emitted_maps = BTreeSet::new();
+    for ty in &types {
+        match ty {
+            Ty::List(elem) if emitted_lists.insert(list_sort(elem)) => {
+                emit_list_functions(elem, &mut out, features.list_ops)?;
+            }
+            Ty::Map(key, value) if emitted_maps.insert(map_sort(key, value)) => {
+                emit_map_functions(key, value, &mut out, features.map_ops)?;
+            }
+            _ => {}
+        }
     }
     out.push_str("(declare-fun ax_parse_int (String) Res_i_s)\n");
     out.push_str("(declare-fun ax_parse_bool (String) Res_b_s)\n");
@@ -3842,6 +4747,22 @@ fn datatype_declarations(
     out.push_str("(declare-fun ax_trim (String) String)\n");
     out.push_str("(assert (forall ((s String)) (=> ((_ is err_i_s) (ax_parse_int s)) (> (str.len (ax_err_i_s (ax_parse_int s))) 0))))\n");
     out.push_str("(assert (forall ((s String)) (=> ((_ is err_b_s) (ax_parse_bool s)) (> (str.len (ax_err_b_s (ax_parse_bool s))) 0))))\n");
+    if features.text_find {
+        out.push_str("(declare-fun ax_text_index_of (String String) Int)\n");
+        out.push_str("(assert (forall ((s String) (p String)) (and (>= (ax_text_index_of s p) -1) (<= (ax_text_index_of s p) (str.len s)))))\n");
+    }
+    if features.split_join {
+        out.push_str("(declare-fun ax_text_split (String String) Lst_s)\n");
+        out.push_str("(declare-fun ax_text_join (Lst_s String) String)\n");
+        out.push_str("(assert (forall ((s String) (p String)) (= (ax_text_join (ax_text_split s p) p) s)))\n");
+        out.push_str("(assert (forall ((s String) (p String)) (>= (ax_list_len_s (ax_text_split s p)) 1)))\n");
+    }
+    if features.json {
+        out.push_str("(declare-fun ax_json_parse (String) Res_e_Json_s)\n");
+        out.push_str("(declare-fun ax_json_encode (E_Json) String)\n");
+        out.push_str("(assert (forall ((j E_Json)) (= (ax_json_parse (ax_json_encode j)) (ok_e_Json_s j))))\n");
+        out.push_str("(assert (forall ((s String)) (=> ((_ is err_e_Json_s) (ax_json_parse s)) (> (str.len (ax_err_e_Json_s (ax_json_parse s))) 0))))\n");
+    }
     Ok(out)
 }
 
@@ -3863,16 +4784,8 @@ pub(super) fn verify_module(module: Module, z3: Option<&str>) -> R<(Module, Vec<
         .iter()
         .map(|p| (p.name.clone(), p.clone()))
         .collect();
-    let records: Map<String, RecordDecl> = module
-        .records
-        .iter()
-        .map(|r| (r.name.clone(), r.clone()))
-        .collect();
-    let enums: Map<String, EnumDecl> = module
-        .enums
-        .iter()
-        .map(|e| (e.name.clone(), e.clone()))
-        .collect();
+    let records: Map<String, RecordDecl> = all_records_map(&module);
+    let enums: Map<String, EnumDecl> = builtin_enums_map(&module);
     let datatypes = datatype_declarations(&module, &records, &enums)?;
     let mut lines = vec![];
     for rec in &module.records {
