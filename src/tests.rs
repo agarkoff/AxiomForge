@@ -14,12 +14,15 @@ fn verified_artifact_roundtrip_and_tamper_detection() {
         }],
         root: 0,
     };
-    let artifact = modules::encode_artifact(&program, bodies);
-    let (parsed, parsed_bodies) = modules::decode_artifact(&artifact).unwrap();
+    let snapshot = modules::snapshot_sha256(&program);
+    let proofs = proofs::ProofSet::empty(snapshot);
+    let artifact = modules::encode_artifact(&program, bodies, &proofs);
+    let (parsed, parsed_bodies, parsed_proofs) = modules::decode_artifact(&artifact).unwrap();
     assert_eq!(parsed.root, 0);
     assert_eq!(parsed.modules.len(), 1);
     assert_eq!(parsed.modules[0].source, source);
     assert_eq!(parsed_bodies, bodies);
+    assert_eq!(parsed_proofs, proofs);
     let digest = sha256_hex(&artifact);
     let mut changed = artifact.clone();
     changed.push(b' ');
@@ -58,8 +61,10 @@ fn module_artifact_detects_imported_source_tamper() {
         ],
         root: 1,
     };
-    let artifact = modules::encode_artifact(&program, "main\tl.LIMIT\n");
-    let (parsed, bodies) = modules::decode_artifact(&artifact).unwrap();
+    let snapshot = modules::snapshot_sha256(&program);
+    let proofs = proofs::ProofSet::empty(snapshot);
+    let artifact = modules::encode_artifact(&program, "main\tl.LIMIT\n", &proofs);
+    let (parsed, bodies, _parsed_proofs) = modules::decode_artifact(&artifact).unwrap();
     assert_eq!(parsed.root, 1);
     assert_eq!(parsed.modules.len(), 2);
     assert_eq!(parsed.modules[0].source, lib);
@@ -75,6 +80,81 @@ fn module_artifact_detects_imported_source_tamper() {
     let error = modules::decode_artifact(&bad).unwrap_err().to_string();
     assert!(error.contains("hash mismatch"), "{error}");
     assert!(modules::decode_artifact(&artifact[..artifact.len() / 2]).is_err());
+}
+
+#[test]
+fn artifact_v3_proofs_roundtrip_and_integrity() {
+    let source = "entry proc f(a: Array<Integer>) -> Integer\n    reads a\n    ensure true\n{ return a[0]; }\n";
+    let program = modules::LoadedProgram {
+        modules: vec![modules::SourceModule {
+            name: "f".into(),
+            path: "f.ax".into(),
+            source: source.into(),
+            span: source_full_span(source),
+            imports: vec![],
+        }],
+        root: 0,
+    };
+    let snapshot = modules::snapshot_sha256(&program);
+    let proofs = proofs::ProofSet::new(
+        snapshot.clone(),
+        vec![
+            proofs::ProvenObligation {
+                symbol: "f".into(),
+                node_id: 8,
+                kind: proofs::ProofKind::BoundsWrite,
+            },
+            proofs::ProvenObligation {
+                symbol: "f".into(),
+                node_id: 2,
+                kind: proofs::ProofKind::BoundsRead,
+            },
+            proofs::ProvenObligation {
+                symbol: "f".into(),
+                node_id: 2,
+                kind: proofs::ProofKind::BoundsRead,
+            },
+        ],
+    );
+    assert_eq!(proofs.entries().len(), 2);
+    assert!(proofs.is_proven("f", 2, proofs::ProofKind::BoundsRead));
+    assert!(proofs.is_proven("f", 8, proofs::ProofKind::BoundsWrite));
+    assert!(!proofs.is_proven("f", 2, proofs::ProofKind::BoundsWrite));
+    assert_eq!(proofs.digest(), proofs.digest());
+    proofs.validate_snapshot(&snapshot).unwrap();
+    let mismatch = proofs
+        .validate_snapshot("0000000000000000000000000000000000000000000000000000000000000000");
+    assert!(matches!(mismatch.unwrap_err().kind, Kind::Internal));
+
+    let artifact = modules::encode_artifact(&program, "", &proofs);
+    let (_, _, decoded) = modules::decode_artifact(&artifact).unwrap();
+    assert_eq!(decoded, proofs);
+
+    let legacy = String::from_utf8(artifact.clone())
+        .unwrap()
+        .replacen("AXIOM_VERIFIED_V3", "AXIOM_VERIFIED_V2", 1)
+        .into_bytes();
+    let error = modules::decode_artifact(&legacy).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("incompatible verified artifact header"),
+        "{error}"
+    );
+
+    let mut tampered = String::from_utf8(artifact.clone()).unwrap();
+    let line_start = tampered.find("proof f 2 BoundsRead ").unwrap();
+    let hash_start = line_start + "proof f 2 BoundsRead ".len();
+    tampered.replace_range(hash_start..hash_start + 64, &"0".repeat(64));
+    let error = modules::decode_artifact(tampered.as_bytes()).unwrap_err();
+    assert!(matches!(error.kind, Kind::Internal), "{error}");
+    assert!(
+        error.to_string().contains("invalid proofs section"),
+        "{error}"
+    );
+
+    let error = modules::decode_artifact(&artifact[..artifact.len() - 8]).unwrap_err();
+    assert!(matches!(error.kind, Kind::Internal), "{error}");
 }
 
 #[test]
