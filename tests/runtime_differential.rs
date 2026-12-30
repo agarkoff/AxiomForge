@@ -117,7 +117,20 @@ fn module_source() -> String {
     s
 }
 
-fn compile_entry(src: &Path, entry: &str, out: &Path) {
+fn z3() -> Option<String> {
+    if let Ok(path) = std::env::var("AXIOM_Z3")
+        && Path::new(&path).exists()
+    {
+        return Some(path);
+    }
+    let local = Path::new(env!("CARGO_MANIFEST_DIR")).join(".tools/bin/z3.exe");
+    if local.exists() {
+        return Some(local.to_string_lossy().into_owned());
+    }
+    None
+}
+
+fn compile_entry(src: &Path, entry: &str, out: &Path, z3: &str) {
     let text = fs::read_to_string(src).unwrap();
     let needle = format!("fn {entry}(");
     let pos = text
@@ -129,6 +142,8 @@ fn compile_entry(src: &Path, entry: &str, out: &Path) {
     let result = Command::new(env!("CARGO_BIN_EXE_axiom"))
         .arg("compile")
         .arg(&marked_path)
+        .arg("--z3")
+        .arg(z3)
         .arg("--out")
         .arg(out)
         .output()
@@ -233,14 +248,17 @@ fn compile_module(temp: &Temp) -> PathBuf {
 
 #[test]
 fn native_arithmetic_matches_bigint_reference() {
+    let Some(z3) = z3() else {
+        return;
+    };
     let temp = Temp::new();
     let src = compile_module(&temp);
     let eval_small = temp.file("eval_small.exe");
     let eval_edge = temp.file("eval_edge.exe");
     let pick = temp.file("pick.exe");
-    compile_entry(&src, "eval_small", &eval_small);
-    compile_entry(&src, "eval_edge", &eval_edge);
-    compile_entry(&src, "pick_huge", &pick);
+    compile_entry(&src, "eval_small", &eval_small, &z3);
+    compile_entry(&src, "eval_edge", &eval_edge, &z3);
+    compile_entry(&src, "pick_huge", &pick, &z3);
     let small_values: Vec<BigInt> = (-6..=6).map(BigInt::from).collect();
     let curated = [-6i8, -4, -1, 0, 1, 3, 6];
     let mut seed = 0x1234_5678_9abc_def0u64;
@@ -307,6 +325,9 @@ fn smin_for_test() -> BigInt {
 
 #[test]
 fn native_division_and_remainder_match_bigint_reference() {
+    let Some(z3) = z3() else {
+        return;
+    };
     let temp = Temp::new();
     let src = compile_module(&temp);
     let names = [
@@ -319,7 +340,7 @@ fn native_division_and_remainder_match_bigint_reference() {
     let mut exes = vec![];
     for name in names {
         let exe = temp.file(&format!("{name}.exe"));
-        compile_entry(&src, name, &exe);
+        compile_entry(&src, name, &exe, &z3);
         exes.push(exe);
     }
     let small: Vec<BigInt> = (-6..=6).map(BigInt::from).collect();
@@ -384,14 +405,17 @@ fn native_division_and_remainder_match_bigint_reference() {
 
 #[test]
 fn native_guards_calls_and_literals_match_reference() {
+    let Some(z3) = z3() else {
+        return;
+    };
     let temp = Temp::new();
     let src = compile_module(&temp);
     let guards = temp.file("guards.exe");
     let calls = temp.file("calls.exe");
     let consts = temp.file("consts.exe");
-    compile_entry(&src, "guards", &guards);
-    compile_entry(&src, "inc_twice", &calls);
-    compile_entry(&src, "consts", &consts);
+    compile_entry(&src, "guards", &guards, &z3);
+    compile_entry(&src, "inc_twice", &calls, &z3);
+    compile_entry(&src, "consts", &consts, &z3);
     for mode in 0..2u32 {
         for x in -6..=6i8 {
             let x = BigInt::from(x);
@@ -412,6 +436,9 @@ fn native_guards_calls_and_literals_match_reference() {
 
 #[test]
 fn native_input_parsing_and_size_limit() {
+    let Some(z3) = z3() else {
+        return;
+    };
     let temp = Temp::new();
     let exe = temp.file("max.exe");
     let src = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -420,6 +447,8 @@ fn native_input_parsing_and_size_limit() {
     let result = Command::new(env!("CARGO_BIN_EXE_axiom"))
         .arg("compile")
         .arg(&src)
+        .arg("--z3")
+        .arg(z3)
         .arg("--out")
         .arg(&exe)
         .output()

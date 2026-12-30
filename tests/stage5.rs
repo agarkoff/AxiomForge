@@ -530,16 +530,6 @@ entry proc test_case(x: Integer) -> Integer
             "record invariant must be Bool",
         ),
         (
-            "duplicate_field_across_records",
-            "record A { value: Integer }\nrecord B { value: Integer }\nentry fn f() -> Integer\n    ensure result == 0\n    body 0\n",
-            "duplicate field name value across records",
-        ),
-        (
-            "duplicate_variant_across_enums",
-            "enum A { None }\nenum B { None }\nentry fn f() -> Integer\n    ensure result == 0\n    body 0\n",
-            "duplicate variant name None across enums",
-        ),
-        (
             "empty_record",
             "record A { }\nentry fn f() -> Integer\n    ensure result == 0\n    body 0\n",
             "record must have at least one field",

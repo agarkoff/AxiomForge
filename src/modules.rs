@@ -1,0 +1,1294 @@
+//! Stage 6a.1: multi-module loading, import resolution, constants and linking.
+//!
+//! The linker resolves imports relative to the importing file, checks the import
+//! graph and constant dependencies, mangles imported declarations, inlines
+//! constants, and turns the program into one verifiable `Module`.
+use super::*;
+use std::collections::{BTreeMap as Map, BTreeSet};
+use std::fs::File;
+use std::io::Read;
+use std::path::Path;
+
+const SOURCE_ARTIFACT_MAGIC: &str = "AXIOM_VERIFIED_V2\n";
+
+#[derive(Clone, Debug)]
+pub(super) struct SourceModule {
+    pub name: String,
+    pub path: String,
+    pub source: String,
+    /// Alias in the importing module -> index of the imported module.
+    pub imports: Vec<(String, usize)>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct LoadedProgram {
+    pub modules: Vec<SourceModule>,
+    pub root: usize,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct ModuleMeta {
+    pub name: String,
+    pub chain: String,
+    pub prefix: String,
+}
+
+pub(super) struct LinkedProgram {
+    pub module: Module,
+    pub modules: Vec<ModuleMeta>,
+}
+
+fn read_limited(path: &Path, limit: usize) -> R<String> {
+    let mut source = String::new();
+    File::open(path)
+        .map_err(|error| Diagnostic::from(format!("cannot read {}: {error}", path.display())))?
+        .take(limit as u64 + 1)
+        .read_to_string(&mut source)
+        .map_err(|error| Diagnostic::from(format!("cannot read {}: {error}", path.display())))?;
+    if source.len() > limit {
+        return Err(Diagnostic::from(format!(
+            "source {} exceeds source limit of {limit} bytes",
+            path.display()
+        )));
+    }
+    Ok(source)
+}
+
+struct Loader {
+    modules: Vec<SourceModule>,
+    by_key: Map<String, usize>,
+    stack: Vec<(String, String, String)>,
+    total: usize,
+    limit: usize,
+}
+
+impl Loader {
+    fn visit(&mut self, path: &Path) -> R<usize> {
+        budget::tick()?;
+        let key = std::fs::canonicalize(path)
+            .unwrap_or_else(|_| path.to_path_buf())
+            .to_string_lossy()
+            .to_string();
+        if let Some(&index) = self.by_key.get(&key) {
+            return Ok(index);
+        }
+        if let Some(position) = self.stack.iter().position(|(k, _, _)| k == &key) {
+            let mut names: Vec<String> = self.stack[position..]
+                .iter()
+                .map(|(_, name, _)| name.clone())
+                .collect();
+            names.push(self.stack[position].1.clone());
+            let (_, current_name, current_path) = self.stack.last().expect("stack current");
+            return Err(
+                Diagnostic::from(format!("import cycle: {}", names.join(" -> ")))
+                    .context(format!("{current_name} ({current_path})")),
+            );
+        }
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| {
+                Diagnostic::from(format!("invalid module file name {}", path.display()))
+            })?
+            .to_string();
+        if !ident(&stem) {
+            return Err(Diagnostic::from(format!(
+                "invalid module file name {stem}: module name must be an identifier"
+            ))
+            .context(path.display().to_string()));
+        }
+        let display = path.to_string_lossy().to_string();
+        let remaining = self.limit.saturating_sub(self.total);
+        let source =
+            read_limited(path, remaining).map_err(|e| e.context(format!("{stem} ({display})")))?;
+        self.total += source.len();
+        let parsed = parse_module(&source).map_err(|e| e.context(format!("{stem} ({display})")))?;
+        self.stack
+            .push((key.clone(), stem.clone(), display.clone()));
+        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        let mut imports = Vec::new();
+        for import in &parsed.imports {
+            let target_path = parent.join(format!("{}.ax", import.name));
+            if !target_path.is_file() {
+                self.stack.pop();
+                return Err(Diagnostic::from(format!(
+                    "cannot import '{}': file not found: {}",
+                    import.name,
+                    target_path.display()
+                ))
+                .context(format!("{stem} ({display})")));
+            }
+            let target = match self.visit(&target_path) {
+                Ok(target) => target,
+                Err(error) => {
+                    self.stack.pop();
+                    return Err(error);
+                }
+            };
+            imports.push((import.alias.clone(), target));
+        }
+        self.stack.pop();
+        let index = self.modules.len();
+        self.modules.push(SourceModule {
+            name: stem,
+            path: display,
+            source,
+            imports,
+        });
+        self.by_key.insert(key, index);
+        Ok(index)
+    }
+}
+
+pub(super) fn load_program(root_path: &str, source_limit: usize) -> R<LoadedProgram> {
+    let mut loader = Loader {
+        modules: Vec::new(),
+        by_key: Map::new(),
+        stack: Vec::new(),
+        total: 0,
+        limit: source_limit,
+    };
+    let root = loader.visit(Path::new(root_path))?;
+    Ok(LoadedProgram {
+        modules: loader.modules,
+        root,
+    })
+}
+
+fn encode_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
+    out.extend_from_slice(bytes);
+    out.push(b'\n');
+}
+
+pub(super) fn encode_artifact(program: &LoadedProgram, bodies: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(SOURCE_ARTIFACT_MAGIC.as_bytes());
+    out.extend_from_slice(format!("root {}\n", program.root).as_bytes());
+    out.extend_from_slice(format!("modules {}\n", program.modules.len()).as_bytes());
+    for module in &program.modules {
+        out.extend_from_slice(
+            format!(
+                "module {} {} {} {}\n",
+                module.name.len(),
+                module.path.len(),
+                module.imports.len(),
+                module.source.len()
+            )
+            .as_bytes(),
+        );
+        encode_bytes(&mut out, module.name.as_bytes());
+        encode_bytes(&mut out, module.path.as_bytes());
+        for (alias, target) in &module.imports {
+            out.extend_from_slice(format!("import {alias} {target}\n").as_bytes());
+        }
+        encode_bytes(&mut out, module.source.as_bytes());
+        out.extend_from_slice(
+            format!("sha256 {}\n", super::sha256_hex(module.source.as_bytes())).as_bytes(),
+        );
+    }
+    out.extend_from_slice(format!("bodies {}\n", bodies.len()).as_bytes());
+    encode_bytes(&mut out, bodies.as_bytes());
+    out
+}
+
+struct Reader<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn line(&mut self) -> R<&'a str> {
+        let rest = &self.bytes[self.pos..];
+        let pos = rest
+            .iter()
+            .position(|&b| b == b'\n')
+            .ok_or_else(|| Diagnostic::from("truncated verified artifact"))?;
+        let line = std::str::from_utf8(&rest[..pos])
+            .map_err(|_| Diagnostic::from("invalid UTF-8 in artifact header"))?;
+        self.pos += pos + 1;
+        Ok(line)
+    }
+    fn exact(&mut self, len: usize) -> R<&'a [u8]> {
+        if self.bytes.len().saturating_sub(self.pos) < len + 1 {
+            return Err(Diagnostic::from("truncated verified artifact"));
+        }
+        let slice = &self.bytes[self.pos..self.pos + len];
+        self.pos += len;
+        if self.bytes.get(self.pos) != Some(&b'\n') {
+            return Err(Diagnostic::from("malformed artifact section separator"));
+        }
+        self.pos += 1;
+        Ok(slice)
+    }
+}
+
+pub(super) fn decode_artifact(bytes: &[u8]) -> R<(LoadedProgram, String)> {
+    let mut reader = Reader {
+        bytes,
+        pos: SOURCE_ARTIFACT_MAGIC.len(),
+    };
+    if !bytes.starts_with(SOURCE_ARTIFACT_MAGIC.as_bytes()) {
+        return Err(Diagnostic::from("invalid verified artifact header"));
+    }
+    let root_line = reader.line()?;
+    let root: usize = root_line
+        .strip_prefix("root ")
+        .ok_or("missing artifact root")?
+        .parse()
+        .map_err(|_| "invalid artifact root")?;
+    let modules_line = reader.line()?;
+    let module_count: usize = modules_line
+        .strip_prefix("modules ")
+        .ok_or("missing artifact module count")?
+        .parse()
+        .map_err(|_| "invalid artifact module count")?;
+    if module_count == 0 || module_count > 10_000 {
+        return Err(Diagnostic::from("invalid artifact module count"));
+    }
+    let mut modules = Vec::with_capacity(module_count);
+    for _ in 0..module_count {
+        let line = reader.line()?;
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        let ["module", name_len, path_len, imports_count, source_len] = parts.as_slice() else {
+            return Err(Diagnostic::from("malformed artifact module header"));
+        };
+        let name_len: usize = name_len.parse().map_err(|_| "invalid module name length")?;
+        let path_len: usize = path_len.parse().map_err(|_| "invalid module path length")?;
+        let imports_count: usize = imports_count
+            .parse()
+            .map_err(|_| "invalid module import count")?;
+        let source_len: usize = source_len
+            .parse()
+            .map_err(|_| "invalid module source length")?;
+        if name_len > 1024 || path_len > 1024 * 1024 || imports_count > 10_000 {
+            return Err(Diagnostic::from("artifact module sizes exceed limits"));
+        }
+        let name = std::str::from_utf8(reader.exact(name_len)?)
+            .map_err(|_| "module name is not UTF-8")?
+            .to_string();
+        let path = std::str::from_utf8(reader.exact(path_len)?)
+            .map_err(|_| "module path is not UTF-8")?
+            .to_string();
+        let mut imports = Vec::with_capacity(imports_count);
+        for _ in 0..imports_count {
+            let line = reader.line()?;
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            let ["import", alias, target] = parts.as_slice() else {
+                return Err(Diagnostic::from("malformed artifact import edge"));
+            };
+            let target: usize = target.parse().map_err(|_| "invalid import target")?;
+            if !ident(alias) || target >= module_count {
+                return Err(Diagnostic::from("invalid artifact import edge"));
+            }
+            imports.push((alias.to_string(), target));
+        }
+        let source_bytes = reader.exact(source_len)?;
+        let source = std::str::from_utf8(source_bytes)
+            .map_err(|_| "module source is not UTF-8")?
+            .to_string();
+        let hash_line = reader.line()?;
+        let expected_hash = hash_line
+            .strip_prefix("sha256 ")
+            .ok_or("missing module source hash")?;
+        if super::sha256_hex(source_bytes) != expected_hash {
+            return Err(Diagnostic::from(
+                "source snapshot hash mismatch in verified artifact",
+            ));
+        }
+        modules.push(SourceModule {
+            name,
+            path,
+            source,
+            imports,
+        });
+    }
+    let bodies_line = reader.line()?;
+    let bodies_len: usize = bodies_line
+        .strip_prefix("bodies ")
+        .ok_or("missing artifact bodies")?
+        .parse()
+        .map_err(|_| "invalid artifact bodies length")?;
+    let bodies_bytes = reader.exact(bodies_len)?;
+    let bodies = std::str::from_utf8(bodies_bytes)
+        .map_err(|_| "bodies in artifact are not UTF-8")?
+        .to_string();
+    if reader.pos != bytes.len() {
+        return Err(Diagnostic::from("trailing data in verified artifact"));
+    }
+    if root >= modules.len() {
+        return Err(Diagnostic::from("artifact root is out of range"));
+    }
+    Ok((LoadedProgram { modules, root }, bodies))
+}
+
+struct RawInfo {
+    name: String,
+    chain: String,
+    prefix: String,
+    imports: Map<String, usize>,
+    funs: Map<String, String>,
+    procs: Map<String, String>,
+    records: Map<String, String>,
+    enums: Map<String, String>,
+    aliases: Map<String, Ty>,
+    const_names: Vec<String>,
+    const_decls: Map<String, (Ty, E)>,
+    parsed: Module,
+}
+
+fn raw_error(raw: &RawInfo, message: impl Into<String>) -> Diagnostic {
+    Diagnostic::from(message.into()).context(format!("module {} ({})", raw.name, raw.chain))
+}
+
+fn mangle(prefix: &str, name: &str) -> String {
+    if prefix.is_empty() {
+        name.to_string()
+    } else {
+        format!("{prefix}${name}")
+    }
+}
+
+fn compute_chains(program: &LoadedProgram) -> Vec<String> {
+    let mut chains = vec![String::new(); program.modules.len()];
+    let mut visited = vec![false; program.modules.len()];
+    fn walk(
+        index: usize,
+        current: &str,
+        program: &LoadedProgram,
+        chains: &mut [String],
+        visited: &mut [bool],
+    ) {
+        if visited[index] {
+            return;
+        }
+        visited[index] = true;
+        let own = if current.is_empty() {
+            program.modules[index].path.clone()
+        } else {
+            format!("{current} -> {}", program.modules[index].path)
+        };
+        chains[index] = own.clone();
+        for &(_, target) in &program.modules[index].imports {
+            if target < program.modules.len() {
+                walk(target, &own, program, chains, visited);
+            }
+        }
+    }
+    if program.root < program.modules.len() {
+        walk(program.root, "", program, &mut chains, &mut visited);
+    }
+    for (i, module) in program.modules.iter().enumerate() {
+        if chains[i].is_empty() {
+            chains[i] = module.path.clone();
+        }
+    }
+    chains
+}
+
+fn check_import_cycles(program: &LoadedProgram) -> R<()> {
+    fn visit(
+        index: usize,
+        program: &LoadedProgram,
+        visiting: &mut Vec<usize>,
+        done: &mut BTreeSet<usize>,
+    ) -> R<()> {
+        if done.contains(&index) {
+            return Ok(());
+        }
+        if let Some(pos) = visiting.iter().position(|&i| i == index) {
+            let mut names: Vec<String> = visiting[pos..]
+                .iter()
+                .map(|&i| program.modules[i].name.clone())
+                .collect();
+            names.push(program.modules[index].name.clone());
+            return Err(Diagnostic::from(format!(
+                "import cycle: {}",
+                names.join(" -> ")
+            )));
+        }
+        visiting.push(index);
+        for &(_, target) in &program.modules[index].imports {
+            if target >= program.modules.len() {
+                return Err(Diagnostic::from(format!(
+                    "module {} ({}) imports invalid module index {target}",
+                    program.modules[index].name, program.modules[index].path
+                )));
+            }
+            visit(target, program, visiting, done)?;
+        }
+        visiting.pop();
+        done.insert(index);
+        Ok(())
+    }
+    let mut visiting = Vec::new();
+    let mut done = BTreeSet::new();
+    visit(program.root, program, &mut visiting, &mut done)?;
+    Ok(())
+}
+
+fn build_raws(program: &LoadedProgram) -> R<Vec<RawInfo>> {
+    check_import_cycles(program)?;
+    let chains = compute_chains(program);
+    let mut name_counts: Map<String, usize> = Map::new();
+    for module in &program.modules {
+        *name_counts.entry(module.name.clone()).or_insert(0) += 1;
+    }
+    let mut raws = Vec::with_capacity(program.modules.len());
+    for (index, source) in program.modules.iter().enumerate() {
+        let parsed = parse_module(&source.source)
+            .map_err(|e| e.context(format!("{} ({})", source.name, chains[index])))?;
+        let is_root = index == program.root;
+        let prefix = if is_root {
+            String::new()
+        } else if name_counts.get(&source.name).copied().unwrap_or(0) == 1 {
+            source.name.clone()
+        } else {
+            format!("{}${}", source.name, index)
+        };
+        if !is_root && (parsed.funs.iter().any(|f| f.entry) || parsed.procs.iter().any(|p| p.entry))
+        {
+            return Err(Diagnostic::from("entry is only allowed in the root module")
+                .context(format!("module {} ({})", source.name, chains[index])));
+        }
+        if parsed.imports.len() != source.imports.len() {
+            return Err(Diagnostic::from(format!(
+                "module {} ({}) import metadata does not match source",
+                source.name, chains[index]
+            )));
+        }
+        let mut imports = Map::new();
+        for (decl, (alias, target)) in parsed.imports.iter().zip(&source.imports) {
+            if &decl.alias != alias || *target >= program.modules.len() {
+                return Err(Diagnostic::from(format!(
+                    "module {} ({}) import metadata mismatch",
+                    source.name, chains[index]
+                )));
+            }
+            if program.modules[*target].name != decl.name {
+                return Err(Diagnostic::from(format!(
+                    "module {} ({}) imports '{}' but snapshot module is '{}'",
+                    source.name, chains[index], decl.name, program.modules[*target].name
+                )));
+            }
+            imports.insert(alias.clone(), *target);
+        }
+        let funs = parsed
+            .funs
+            .iter()
+            .map(|f| (f.name.clone(), mangle(&prefix, &f.name)))
+            .collect();
+        let procs = parsed
+            .procs
+            .iter()
+            .map(|p| (p.name.clone(), mangle(&prefix, &p.name)))
+            .collect();
+        let records = parsed
+            .records
+            .iter()
+            .map(|r| (r.name.clone(), mangle(&prefix, &r.name)))
+            .collect();
+        let enums = parsed
+            .enums
+            .iter()
+            .map(|e| (e.name.clone(), mangle(&prefix, &e.name)))
+            .collect();
+        let aliases = parsed.aliases.iter().cloned().collect();
+        let const_names = parsed.consts.iter().map(|c| c.name.clone()).collect();
+        let const_decls = parsed
+            .consts
+            .iter()
+            .map(|c| (c.name.clone(), (c.ty.clone(), c.expr.clone())))
+            .collect();
+        raws.push(RawInfo {
+            name: source.name.clone(),
+            chain: chains[index].clone(),
+            prefix,
+            imports,
+            funs,
+            procs,
+            records,
+            enums,
+            aliases,
+            const_names,
+            const_decls,
+            parsed,
+        });
+    }
+    Ok(raws)
+}
+
+fn resolve_named(
+    index: usize,
+    name: &str,
+    raws: &[RawInfo],
+    stack: &mut BTreeSet<String>,
+) -> R<Ty> {
+    // Built-in protocol types are never mangled by module linking.
+    if name == "Json" {
+        return Ok(Ty::Enum("Json".into()));
+    }
+    if name == "HttpRequest" || name == "HttpResponse" {
+        return Ok(Ty::Record(name.into()));
+    }
+    let raw = &raws[index];
+    if let Some((alias, member)) = name.split_once('.') {
+        let target = *raw
+            .imports
+            .get(alias)
+            .ok_or_else(|| raw_error(raw, format!("unknown import alias {alias}")))?;
+        let target_raw = &raws[target];
+        if let Some(mangled) = target_raw.records.get(member) {
+            return Ok(Ty::Record(mangled.clone()));
+        }
+        if let Some(mangled) = target_raw.enums.get(member) {
+            return Ok(Ty::Enum(mangled.clone()));
+        }
+        if let Some(alias_ty) = target_raw.aliases.get(member) {
+            let key = format!("{target}:{member}");
+            if !stack.insert(key.clone()) {
+                return Err(raw_error(target_raw, format!("cyclic type alias {member}")));
+            }
+            let resolved = resolve_ty(target, alias_ty, raws, stack);
+            stack.remove(&key);
+            return resolved;
+        }
+        return Err(raw_error(raw, format!("unknown type {alias}.{member}")));
+    }
+    if let Some(mangled) = raw.records.get(name) {
+        return Ok(Ty::Record(mangled.clone()));
+    }
+    if let Some(mangled) = raw.enums.get(name) {
+        return Ok(Ty::Enum(mangled.clone()));
+    }
+    if let Some(alias_ty) = raw.aliases.get(name) {
+        let key = format!("{index}:{name}");
+        if !stack.insert(key.clone()) {
+            return Err(raw_error(raw, format!("cyclic type alias {name}")));
+        }
+        let resolved = resolve_ty(index, alias_ty, raws, stack);
+        stack.remove(&key);
+        return resolved;
+    }
+    Err(raw_error(raw, format!("unknown type {name}")))
+}
+
+fn resolve_ty(index: usize, ty: &Ty, raws: &[RawInfo], stack: &mut BTreeSet<String>) -> R<Ty> {
+    Ok(match ty {
+        Ty::Bool => Ty::Bool,
+        Ty::Int(l, h) => Ty::Int(l.clone(), h.clone()),
+        Ty::Text => Ty::Text,
+        Ty::Array(inner) => Ty::Array(Box::new(resolve_ty(index, inner, raws, stack)?)),
+        Ty::Slice(inner) => Ty::Slice(Box::new(resolve_ty(index, inner, raws, stack)?)),
+        Ty::Option(inner) => Ty::Option(Box::new(resolve_ty(index, inner, raws, stack)?)),
+        Ty::Result(ok, err) => Ty::Result(
+            Box::new(resolve_ty(index, ok, raws, stack)?),
+            Box::new(resolve_ty(index, err, raws, stack)?),
+        ),
+        Ty::List(inner) => Ty::List(Box::new(resolve_ty(index, inner, raws, stack)?)),
+        Ty::Map(key, value) => Ty::Map(
+            Box::new(resolve_ty(index, key, raws, stack)?),
+            Box::new(resolve_ty(index, value, raws, stack)?),
+        ),
+        Ty::Record(name) | Ty::Enum(name) => resolve_named(index, name, raws, stack)?,
+    })
+}
+
+fn resolve_ty_new(index: usize, ty: &Ty, raws: &[RawInfo]) -> R<Ty> {
+    resolve_ty(index, ty, raws, &mut BTreeSet::new())
+}
+
+fn collect_const_refs(
+    x: &E,
+    index: usize,
+    raws: &[RawInfo],
+    locals: &BTreeSet<String>,
+    out: &mut Vec<String>,
+) -> R<()> {
+    budget::tick()?;
+    let op = x.0.as_str();
+    if op == "text_lit" {
+        return Ok(());
+    }
+    if x.1.is_empty() && !op.starts_with("record_new:") && !op.starts_with("enum_new:") {
+        if locals.contains(op) {
+            return Ok(());
+        }
+        let raw = &raws[index];
+        if let Some((alias, member)) = op.split_once('.') {
+            let target = *raw
+                .imports
+                .get(alias)
+                .ok_or_else(|| raw_error(raw, format!("unknown import alias {alias}")))?;
+            if !raws[target].const_decls.contains_key(member) {
+                return Err(raw_error(raw, format!("unknown constant {op}")));
+            }
+        } else if raw.const_decls.contains_key(op) {
+            out.push(op.to_string());
+        }
+        return Ok(());
+    }
+    if let Some(rest) = op.strip_prefix("record_new:") {
+        let _ = rest;
+        for pair in x.1.chunks(2) {
+            if pair.len() != 2 {
+                return Err("malformed record constructor".into());
+            }
+            collect_const_refs(&pair[1], index, raws, locals, out)?;
+        }
+        return Ok(());
+    }
+    if op.starts_with("enum_new:") {
+        for arg in &x.1 {
+            collect_const_refs(arg, index, raws, locals, out)?;
+        }
+        return Ok(());
+    }
+    match op {
+        "field" => {
+            if let Some(base) = x.1.first() {
+                collect_const_refs(base, index, raws, locals, out)?;
+            }
+        }
+        "record_update" => {
+            if let Some(base) = x.1.first() {
+                collect_const_refs(base, index, raws, locals, out)?;
+            }
+            for pair in x.1[1..].chunks(2) {
+                if pair.len() == 2 {
+                    collect_const_refs(&pair[1], index, raws, locals, out)?;
+                }
+            }
+        }
+        "match" => {
+            if let Some(scrutinee) = x.1.first() {
+                collect_const_refs(scrutinee, index, raws, locals, out)?;
+            }
+            for arm in &x.1[1..] {
+                let rest = arm.0.strip_prefix("arm:").ok_or("malformed match arm")?;
+                let (_, pats_text) = rest.split_once(':').ok_or("malformed match arm")?;
+                let mut inner = locals.clone();
+                if !pats_text.is_empty() {
+                    for pat in pats_text.split(',') {
+                        inner.insert(pat.to_string());
+                    }
+                }
+                for body in &arm.1 {
+                    collect_const_refs(body, index, raws, &inner, out)?;
+                }
+            }
+        }
+        "forall_b" | "exists_b" => {
+            if x.1.len() == 4 {
+                collect_const_refs(&x.1[1], index, raws, locals, out)?;
+                collect_const_refs(&x.1[2], index, raws, locals, out)?;
+                let mut inner = locals.clone();
+                inner.insert(x.1[0].0.clone());
+                collect_const_refs(&x.1[3], index, raws, &inner, out)?;
+            }
+        }
+        "forall_u" | "exists_u" => {
+            if x.1.len() == 2 {
+                let mut inner = locals.clone();
+                inner.insert(x.1[0].0.clone());
+                collect_const_refs(&x.1[1], index, raws, &inner, out)?;
+            }
+        }
+        _ => {
+            for arg in &x.1 {
+                collect_const_refs(arg, index, raws, locals, out)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_constant_dependencies(index: usize, raws: &[RawInfo]) -> R<()> {
+    let raw = &raws[index];
+    let position: Map<&str, usize> = raw
+        .const_names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| (name.as_str(), i))
+        .collect();
+    let mut deps: Vec<Vec<(usize, String)>> = Vec::with_capacity(raw.const_names.len());
+    for name in &raw.const_names {
+        let (_, expr) = raw.const_decls.get(name).expect("constant declared");
+        let mut refs = Vec::new();
+        collect_const_refs(expr, index, raws, &BTreeSet::new(), &mut refs)
+            .map_err(|e| e.context(format!("constant {name}")))?;
+        let local = refs;
+        let mut resolved = Vec::with_capacity(local.len());
+        for target in local {
+            let dep_index = *position
+                .get(target.as_str())
+                .ok_or_else(|| raw_error(raw, format!("unknown constant {target}")))?;
+            resolved.push((dep_index, target));
+        }
+        deps.push(resolved);
+    }
+    fn visit(
+        node: usize,
+        deps: &[Vec<(usize, String)>],
+        raw: &RawInfo,
+        state: &mut [u8],
+        stack: &mut Vec<usize>,
+    ) -> R<()> {
+        if state[node] == 2 {
+            return Ok(());
+        }
+        if state[node] == 1 {
+            let start = stack.iter().position(|&n| n == node).unwrap_or(0);
+            let mut chain: Vec<String> = stack[start..]
+                .iter()
+                .map(|&i| raw.const_names[i].clone())
+                .collect();
+            chain.push(raw.const_names[node].clone());
+            return Err(raw_error(
+                raw,
+                format!("constant dependency cycle: {}", chain.join(" -> ")),
+            ));
+        }
+        state[node] = 1;
+        stack.push(node);
+        for &(target, _) in &deps[node] {
+            visit(target, deps, raw, state, stack)?;
+        }
+        stack.pop();
+        state[node] = 2;
+        Ok(())
+    }
+    let mut state = vec![0u8; raw.const_names.len()];
+    for i in 0..raw.const_names.len() {
+        let mut stack = Vec::new();
+        visit(i, &deps, raw, &mut state, &mut stack)?;
+    }
+    for (i, name) in raw.const_names.iter().enumerate() {
+        for (dep_index, target) in &deps[i] {
+            if *dep_index > i {
+                return Err(raw_error(
+                    raw,
+                    format!("constant {name} references later constant {target}"),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn resolve_call_name(index: usize, name: &str, raws: &[RawInfo]) -> R<String> {
+    const BUILTINS: &[&str] = &[
+        "old",
+        "length",
+        "slice",
+        "starts_with",
+        "concat",
+        "trim",
+        "int_to_text",
+        "parse_int",
+        "parse_bool",
+        "ends_with",
+        "text_index_of",
+        "split",
+        "join",
+        "list_empty",
+        "list_singleton",
+        "list_prepend",
+        "list_append",
+        "map_empty",
+        "map_put",
+        "map_get",
+        "map_contains",
+        "map_size",
+        "json_parse",
+        "json_encode",
+    ];
+    if BUILTINS.contains(&name) {
+        return Ok(name.to_string());
+    }
+    let raw = &raws[index];
+    if let Some((alias, member)) = name.split_once('.') {
+        let target = *raw
+            .imports
+            .get(alias)
+            .ok_or_else(|| raw_error(raw, format!("unknown import alias {alias}")))?;
+        if let Some(mangled) = raws[target].funs.get(member) {
+            return Ok(mangled.clone());
+        }
+        if raws[target].procs.contains_key(member) {
+            return Err(raw_error(
+                raw,
+                format!("{name} is a procedure, not a pure function"),
+            ));
+        }
+        return Err(raw_error(raw, format!("unknown function {name}")));
+    }
+    if let Some(mangled) = raw.funs.get(name) {
+        return Ok(mangled.clone());
+    }
+    // Unknown names are left for the type checker to report.
+    Ok(name.to_string())
+}
+
+fn translate_expr(
+    x: &E,
+    index: usize,
+    raws: &[RawInfo],
+    const_exprs: &[Map<String, E>],
+    locals: &BTreeSet<String>,
+) -> R<E> {
+    budget::tick()?;
+    let op = x.0.as_str();
+    if op == "text_lit" {
+        return Ok(x.clone());
+    }
+    if x.1.is_empty() && !op.starts_with("record_new:") && !op.starts_with("enum_new:") {
+        if locals.contains(op) {
+            return Ok(x.clone());
+        }
+        let raw = &raws[index];
+        if let Some((alias, member)) = op.split_once('.') {
+            let target = *raw
+                .imports
+                .get(alias)
+                .ok_or_else(|| raw_error(raw, format!("unknown import alias {alias}")))?;
+            return const_exprs[target]
+                .get(member)
+                .cloned()
+                .ok_or_else(|| raw_error(raw, format!("unknown constant {op}")));
+        }
+        if raw.const_decls.contains_key(op) {
+            return const_exprs[index].get(op).cloned().ok_or_else(|| {
+                raw_error(raw, format!("constant {op} used before its definition"))
+            });
+        }
+        return Ok(x.clone());
+    }
+    if let Some(name) = op.strip_prefix('@') {
+        let resolved = resolve_call_name(index, name, raws)?;
+        let args =
+            x.1.iter()
+                .map(|a| translate_expr(a, index, raws, const_exprs, locals))
+                .collect::<R<Vec<_>>>()?;
+        return Ok(e(&format!("@{resolved}"), args));
+    }
+    if let Some(name) = op.strip_prefix("record_new:") {
+        let raw = &raws[index];
+        let resolved = resolve_named(index, name, raws, &mut BTreeSet::new())?;
+        let Ty::Record(mangled) = resolved else {
+            return Err(raw_error(raw, format!("{name} is not a record type")));
+        };
+        if !x.1.len().is_multiple_of(2) {
+            return Err(raw_error(raw, "malformed record constructor"));
+        }
+        let mut args = Vec::new();
+        for pair in x.1.chunks(2) {
+            args.push(pair[0].clone());
+            args.push(translate_expr(&pair[1], index, raws, const_exprs, locals)?);
+        }
+        return Ok(e(&format!("record_new:{mangled}"), args));
+    }
+    if let Some(rest) = op.strip_prefix("enum_new:") {
+        let raw = &raws[index];
+        let (name, variant) = rest
+            .split_once(':')
+            .ok_or_else(|| raw_error(raw, "malformed enum constructor"))?;
+        let resolved = resolve_named(index, name, raws, &mut BTreeSet::new())?;
+        let Ty::Enum(mangled) = resolved else {
+            return Err(raw_error(raw, format!("{name} is not an enum type")));
+        };
+        let args =
+            x.1.iter()
+                .map(|a| translate_expr(a, index, raws, const_exprs, locals))
+                .collect::<R<Vec<_>>>()?;
+        return Ok(e(&format!("enum_new:{mangled}:{variant}"), args));
+    }
+    match op {
+        "field" => {
+            if x.1.len() != 2 {
+                return Err(raw_error(&raws[index], "malformed field access"));
+            }
+            let base = translate_expr(&x.1[0], index, raws, const_exprs, locals)?;
+            Ok(e("field", vec![base, x.1[1].clone()]))
+        }
+        "record_update" => {
+            if x.1.is_empty() || !(x.1.len() - 1).is_multiple_of(2) {
+                return Err(raw_error(&raws[index], "malformed record update"));
+            }
+            let mut args = Vec::new();
+            args.push(translate_expr(&x.1[0], index, raws, const_exprs, locals)?);
+            for pair in x.1[1..].chunks(2) {
+                args.push(pair[0].clone());
+                args.push(translate_expr(&pair[1], index, raws, const_exprs, locals)?);
+            }
+            Ok(e("record_update", args))
+        }
+        "match" => {
+            if x.1.len() < 2 {
+                return Err(raw_error(&raws[index], "malformed match"));
+            }
+            let mut args = Vec::new();
+            args.push(translate_expr(&x.1[0], index, raws, const_exprs, locals)?);
+            for arm in &x.1[1..] {
+                let rest = arm
+                    .0
+                    .strip_prefix("arm:")
+                    .ok_or_else(|| raw_error(&raws[index], "malformed match arm"))?;
+                let (_, pats_text) = rest
+                    .split_once(':')
+                    .ok_or_else(|| raw_error(&raws[index], "malformed match arm"))?;
+                let mut inner = locals.clone();
+                if !pats_text.is_empty() {
+                    for pat in pats_text.split(',') {
+                        inner.insert(pat.to_string());
+                    }
+                }
+                if arm.1.len() != 1 {
+                    return Err(raw_error(&raws[index], "malformed match arm"));
+                }
+                let body = translate_expr(&arm.1[0], index, raws, const_exprs, &inner)?;
+                args.push(e(&arm.0, vec![body]));
+            }
+            Ok(e("match", args))
+        }
+        "forall_b" | "exists_b" => {
+            if x.1.len() != 4 {
+                return Err(raw_error(&raws[index], "malformed bounded quantifier"));
+            }
+            let lo = translate_expr(&x.1[1], index, raws, const_exprs, locals)?;
+            let hi = translate_expr(&x.1[2], index, raws, const_exprs, locals)?;
+            let mut inner = locals.clone();
+            inner.insert(x.1[0].0.clone());
+            let body = translate_expr(&x.1[3], index, raws, const_exprs, &inner)?;
+            Ok(e(op, vec![x.1[0].clone(), lo, hi, body]))
+        }
+        "forall_u" | "exists_u" => {
+            if x.1.len() != 2 {
+                return Err(raw_error(&raws[index], "malformed unbounded quantifier"));
+            }
+            let mut inner = locals.clone();
+            inner.insert(x.1[0].0.clone());
+            let body = translate_expr(&x.1[1], index, raws, const_exprs, &inner)?;
+            Ok(e(op, vec![x.1[0].clone(), body]))
+        }
+        _ => {
+            let args =
+                x.1.iter()
+                    .map(|a| translate_expr(a, index, raws, const_exprs, locals))
+                    .collect::<R<Vec<_>>>()?;
+            Ok(e(op, args))
+        }
+    }
+}
+
+fn translate_stmts(
+    stmts: &[Stmt],
+    index: usize,
+    raws: &[RawInfo],
+    const_exprs: &[Map<String, E>],
+    locals: &BTreeSet<String>,
+) -> R<Vec<Stmt>> {
+    let mut scope = locals.clone();
+    let mut out = Vec::with_capacity(stmts.len());
+    for stmt in stmts {
+        budget::tick()?;
+        let translated = match stmt {
+            Stmt::Let {
+                name,
+                ty,
+                init,
+                mutable,
+            } => {
+                let init = translate_expr(init, index, raws, const_exprs, &scope)?;
+                let ty = resolve_ty_new(index, ty, raws)?;
+                scope.insert(name.clone());
+                Stmt::Let {
+                    name: name.clone(),
+                    ty,
+                    init,
+                    mutable: *mutable,
+                }
+            }
+            Stmt::Assign { name, value } => Stmt::Assign {
+                name: name.clone(),
+                value: translate_expr(value, index, raws, const_exprs, &scope)?,
+            },
+            Stmt::IndexAssign {
+                array,
+                index: idx_expr,
+                value,
+            } => Stmt::IndexAssign {
+                array: array.clone(),
+                index: translate_expr(idx_expr, index, raws, const_exprs, &scope)?,
+                value: translate_expr(value, index, raws, const_exprs, &scope)?,
+            },
+            Stmt::If {
+                cond,
+                then_body,
+                else_body,
+            } => Stmt::If {
+                cond: translate_expr(cond, index, raws, const_exprs, &scope)?,
+                then_body: translate_stmts(then_body, index, raws, const_exprs, &scope)?,
+                else_body: translate_stmts(else_body, index, raws, const_exprs, &scope)?,
+            },
+            Stmt::While {
+                cond,
+                invariants,
+                decreases,
+                body,
+            } => Stmt::While {
+                cond: translate_expr(cond, index, raws, const_exprs, &scope)?,
+                invariants: invariants
+                    .iter()
+                    .map(|x| translate_expr(x, index, raws, const_exprs, &scope))
+                    .collect::<R<Vec<_>>>()?,
+                decreases: decreases
+                    .iter()
+                    .map(|x| translate_expr(x, index, raws, const_exprs, &scope))
+                    .collect::<R<Vec<_>>>()?,
+                body: translate_stmts(body, index, raws, const_exprs, &scope)?,
+            },
+            Stmt::Assert(cond) => {
+                Stmt::Assert(translate_expr(cond, index, raws, const_exprs, &scope)?)
+            }
+            Stmt::Return(value) => Stmt::Return(
+                value
+                    .as_ref()
+                    .map(|x| translate_expr(x, index, raws, const_exprs, &scope))
+                    .transpose()?,
+            ),
+            Stmt::Block(body) => {
+                Stmt::Block(translate_stmts(body, index, raws, const_exprs, &scope)?)
+            }
+            Stmt::Call { proc, args, mode } => {
+                let raw = &raws[index];
+                let proc = if let Some((alias, member)) = proc.split_once('.') {
+                    let target = *raw
+                        .imports
+                        .get(alias)
+                        .ok_or_else(|| raw_error(raw, format!("unknown import alias {alias}")))?;
+                    if let Some(mangled) = raws[target].procs.get(member) {
+                        mangled.clone()
+                    } else {
+                        return Err(raw_error(
+                            raw,
+                            format!("unknown procedure {alias}.{member}"),
+                        ));
+                    }
+                } else if raw.procs.contains_key(proc) {
+                    raw.procs[proc].clone()
+                } else {
+                    proc.clone()
+                };
+                let args = args
+                    .iter()
+                    .map(|a| translate_expr(a, index, raws, const_exprs, &scope))
+                    .collect::<R<Vec<_>>>()?;
+                let mode = match mode {
+                    CallMode::Bind { name, ty, mutable } => {
+                        let ty = resolve_ty_new(index, ty, raws)?;
+                        scope.insert(name.clone());
+                        CallMode::Bind {
+                            name: name.clone(),
+                            ty,
+                            mutable: *mutable,
+                        }
+                    }
+                    CallMode::Assign { name } => CallMode::Assign { name: name.clone() },
+                    CallMode::Discard => CallMode::Discard,
+                };
+                Stmt::Call { proc, args, mode }
+            }
+            Stmt::Break => Stmt::Break,
+            Stmt::Continue => Stmt::Continue,
+        };
+        out.push(translated);
+    }
+    Ok(out)
+}
+
+pub(super) fn link_program(program: &LoadedProgram) -> R<LinkedProgram> {
+    let raws = build_raws(program)?;
+    let n = raws.len();
+    let mut const_exprs: Vec<Map<String, E>> = vec![Map::new(); n];
+    let mut const_tys: Vec<Map<String, Ty>> = vec![Map::new(); n];
+    let has_consts = raws.iter().any(|raw| !raw.const_names.is_empty());
+
+    for index in 0..n {
+        check_constant_dependencies(index, &raws)?;
+        let raw = &raws[index];
+        for name in &raw.const_names {
+            let (raw_ty, raw_expr) = raw
+                .const_decls
+                .get(name)
+                .ok_or_else(|| raw_error(raw, format!("unknown constant {name}")))?;
+            let ty = resolve_ty_new(index, raw_ty, &raws)?;
+            let expr = translate_expr(raw_expr, index, &raws, &const_exprs, &BTreeSet::new())
+                .map_err(|e| e.context(format!("constant {name}")))?;
+            let wrapped = e(&format!("@typed:{}", encode_ty(&ty)), vec![expr]);
+            const_tys[index].insert(name.clone(), ty);
+            const_exprs[index].insert(name.clone(), wrapped);
+        }
+    }
+
+    let mut combined = Module::default();
+    for index in 0..n {
+        let raw = &raws[index];
+        for record in &raw.parsed.records {
+            let mut fields = Vec::with_capacity(record.fields.len());
+            for (field, ty) in &record.fields {
+                fields.push((field.clone(), resolve_ty_new(index, ty, &raws)?));
+            }
+            let field_names: BTreeSet<String> =
+                fields.iter().map(|(name, _)| name.clone()).collect();
+            let invariants = record
+                .invariants
+                .iter()
+                .map(|inv| translate_expr(inv, index, &raws, &const_exprs, &field_names))
+                .collect::<R<Vec<_>>>()?;
+            combined.records.push(RecordDecl {
+                name: raw.records[&record.name].clone(),
+                fields,
+                invariants,
+            });
+        }
+        for decl in &raw.parsed.enums {
+            let mut variants = Vec::with_capacity(decl.variants.len());
+            for (variant, payload) in &decl.variants {
+                let payload = payload
+                    .iter()
+                    .map(|ty| resolve_ty_new(index, ty, &raws))
+                    .collect::<R<Vec<_>>>()?;
+                variants.push((variant.clone(), payload));
+            }
+            combined.enums.push(EnumDecl {
+                name: raw.enums[&decl.name].clone(),
+                variants,
+            });
+        }
+        for function in &raw.parsed.funs {
+            let args = function
+                .args
+                .iter()
+                .map(|(name, ty)| Ok((name.clone(), resolve_ty_new(index, ty, &raws)?)))
+                .collect::<R<Vec<_>>>()?;
+            let out = resolve_ty_new(index, &function.out, &raws)?;
+            let locals: BTreeSet<String> =
+                function.args.iter().map(|(name, _)| name.clone()).collect();
+            let p = translate_expr(&function.p, index, &raws, &const_exprs, &locals)?;
+            let q = translate_expr(&function.q, index, &raws, &const_exprs, &locals)?;
+            let decreases = function
+                .decreases
+                .as_ref()
+                .map(|x| translate_expr(x, index, &raws, &const_exprs, &locals))
+                .transpose()?;
+            let body = function
+                .body
+                .as_ref()
+                .map(|x| translate_expr(x, index, &raws, &const_exprs, &locals))
+                .transpose()?;
+            combined.funs.push(Fun {
+                name: raw.funs[&function.name].clone(),
+                args,
+                out,
+                p,
+                q,
+                decreases,
+                body,
+                entry: function.entry,
+            });
+        }
+        for proc in &raw.parsed.procs {
+            let args = proc
+                .args
+                .iter()
+                .map(|(name, ty)| Ok((name.clone(), resolve_ty_new(index, ty, &raws)?)))
+                .collect::<R<Vec<_>>>()?;
+            let out = proc
+                .out
+                .as_ref()
+                .map(|ty| resolve_ty_new(index, ty, &raws))
+                .transpose()?;
+            let locals: BTreeSet<String> = proc.args.iter().map(|(name, _)| name.clone()).collect();
+            let p = translate_expr(&proc.p, index, &raws, &const_exprs, &locals)?;
+            let q = translate_expr(&proc.q, index, &raws, &const_exprs, &locals)?;
+            let decreases = proc
+                .decreases
+                .as_ref()
+                .map(|x| translate_expr(x, index, &raws, &const_exprs, &locals))
+                .transpose()?;
+            let body = translate_stmts(&proc.body, index, &raws, &const_exprs, &locals)?;
+            combined.procs.push(Proc {
+                name: raw.procs[&proc.name].clone(),
+                args,
+                out,
+                p,
+                q,
+                decreases,
+                reads: proc.reads.clone(),
+                modifies: proc.modifies.clone(),
+                effects: proc.effects.clone(),
+                body,
+                entry: proc.entry,
+                external: proc.external,
+            });
+        }
+    }
+
+    if has_consts {
+        for index in 0..n {
+            let raw = &raws[index];
+            for name in &raw.const_names {
+                let ty = const_tys[index]
+                    .get(name)
+                    .ok_or_else(|| raw_error(raw, format!("missing constant {name}")))?;
+                let expr = const_exprs[index]
+                    .get(name)
+                    .ok_or_else(|| raw_error(raw, format!("missing constant {name}")))?;
+                combined.funs.push(Fun {
+                    name: format!("{}$const${name}", raw.prefix),
+                    args: vec![],
+                    out: ty.clone(),
+                    p: leaf("true"),
+                    q: leaf("true"),
+                    decreases: None,
+                    body: Some(expr.clone()),
+                    entry: false,
+                });
+            }
+        }
+    }
+
+    let modules = raws
+        .iter()
+        .map(|raw| ModuleMeta {
+            name: raw.name.clone(),
+            chain: raw.chain.clone(),
+            prefix: raw.prefix.clone(),
+        })
+        .collect();
+    Ok(LinkedProgram {
+        module: combined,
+        modules,
+    })
+}
+
+pub(super) fn annotate_diagnostic(
+    mut diagnostic: Diagnostic,
+    modules: &[ModuleMeta],
+) -> Diagnostic {
+    let text = format!("{} {}", diagnostic.message, diagnostic.context.join(" "));
+    for meta in modules {
+        if !meta.prefix.is_empty() && text.contains(&format!("{}${}", meta.prefix, "")) {
+            return diagnostic.context(format!("module {} ({})", meta.name, meta.chain));
+        }
+    }
+    if let Some(root) = modules.iter().find(|meta| meta.prefix.is_empty()) {
+        diagnostic = diagnostic.context(format!("module {} ({})", root.name, root.chain));
+    }
+    diagnostic
+}
+
+#[cfg(test)]
+pub(super) fn artifact_magic() -> &'static str {
+    SOURCE_ARTIFACT_MAGIC
+}

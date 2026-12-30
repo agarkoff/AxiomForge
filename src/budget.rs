@@ -1,5 +1,5 @@
 //! One cooperative budget for the complete module, including failed candidates.
-use super::{Diagnostic, E, Kind, N, R};
+use super::{Diagnostic, E, N, R};
 use std::{
     cell::RefCell,
     time::{Duration, Instant},
@@ -109,28 +109,6 @@ pub fn tick() -> R<()> {
         (),
     )
 }
-pub fn candidate() -> R<()> {
-    with(
-        |s| {
-            time(s)?;
-            s.stats.candidates = s.stats.candidates.saturating_add(1);
-            if s.stats.candidates > s.limits.candidates {
-                return Err(limit("candidates"));
-            }
-            Ok(())
-        },
-        (),
-    )
-}
-pub fn call() -> R<()> {
-    with(
-        |s| {
-            s.stats.calls += 1;
-            time(s)
-        },
-        (),
-    )
-}
 pub fn remaining_ms() -> R<u64> {
     with(
         |s| {
@@ -229,10 +207,6 @@ pub fn charge(x: &E) -> R<()> {
         (),
     )
 }
-pub fn terminal(d: &Diagnostic) -> bool {
-    matches!(d.kind, Kind::Budget { .. })
-}
-
 pub fn phase(label: impl Into<String>) -> R<()> {
     let label = label.into();
     with(

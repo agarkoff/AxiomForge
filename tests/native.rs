@@ -28,17 +28,32 @@ impl Drop for Temp {
     }
 }
 
-fn compile(src: &Path, out: &Path) -> Output {
+fn z3() -> Option<String> {
+    if let Ok(path) = std::env::var("AXIOM_Z3")
+        && Path::new(&path).exists()
+    {
+        return Some(path);
+    }
+    let local = Path::new(env!("CARGO_MANIFEST_DIR")).join(".tools/bin/z3.exe");
+    if local.exists() {
+        return Some(local.to_string_lossy().into_owned());
+    }
+    None
+}
+
+fn compile(src: &Path, out: &Path, z3: &str) -> Output {
     Command::new(env!("CARGO_BIN_EXE_axiom"))
         .arg("compile")
         .arg(src)
+        .arg("--z3")
+        .arg(z3)
         .arg("--out")
         .arg(out)
         .output()
         .unwrap()
 }
-fn compile_ok(src: &Path, out: &Path) {
-    let result = compile(src, out);
+fn compile_ok(src: &Path, out: &Path, z3: &str) {
+    let result = compile(src, out, z3);
     assert!(
         result.status.success(),
         "compile failed: stdout={} stderr={}",
@@ -58,14 +73,14 @@ fn write_module(temp: &Temp, name: &str, source: &str) -> PathBuf {
     fs::write(&path, source).unwrap();
     path
 }
-fn compile_function(temp: &Temp, example_name: &str, function: &str, out: &Path) {
+fn compile_function(temp: &Temp, example_name: &str, function: &str, out: &Path, z3: &str) {
     let base = fs::read_to_string(example(example_name)).unwrap();
     let src = write_module(
         temp,
         &format!("{function}.ax"),
         &with_entry(&base, function),
     );
-    compile_ok(&src, out);
+    compile_ok(&src, out, z3);
 }
 fn run(path: &Path, args: &[&str]) -> Output {
     Command::new(path).args(args).output().unwrap()
@@ -87,9 +102,12 @@ fn example(name: &str) -> PathBuf {
 
 #[test]
 fn native_max_matches_exact_reference() {
+    let Some(z3) = z3() else {
+        return;
+    };
     let temp = Temp::new();
     let exe = temp.file("max.exe");
-    compile_ok(&example("max.ax"), &exe);
+    compile_ok(&example("max.ax"), &exe, &z3);
     for a in 1..=12 {
         for b in 1..=12 {
             let sa = a.to_string();
@@ -122,11 +140,14 @@ fn native_max_matches_exact_reference() {
 
 #[test]
 fn native_increment_average_and_invalid_input() {
+    let Some(z3) = z3() else {
+        return;
+    };
     let temp = Temp::new();
     let inc = temp.file("increment.exe");
     let avg = temp.file("average.exe");
-    compile_function(&temp, "domain.ax", "increment", &inc);
-    compile_function(&temp, "domain.ax", "average", &avg);
+    compile_function(&temp, "domain.ax", "increment", &inc, &z3);
+    compile_function(&temp, "domain.ax", "average", &avg, &z3);
     for (input, expected) in [
         ("0", "1"),
         ("-1", "0"),
@@ -176,9 +197,12 @@ fn native_increment_average_and_invalid_input() {
 
 #[test]
 fn native_boolean_arguments_and_delivery() {
+    let Some(z3) = z3() else {
+        return;
+    };
     let temp = Temp::new();
     let exe = temp.file("delivery.exe");
-    compile_ok(&example("delivery.ax"), &exe);
+    compile_ok(&example("delivery.ax"), &exe, &z3);
     for (args, expected) in [
         (["5", "false", "false"], "15"),
         (["5", "true", "false"], "30"),
@@ -199,6 +223,9 @@ fn native_boolean_arguments_and_delivery() {
 
 #[test]
 fn native_big_division_and_remainder() {
+    let Some(z3) = z3() else {
+        return;
+    };
     let temp = Temp::new();
     let base = "type Around = Integer[1000000000000000000000000000000..1000000000000000000000000000005]\n\
          type NegativeAround = Integer[-1000000000000000000000000000005..-1000000000000000000000000000000]\n\
@@ -216,11 +243,11 @@ fn native_big_division_and_remainder() {
     let three = temp.file("three.exe");
     let rem = temp.file("rem.exe");
     let src_div_half = write_module(&temp, "div_half.ax", &with_entry(base, "div_half"));
-    compile_ok(&src_div_half, &half);
+    compile_ok(&src_div_half, &half, &z3);
     let src_div_three = write_module(&temp, "div_three.ax", &with_entry(base, "div_three"));
-    compile_ok(&src_div_three, &three);
+    compile_ok(&src_div_three, &three, &z3);
     let src_rem_neg = write_module(&temp, "rem_neg.ax", &with_entry(base, "rem_neg"));
-    compile_ok(&src_rem_neg, &rem);
+    compile_ok(&src_rem_neg, &rem, &z3);
     for (exe, input, expected) in [
         (
             &half,
@@ -238,9 +265,12 @@ fn native_big_division_and_remainder() {
 
 #[test]
 fn native_precondition_and_entry_selection() {
+    let Some(z3) = z3() else {
+        return;
+    };
     let temp = Temp::new();
     let exe = temp.file("earlier.exe");
-    let missing = compile(&example("order.ax"), &exe);
+    let missing = compile(&example("order.ax"), &exe, &z3);
     assert!(!missing.status.success());
     assert!(
         stderr_text(&missing).contains("no entry function"),
@@ -248,7 +278,7 @@ fn native_precondition_and_entry_selection() {
         stderr_text(&missing)
     );
     assert!(!exe.exists());
-    compile_function(&temp, "order.ax", "earlier", &exe);
+    compile_function(&temp, "order.ax", "earlier", &exe, &z3);
     let out = run(&exe, &["3", "5"]);
     assert!(out.status.success(), "{}", stderr_text(&out));
     assert_eq!(stdout_text(&out), "3");
@@ -259,11 +289,14 @@ fn native_precondition_and_entry_selection() {
 
 #[test]
 fn native_shop_pricing_and_fee() {
+    let Some(z3) = z3() else {
+        return;
+    };
     let temp = Temp::new();
     let total = temp.file("order_total.exe");
     let fee = temp.file("processing_fee.exe");
-    compile_ok(&example("shop.ax"), &total);
-    compile_ok(&example("fee.ax"), &fee);
+    compile_ok(&example("shop.ax"), &total, &z3);
+    compile_ok(&example("fee.ax"), &fee, &z3);
     for (args, expected) in [
         (["10", "25", "false", "true"], "203"),
         (["30", "19", "true", "false"], "689"),
@@ -306,9 +339,12 @@ fn native_shop_pricing_and_fee() {
 
 #[test]
 fn native_car_purchase_policy() {
+    let Some(z3) = z3() else {
+        return;
+    };
     let temp = Temp::new();
     let exe = temp.file("can_buy.exe");
-    compile_ok(&example("car_policy.ax"), &exe);
+    compile_ok(&example("car_policy.ax"), &exe, &z3);
     for (args, expected) in [
         (["1173681", "41927", "3417", "19024", "1200000"], "false"),
         (["1173681", "41927", "3417", "19024", "1200001"], "true"),
@@ -344,17 +380,27 @@ fn native_car_purchase_policy() {
 
 #[test]
 fn native_compilation_rejects_wrong_body_before_emitting() {
+    let Some(z3) = z3() else {
+        return;
+    };
     let temp = Temp::new();
     let max = fs::read_to_string(example("max.ax")).unwrap();
     let src = temp.file("min.ax");
-    fs::write(&src, format!("{max}\n    body if a < b then a else b\n")).unwrap();
+    fs::write(
+        &src,
+        max.replace(
+            "body if a >= b then a else b",
+            "body if a < b then a else b",
+        ),
+    )
+    .unwrap();
     let exe = temp.file("rejected.exe");
-    let out = compile(&src, &exe);
+    let out = compile(&src, &exe, &z3);
     assert!(!out.status.success());
     assert!(!exe.exists());
     assert!(out.stdout.is_empty());
     assert!(
-        stderr_text(&out).contains("contract violated"),
+        stderr_text(&out).contains("counterexample"),
         "{}",
         stderr_text(&out)
     );
