@@ -1,0 +1,17 @@
+// Typed external effects: monotonic clock, sleeping and bounded randomness.
+// The compiler proves clock results are non-negative, sleep durations are
+// non-negative and the random result lies in [0, bound).
+
+entry proc main(bound: Integer) -> Integer
+    effects clock, random
+    require bound > 0
+    ensure result >= 0 and result < bound
+{
+    let started: Integer = call now_ms();
+    call sleep_ms(5);
+    let finished: Integer = call now_ms();
+    assert started >= 0;
+    assert finished >= 0;
+    let value: Integer = call random_bounded(bound);
+    return value;
+}

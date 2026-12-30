@@ -1,0 +1,201 @@
+// Verified domain program for the deposit prototype.
+//
+// It describes only:
+//   - the Deposit state and its invariants;
+//   - commands;
+//   - the domain transition apply(deposit, command);
+//   - the observable business Effect of a successful transition.
+//
+// Serialization of concurrent commands, durable storage, idempotency of repeated
+// requests and reliable delivery of effects are platform responsibilities.
+//
+// Protocol input:
+//   kind owner balance status amount
+//   kind: 0 = open, 1 = top up, 2 = withdraw, 3 = close
+//   status: 0 = active, 1 = closed
+// Protocol output:
+//   APPLIED <balance> <status> <effect_kind> <effect_amount>
+//   REJECTED <reason_code>
+// effect_kind: 0 = Opened, 1 = ToppedUp, 2 = Withdrawn, 3 = Closed
+// reason: 1 = deposit closed, 2 = insufficient funds, 3 = invalid amount
+
+record Deposit {
+    owner: Integer,
+    balance: Integer,
+    status: Integer,
+    invariant owner >= 0
+    invariant balance >= 0
+    invariant status == 0 or status == 1
+    invariant status == 0 or balance == 0
+}
+
+enum Command {
+    TopUp(Integer),
+    Withdraw(Integer),
+    Close
+}
+
+enum Effect {
+    Opened(Integer),
+    ToppedUp(Integer),
+    Withdrawn(Integer),
+    Closed(Integer)
+}
+
+enum Outcome {
+    Applied(Deposit, Effect),
+    Rejected(Integer)
+}
+
+// open creates an active deposit and declares the business effect Opened.
+proc open(owner: Integer, amount: Integer) -> Outcome
+    require owner >= 0
+    require amount >= 0
+    ensure match result {
+        Applied(d, effect) =>
+            d.owner == owner and d.balance == amount and d.status == 0 and
+            match effect {
+                Opened(event_amount) => event_amount == amount,
+                ToppedUp(_) => false,
+                Withdrawn(_) => false,
+                Closed(_) => false
+            },
+        Rejected(r) => false
+    }
+{
+    let d: Deposit = Deposit { owner: owner, balance: amount, status: 0 };
+    return Outcome::Applied(d, Effect::Opened(amount));
+}
+
+// apply is the total domain transition. Validity is a property of the domain
+// state and command, not of a concurrency protocol.
+proc apply(d: Deposit, op: Command) -> Outcome
+    require match op {
+        TopUp(amount) => amount >= 0,
+        Withdraw(amount) => amount >= 0,
+        Close => true
+    }
+    ensure match result {
+        Applied(nd, effect) =>
+            nd.owner == d.owner and
+            nd.balance >= 0 and
+            match op {
+                TopUp(amount) =>
+                    d.status == 0 and amount > 0 and nd.status == 0 and
+                    nd.balance == d.balance + amount and
+                    match effect {
+                        ToppedUp(event_amount) => event_amount == amount,
+                        Opened(_) => false,
+                        Withdrawn(_) => false,
+                        Closed(_) => false
+                    },
+                Withdraw(amount) =>
+                    d.status == 0 and amount > 0 and amount <= d.balance and
+                    nd.status == 0 and nd.balance == d.balance - amount and
+                    match effect {
+                        Withdrawn(event_amount) => event_amount == amount,
+                        Opened(_) => false,
+                        ToppedUp(_) => false,
+                        Closed(_) => false
+                    },
+                Close =>
+                    d.status == 0 and nd.status == 1 and nd.balance == 0 and
+                    match effect {
+                        Closed(event_amount) => event_amount == d.balance,
+                        Opened(_) => false,
+                        ToppedUp(_) => false,
+                        Withdrawn(_) => false
+                    }
+            },
+        Rejected(r) => true
+    }
+{
+    return match op {
+        TopUp(amount) =>
+            if d.status != 0 then Outcome::Rejected(1)
+            else if amount <= 0 then Outcome::Rejected(3)
+            else Outcome::Applied(
+                Deposit { owner: d.owner, balance: d.balance + amount, status: 0 },
+                Effect::ToppedUp(amount)
+            ),
+        Withdraw(amount) =>
+            if d.status != 0 then Outcome::Rejected(1)
+            else if amount <= 0 then Outcome::Rejected(3)
+            else if amount > d.balance then Outcome::Rejected(2)
+            else Outcome::Applied(
+                Deposit { owner: d.owner, balance: d.balance - amount, status: 0 },
+                Effect::Withdrawn(amount)
+            ),
+        Close =>
+            if d.status != 0 then Outcome::Rejected(1)
+            else Outcome::Applied(
+                Deposit { owner: d.owner, balance: 0, status: 1 },
+                Effect::Closed(d.balance)
+            )
+    };
+}
+
+entry proc main(
+    kind: Integer,
+    owner: Integer,
+    balance: Integer,
+    status: Integer,
+    amount: Integer
+)
+    effects console
+    require kind >= 0 and kind <= 3
+    require owner >= 0
+    require balance >= 0
+    require status == 0 or status == 1
+    require status == 0 or balance == 0
+    require amount >= 0
+    ensure true
+{
+    var line: Text := "";
+    if kind == 0 {
+        let outcome: Outcome = call open(owner, amount);
+        line := match outcome {
+            Applied(d, effect) => match effect {
+                Opened(event_amount) =>
+                    "APPLIED " + int_to_text(d.balance) + " " + int_to_text(d.status) +
+                    " 0 " + int_to_text(event_amount),
+                ToppedUp(event_amount) =>
+                    "APPLIED " + int_to_text(d.balance) + " " + int_to_text(d.status) +
+                    " 1 " + int_to_text(event_amount),
+                Withdrawn(event_amount) =>
+                    "APPLIED " + int_to_text(d.balance) + " " + int_to_text(d.status) +
+                    " 2 " + int_to_text(event_amount),
+                Closed(event_amount) =>
+                    "APPLIED " + int_to_text(d.balance) + " " + int_to_text(d.status) +
+                    " 3 " + int_to_text(event_amount)
+            },
+            Rejected(reason) => "REJECTED " + int_to_text(reason)
+        };
+    } else {
+        let d: Deposit = Deposit { owner: owner, balance: balance, status: status };
+        let op: Command = if kind == 1
+            then Command::TopUp(amount)
+            else if kind == 2
+                then Command::Withdraw(amount)
+                else Command::Close;
+        let outcome: Outcome = call apply(d, op);
+        line := match outcome {
+            Applied(nd, effect) => match effect {
+                Opened(event_amount) =>
+                    "APPLIED " + int_to_text(nd.balance) + " " + int_to_text(nd.status) +
+                    " 0 " + int_to_text(event_amount),
+                ToppedUp(event_amount) =>
+                    "APPLIED " + int_to_text(nd.balance) + " " + int_to_text(nd.status) +
+                    " 1 " + int_to_text(event_amount),
+                Withdrawn(event_amount) =>
+                    "APPLIED " + int_to_text(nd.balance) + " " + int_to_text(nd.status) +
+                    " 2 " + int_to_text(event_amount),
+                Closed(event_amount) =>
+                    "APPLIED " + int_to_text(nd.balance) + " " + int_to_text(nd.status) +
+                    " 3 " + int_to_text(event_amount)
+            },
+            Rejected(reason) => "REJECTED " + int_to_text(reason)
+        };
+    }
+    call println(line);
+}

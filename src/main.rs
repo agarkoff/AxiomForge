@@ -206,6 +206,7 @@ struct Proc {
     effects: Vec<String>,
     body: Vec<Stmt>,
     entry: bool,
+    external: bool,
 }
 #[derive(Clone, Debug, Default)]
 struct Module {
@@ -260,7 +261,7 @@ impl Parser {
     }
     fn name(&mut self) -> R<String> {
         let s = self.pop()?;
-        if !ident(&s)||"fn proc type entry Array Integer Bool Text String Slice Option Result true false if then else not and or in result require requires ensure ensures body var let while invariant decreases assert return reads modifies effects forall exists old length call break continue record enum match".split_whitespace().any(|w|w==s){return Err(format!("invalid name {s}").into())}
+        if !ident(&s)||"fn proc type entry extern Array Integer Bool Text String Slice Option Result true false if then else not and or in result require requires ensure ensures body var let while invariant decreases assert return reads modifies effects forall exists old length call break continue record enum match".split_whitespace().any(|w|w==s){return Err(format!("invalid name {s}").into())}
         Ok(s)
     }
     fn bound(&mut self) -> R<N> {
@@ -807,6 +808,18 @@ impl Parser {
         while !self.peek().is_empty() {
             budget::tick()?;
             let is_entry = self.take("entry");
+            let is_extern = self.take("extern");
+            if is_entry && is_extern {
+                return Err("entry cannot be extern".into());
+            }
+            if is_extern
+                && (self.peek() == "record"
+                    || self.peek() == "enum"
+                    || self.peek() == "type"
+                    || self.peek() == "fn")
+            {
+                return Err("extern must be followed by proc".into());
+            }
             if self.take("record") {
                 if is_entry {
                     return Err("entry must be followed by fn or proc".into());
@@ -975,12 +988,28 @@ impl Parser {
                         break;
                     }
                 }
-                if !q_seen {
+                if is_extern {
+                    if is_entry {
+                        return Err("entry cannot be extern".into());
+                    }
+                    if decreases.is_some() || !reads.is_empty() || !modifies.is_empty() {
+                        return Err(
+                            "extern proc cannot declare decreases, reads or modifies".into()
+                        );
+                    }
+                    if effects.is_empty() {
+                        return Err("extern proc must declare effects".into());
+                    }
+                } else if !q_seen {
                     return Err("ensure required".into());
                 }
                 budget::charge(&p)?;
                 budget::charge(&q)?;
-                let body = self.parse_block()?;
+                let body = if is_extern {
+                    vec![]
+                } else {
+                    self.parse_block()?
+                };
                 module.procs.push(Proc {
                     name,
                     args,
@@ -993,6 +1022,7 @@ impl Parser {
                     effects,
                     body,
                     entry: is_entry,
+                    external: is_extern,
                 });
                 continue;
             }

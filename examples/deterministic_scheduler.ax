@@ -1,0 +1,45 @@
+// Deterministic timer scheduler: ordering by (due, id), idempotent schedule by
+// id, cancellation and explicit (mockable) current time.
+
+proc emit_due(scheduler: Integer, now: Integer)
+    effects scheduler, console
+    require scheduler > 0
+    require now >= 0
+    ensure true
+{
+    let due: Option<Integer> = call scheduler_next_due(scheduler, now);
+    let id: Integer = match due {
+        Some(value) => value,
+        None => 0
+    };
+    if id > 0 {
+        let taken: Option<Text> = call scheduler_take(scheduler, id);
+        let text: Text = match taken {
+            Some(value) => value,
+            None => ""
+        };
+        call println(text);
+    } else {
+        call println("-");
+    }
+}
+
+entry proc main() -> Integer
+    effects scheduler, console
+    ensure true
+{
+    let scheduler: Integer = call scheduler_new();
+    let first: Bool = call scheduler_schedule(scheduler, 2, 20, "B");
+    let second: Bool = call scheduler_schedule(scheduler, 1, 20, "A");
+    let third: Bool = call scheduler_schedule(scheduler, 3, 10, "C");
+    let duplicate: Bool = call scheduler_schedule(scheduler, 2, 5, "dup");
+    let cancelled: Bool = call scheduler_cancel(scheduler, 3);
+
+    call emit_due(scheduler, 10);
+    let fourth: Bool = call scheduler_schedule(scheduler, 4, 15, "D");
+    call emit_due(scheduler, 15);
+    call emit_due(scheduler, 20);
+    call emit_due(scheduler, 20);
+    call emit_due(scheduler, 20);
+    return 0;
+}

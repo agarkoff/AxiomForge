@@ -1,0 +1,12 @@
+FROM python:3.11-slim
+
+RUN pip install --no-cache-dir kafka-python-ng
+
+WORKDIR /app
+COPY prototype/deposits/loadtest.py /app/loadtest.py
+
+ENV PYTHONUNBUFFERED=1 \
+    KAFKA_BOOTSTRAP=kafka:9092 \
+    KAFKA_TOPIC=deposit.events
+
+CMD ["python", "loadtest.py"]

@@ -1,0 +1,11 @@
+[package]
+name = "deposit-platform"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+futures-executor = "0.3"
+postgres = "0.19"
+rdkafka = { version = "0.40", default-features = false, features = ["cmake-build", "libz", "naive-runtime"] }
+serde_json = "1"
+tiny_http = "0.12"

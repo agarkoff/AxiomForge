@@ -65,6 +65,14 @@ struct Runtime {
     println_bool: FuncId,
     read_file: FuncId,
     write_file: FuncId,
+    now_ms: FuncId,
+    sleep_ms: FuncId,
+    random_bounded: FuncId,
+    scheduler_new: FuncId,
+    scheduler_schedule: FuncId,
+    scheduler_cancel: FuncId,
+    scheduler_next_due: FuncId,
+    scheduler_take: FuncId,
     make_some: FuncId,
     make_none: FuncId,
     make_ok: FuncId,
@@ -77,6 +85,7 @@ struct Runtime {
     deep_copy: FuncId,
     array_relocate: FuncId,
     return_escape: FuncId,
+    ext_call: FuncId,
 }
 
 fn declare_runtime(module: &mut ObjectModule) -> R<Runtime> {
@@ -96,6 +105,10 @@ fn declare_runtime(module: &mut ObjectModule) -> R<Runtime> {
         "axiom_println_int",
         "axiom_println_bool",
         "axiom_read_file",
+        "axiom_now_ms",
+        "axiom_sleep_ms",
+        "axiom_random_bounded",
+        "axiom_scheduler_new",
         "axiom_make_some",
         "axiom_make_none",
         "axiom_make_ok",
@@ -125,6 +138,9 @@ fn declare_runtime(module: &mut ObjectModule) -> R<Runtime> {
         "axiom_write_file",
         "axiom_deep_copy",
         "axiom_array_relocate",
+        "axiom_scheduler_cancel",
+        "axiom_scheduler_next_due",
+        "axiom_scheduler_take",
     ];
     let ternary = [
         "axiom_array_set",
@@ -132,6 +148,7 @@ fn declare_runtime(module: &mut ObjectModule) -> R<Runtime> {
         "axiom_text_slice",
         "axiom_return_escape",
     ];
+    let quaternary = ["axiom_scheduler_schedule"];
     let zeroarg = [
         "axiom_loop_enter",
         "axiom_loop_iter_begin",
@@ -186,10 +203,31 @@ fn declare_runtime(module: &mut ObjectModule) -> R<Runtime> {
                 .map_err(|e| format!("codegen: {e}"))?,
         );
     }
+    for name in quaternary {
+        let mut sig = module.make_signature();
+        for _ in 0..4 {
+            sig.params.push(AbiParam::new(I64));
+        }
+        sig.returns.push(AbiParam::new(I64));
+        ids.insert(
+            name.into(),
+            module
+                .declare_function(name, Linkage::Import, &sig)
+                .map_err(|e| format!("codegen: {e}"))?,
+        );
+    }
     let mut fail_sig = module.make_signature();
     fail_sig.returns.push(AbiParam::new(I64));
     let fail = module
         .declare_function("axiom_fail", Linkage::Import, &fail_sig)
+        .map_err(|e| format!("codegen: {e}"))?;
+    let mut ext_sig = module.make_signature();
+    for _ in 0..19 {
+        ext_sig.params.push(AbiParam::new(I64));
+    }
+    ext_sig.returns.push(AbiParam::new(I64));
+    let ext_call = module
+        .declare_function("axiom_ext_call", Linkage::Import, &ext_sig)
         .map_err(|e| format!("codegen: {e}"))?;
     Ok(Runtime {
         neg: ids["axiom_neg"],
@@ -232,6 +270,14 @@ fn declare_runtime(module: &mut ObjectModule) -> R<Runtime> {
         println_bool: ids["axiom_println_bool"],
         read_file: ids["axiom_read_file"],
         write_file: ids["axiom_write_file"],
+        now_ms: ids["axiom_now_ms"],
+        sleep_ms: ids["axiom_sleep_ms"],
+        random_bounded: ids["axiom_random_bounded"],
+        scheduler_new: ids["axiom_scheduler_new"],
+        scheduler_schedule: ids["axiom_scheduler_schedule"],
+        scheduler_cancel: ids["axiom_scheduler_cancel"],
+        scheduler_next_due: ids["axiom_scheduler_next_due"],
+        scheduler_take: ids["axiom_scheduler_take"],
         make_some: ids["axiom_make_some"],
         make_none: ids["axiom_make_none"],
         make_ok: ids["axiom_make_ok"],
@@ -244,6 +290,7 @@ fn declare_runtime(module: &mut ObjectModule) -> R<Runtime> {
         deep_copy: ids["axiom_deep_copy"],
         array_relocate: ids["axiom_array_relocate"],
         return_escape: ids["axiom_return_escape"],
+        ext_call,
     })
 }
 
@@ -258,7 +305,9 @@ struct DescDef {
     a: u32,
     b: u32,
     fields: Vec<u32>,
+    field_names: Vec<String>,
     variants: Vec<Vec<u32>>,
+    variant_names: Vec<String>,
 }
 struct DescTable {
     by_key: Map<String, u32>,
@@ -341,7 +390,9 @@ impl DescTable {
             a: 0,
             b: 0,
             fields: vec![],
+            field_names: vec![],
             variants: vec![],
+            variant_names: vec![],
         });
         let def = match ty {
             Ty::Bool => DescDef {
@@ -349,28 +400,36 @@ impl DescTable {
                 a: 0,
                 b: 0,
                 fields: vec![],
+                field_names: vec![],
                 variants: vec![],
+                variant_names: vec![],
             },
             Ty::Int(..) => DescDef {
                 kind: 1,
                 a: 0,
                 b: 0,
                 fields: vec![],
+                field_names: vec![],
                 variants: vec![],
+                variant_names: vec![],
             },
             Ty::Text => DescDef {
                 kind: 2,
                 a: 0,
                 b: 0,
                 fields: vec![],
+                field_names: vec![],
                 variants: vec![],
+                variant_names: vec![],
             },
             Ty::Array(elem) | Ty::Slice(elem) => DescDef {
                 kind: 3,
                 a: self.intern(elem, module)?,
                 b: 0,
                 fields: vec![],
+                field_names: vec![],
                 variants: vec![],
+                variant_names: vec![],
             },
             Ty::Record(name) => {
                 let rec = module
@@ -379,15 +438,19 @@ impl DescTable {
                     .find(|r| &r.name == name)
                     .ok_or_else(|| format!("codegen: unknown record {name}"))?;
                 let mut fields = vec![];
-                for (_, fty) in &rec.fields {
+                let mut field_names = vec![];
+                for (fname, fty) in &rec.fields {
                     fields.push(self.intern(fty, module)?);
+                    field_names.push(fname.clone());
                 }
                 DescDef {
                     kind: 4,
                     a: 0,
                     b: 0,
                     fields,
+                    field_names,
                     variants: vec![],
+                    variant_names: vec![],
                 }
             }
             Ty::Enum(name) => {
@@ -397,19 +460,23 @@ impl DescTable {
                     .find(|e| &e.name == name)
                     .ok_or_else(|| format!("codegen: unknown enum {name}"))?;
                 let mut variants: Vec<Vec<u32>> = vec![];
-                for (_, payload) in &decl.variants {
+                let mut variant_names = vec![];
+                for (vname, payload) in &decl.variants {
                     let mut ids = vec![];
                     for pty in payload {
                         ids.push(self.intern(pty, module)?);
                     }
                     variants.push(ids);
+                    variant_names.push(vname.clone());
                 }
                 DescDef {
                     kind: 5,
                     a: 0,
                     b: 0,
                     fields: vec![],
+                    field_names: vec![],
                     variants,
+                    variant_names,
                 }
             }
             Ty::Option(inner) => DescDef {
@@ -417,14 +484,18 @@ impl DescTable {
                 a: self.intern(inner, module)?,
                 b: 0,
                 fields: vec![],
+                field_names: vec![],
                 variants: vec![],
+                variant_names: vec![],
             },
             Ty::Result(ok, err) => DescDef {
                 kind: 7,
                 a: self.intern(ok, module)?,
                 b: self.intern(err, module)?,
                 fields: vec![],
+                field_names: vec![],
                 variants: vec![],
+                variant_names: vec![],
             },
         };
         self.defs[id as usize] = def;
@@ -446,6 +517,12 @@ impl DescTable {
                 .map(u32::to_string)
                 .collect::<Vec<_>>()
                 .join(", ");
+            let field_names = def
+                .field_names
+                .iter()
+                .map(|name| format!("{name:?}"))
+                .collect::<Vec<_>>()
+                .join(", ");
             let variants = def
                 .variants
                 .iter()
@@ -457,8 +534,14 @@ impl DescTable {
                 })
                 .collect::<Vec<_>>()
                 .join(", ");
+            let variant_names = def
+                .variant_names
+                .iter()
+                .map(|name| format!("{name:?}"))
+                .collect::<Vec<_>>()
+                .join(", ");
             out.push_str(&format!(
-                "    AxiomDesc {{ kind: {}, a: {}, b: {}, fields: &[{fields}], variants: &[{variants}] }},\n",
+                "    AxiomDesc {{ kind: {}, a: {}, b: {}, fields: &[{fields}], field_names: &[{field_names}], variants: &[{variants}], variant_names: &[{variant_names}] }},\n",
                 def.kind, def.a, def.b
             ));
         }
@@ -472,6 +555,7 @@ struct Layout {
     record_fields: Map<String, Vec<(String, Ty)>>,
     enum_variants: Map<String, Vec<(String, Vec<Ty>)>>,
     proc_modifies: Map<String, Vec<usize>>,
+    extern_procs: Map<String, (Vec<Ty>, Option<Ty>)>,
     descs: DescTable,
 }
 
@@ -489,7 +573,17 @@ fn build_layout(module: &Module) -> R<Layout> {
         enum_variants.insert(decl.name.clone(), decl.variants.clone());
     }
     let mut proc_modifies = Map::new();
+    let mut extern_procs = Map::new();
     for p in &module.procs {
+        if p.external {
+            extern_procs.insert(
+                p.name.clone(),
+                (
+                    p.args.iter().map(|(_, ty)| ty.clone()).collect(),
+                    p.out.clone(),
+                ),
+            );
+        }
         let indices = p
             .modifies
             .iter()
@@ -503,6 +597,7 @@ fn build_layout(module: &Module) -> R<Layout> {
         record_fields,
         enum_variants,
         proc_modifies,
+        extern_procs,
         descs,
     })
 }
@@ -1364,6 +1459,14 @@ fn is_builtin_proc(name: &str) -> bool {
             | "println"
             | "println_int"
             | "println_bool"
+            | "now_ms"
+            | "sleep_ms"
+            | "random_bounded"
+            | "scheduler_new"
+            | "scheduler_schedule"
+            | "scheduler_cancel"
+            | "scheduler_next_due"
+            | "scheduler_take"
     )
 }
 
@@ -1680,7 +1783,43 @@ fn emit_proc_stmts(
                     .iter()
                     .map(|a| cg.emit(b, a, &vals, types))
                     .collect::<R<Vec<_>>>()?;
-                let result = if is_builtin_proc(proc) {
+                let ext_sig = cg.layout.extern_procs.get(proc).cloned();
+                let result = if let Some((arg_types, out_ty)) = ext_sig {
+                    if arg_vals.len() > 8 {
+                        return Err(format!(
+                            "codegen: extern proc {proc} supports at most 8 arguments"
+                        )
+                        .into());
+                    }
+                    let mut desc_ids = vec![];
+                    for ty in &arg_types {
+                        desc_ids.push(cg.layout.descs.id(ty)? as i64);
+                    }
+                    let res_desc = match &out_ty {
+                        Some(ty) => cg.layout.descs.id(ty)? as i64,
+                        None => 0,
+                    };
+                    let lit_id =
+                        *cg.literals.get(proc).ok_or_else(|| {
+                            format!("codegen: missing literal for extern proc {proc}")
+                        })? as i64;
+                    let lit_val = b.ins().iconst(I64, lit_id);
+                    let op_val = cg.call_rt(b, cg.rt.text_literal, &[lit_val]);
+                    let count_val = b.ins().iconst(I64, arg_vals.len() as i64);
+                    let mut ext_args = vec![op_val, count_val];
+                    for i in 0..8 {
+                        if i < arg_vals.len() {
+                            ext_args.push(b.ins().iconst(I64, desc_ids[i]));
+                            ext_args.push(arg_vals[i]);
+                        } else {
+                            let zero = b.ins().iconst(I64, 0);
+                            ext_args.push(zero);
+                            ext_args.push(zero);
+                        }
+                    }
+                    ext_args.push(b.ins().iconst(I64, res_desc));
+                    cg.call_rt(b, cg.rt.ext_call, &ext_args)
+                } else if is_builtin_proc(proc) {
                     let rt = cg.rt;
                     match proc.as_str() {
                         "read_line" => {
@@ -1693,6 +1832,30 @@ fn emit_proc_stmts(
                         "println_int" => cg.call_rt(b, rt.println_int, &[arg_vals[0]]),
                         "println_bool" => cg.call_rt(b, rt.println_bool, &[arg_vals[0]]),
                         "write_file" => cg.call_rt(b, rt.write_file, &[arg_vals[0], arg_vals[1]]),
+                        "now_ms" => {
+                            let zero = b.ins().iconst(I64, 0);
+                            cg.call_rt(b, rt.now_ms, &[zero])
+                        }
+                        "sleep_ms" => cg.call_rt(b, rt.sleep_ms, &[arg_vals[0]]),
+                        "random_bounded" => cg.call_rt(b, rt.random_bounded, &[arg_vals[0]]),
+                        "scheduler_new" => {
+                            let zero = b.ins().iconst(I64, 0);
+                            cg.call_rt(b, rt.scheduler_new, &[zero])
+                        }
+                        "scheduler_schedule" => cg.call_rt(
+                            b,
+                            rt.scheduler_schedule,
+                            &[arg_vals[0], arg_vals[1], arg_vals[2], arg_vals[3]],
+                        ),
+                        "scheduler_cancel" => {
+                            cg.call_rt(b, rt.scheduler_cancel, &[arg_vals[0], arg_vals[1]])
+                        }
+                        "scheduler_next_due" => {
+                            cg.call_rt(b, rt.scheduler_next_due, &[arg_vals[0], arg_vals[1]])
+                        }
+                        "scheduler_take" => {
+                            cg.call_rt(b, rt.scheduler_take, &[arg_vals[0], arg_vals[1]])
+                        }
                         _ => return Err(format!("codegen: unknown builtin {proc}").into()),
                     }
                 } else {
@@ -1994,6 +2157,9 @@ fn collect_module_literals(module: &Module) -> Vec<String> {
         }
     }
     for p in &module.procs {
+        if p.external && !out.contains(&p.name) {
+            out.push(p.name.clone());
+        }
         collect_text_literals_expr(&p.p, &mut out);
         collect_text_literals_expr(&p.q, &mut out);
         if let Some(dec) = &p.decreases {
@@ -2066,6 +2232,9 @@ fn emit_object(module_src: &Module, entry: EntryTarget<'_>) -> R<(Vec<u8>, Entry
         func_types.insert(f.name.clone(), f.out.clone());
     }
     for (i, p) in module_src.procs.iter().enumerate() {
+        if p.external {
+            continue;
+        }
         let mut sig = module.make_signature();
         for _ in &p.args {
             sig.params.push(AbiParam::new(I64));
@@ -2098,6 +2267,9 @@ fn emit_object(module_src: &Module, entry: EntryTarget<'_>) -> R<(Vec<u8>, Entry
         )?;
     }
     for p in &module_src.procs {
+        if p.external {
+            continue;
+        }
         define_proc_function(
             &mut module,
             &rt,
@@ -2222,8 +2394,8 @@ pub(super) fn compile(module: &Module, out: &str) -> R<String> {
         std::fs::write(&source_path, source)
             .map_err(|e| format!("cannot write runtime wrapper: {e}"))?;
         let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into());
-        let output = Command::new(&rustc)
-            .arg("--edition=2024")
+        let mut link = Command::new(&rustc);
+        link.arg("--edition=2024")
             .arg("--crate-name")
             .arg("axiom_program")
             .arg("-C")
@@ -2234,7 +2406,13 @@ pub(super) fn compile(module: &Module, out: &str) -> R<String> {
             .arg("-o")
             .arg(out)
             .arg("-C")
-            .arg(format!("link-arg={}", object_path.display()))
+            .arg(format!("link-arg={}", object_path.display()));
+        if cfg!(target_os = "linux") {
+            // Cranelift emits absolute relocations for runtime symbols; link a
+            // non-PIE executable on ELF targets instead of the default PIE.
+            link.arg("-C").arg("relocation-model=static");
+        }
+        let output = link
             .output()
             .map_err(|e| format!("cannot run rustc for native link: {e}"))?;
         if !output.status.success() {

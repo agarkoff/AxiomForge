@@ -104,6 +104,30 @@ fn builtin_proc(name: &str) -> Option<(Vec<Ty>, Option<Ty>, Option<&'static str>
         "println_bool" => Some((vec![Ty::Bool], None, Some("console"))),
         "read_file" => Some((vec![Ty::Text], Some(Ty::Text), Some("file"))),
         "write_file" => Some((vec![Ty::Text, Ty::Text], None, Some("file"))),
+        "now_ms" => Some((vec![], Some(int), Some("clock"))),
+        "sleep_ms" => Some((vec![int], None, Some("clock"))),
+        "random_bounded" => Some((vec![int.clone()], Some(int.clone()), Some("random"))),
+        "scheduler_new" => Some((vec![], Some(int.clone()), Some("scheduler"))),
+        "scheduler_schedule" => Some((
+            vec![int.clone(), int.clone(), int.clone(), Ty::Text],
+            Some(Ty::Bool),
+            Some("scheduler"),
+        )),
+        "scheduler_cancel" => Some((
+            vec![int.clone(), int.clone()],
+            Some(Ty::Bool),
+            Some("scheduler"),
+        )),
+        "scheduler_next_due" => Some((
+            vec![int.clone(), int.clone()],
+            Some(Ty::Option(Box::new(int.clone()))),
+            Some("scheduler"),
+        )),
+        "scheduler_take" => Some((
+            vec![int.clone(), int.clone()],
+            Some(Ty::Option(Box::new(Ty::Text))),
+            Some("scheduler"),
+        )),
         _ => None,
     }
 }
@@ -1106,7 +1130,19 @@ fn typecheck_module(module: &Module) -> R<()> {
     }
     for p in &module.procs {
         for effect in &p.effects {
-            if !["console", "file", "clock", "random", "network"].contains(&effect.as_str()) {
+            if ![
+                "console",
+                "file",
+                "clock",
+                "random",
+                "network",
+                "store",
+                "events",
+                "http",
+                "scheduler",
+            ]
+            .contains(&effect.as_str())
+            {
                 return Err(format!("{}: unknown effect {effect}", p.name).into());
             }
         }
@@ -1167,6 +1203,16 @@ fn typecheck_module(module: &Module) -> R<()> {
         }
     }
     for p in &module.procs {
+        if p.external && p.args.len() > 8 {
+            return Err(format!(
+                "{}: extern proc supports at most 8 parameters in this slice",
+                p.name
+            )
+            .into());
+        }
+        if p.external && p.entry {
+            return Err(format!("{}: entry cannot be extern", p.name).into());
+        }
         if p.entry
             && (p.out.as_ref().is_some_and(unsupported_entry_ty)
                 || p.args.iter().any(|(_, t)| unsupported_entry_ty(t)))
@@ -1232,18 +1278,20 @@ fn typecheck_module(module: &Module) -> R<()> {
             collect_array_names(dec, &env, &mut used_arrays);
         }
         let mut used_effects = BTreeSet::new();
-        check_stmts(
-            &p.body,
-            &mut vars,
-            &array_params,
-            &p.modifies,
-            &ctx,
-            &procs,
-            &mut used_arrays,
-            &mut used_effects,
-            p.out.as_ref(),
-            0,
-        )?;
+        if !p.external {
+            check_stmts(
+                &p.body,
+                &mut vars,
+                &array_params,
+                &p.modifies,
+                &ctx,
+                &procs,
+                &mut used_arrays,
+                &mut used_effects,
+                p.out.as_ref(),
+                0,
+            )?;
+        }
         for name in used_arrays {
             if array_params.contains(&name)
                 && !p.reads.contains(&name)
@@ -2727,6 +2775,18 @@ fn collect_modified(
     }
 }
 
+fn builtin_post_assumptions(name: &str, fresh: &str, arg_terms: &[String]) -> Vec<String> {
+    match name {
+        "now_ms" => vec![format!("(>= {fresh} 0)")],
+        "random_bounded" => vec![
+            format!("(>= {fresh} 0)"),
+            format!("(< {fresh} {})", arg_terms[0]),
+        ],
+        "scheduler_new" => vec![format!("(> {fresh} 0)")],
+        _ => vec![],
+    }
+}
+
 fn exec_builtin_call(
     vc: &mut Vc,
     base: &[String],
@@ -2738,20 +2798,88 @@ fn exec_builtin_call(
     let (arg_types, out_ty, _effect) =
         builtin_proc(name).ok_or_else(|| format!("unknown builtin {name}"))?;
     let ctx = add_ctx(base, &path.assume);
-    let mut defs = vec![];
+    let mut arg_terms = vec![];
+    let mut arg_assumes = vec![];
     for (arg, pty) in args.iter().zip(&arg_types) {
         let (term, def) = encode_expected(vc, arg, &path.state, None, Some(pty))?;
-        check_defined(vc, &ctx, def.clone(), "builtin argument definedness");
-        let ctx2 = add_ctx(
-            &ctx,
-            &defs
-                .iter()
-                .cloned()
-                .chain([def.clone()])
-                .collect::<Vec<_>>(),
-        );
+        let ctx_now = add_ctx(&ctx, &arg_assumes);
+        check_defined(vc, &ctx_now, def.clone(), "builtin argument definedness");
+        let ctx2 = add_ctx(&ctx_now, std::slice::from_ref(&def));
         check_domain(vc, &ctx2, pty, &term, "builtin argument domain")?;
-        defs.push(def);
+        let dom = vc.domain(pty, &term)?;
+        arg_assumes.push(def);
+        if dom != "true" {
+            arg_assumes.push(dom);
+        }
+        arg_terms.push(term);
+    }
+    let pre_ctx = add_ctx(&ctx, &arg_assumes);
+    match name {
+        "sleep_ms" => {
+            check_goal(
+                vc,
+                &pre_ctx,
+                format!("(>= {} 0)", arg_terms[0]),
+                "precondition of sleep_ms: non-negative duration",
+            );
+        }
+        "random_bounded" => {
+            check_goal(
+                vc,
+                &pre_ctx,
+                format!("(> {} 0)", arg_terms[0]),
+                "precondition of random_bounded: positive bound",
+            );
+        }
+        "scheduler_schedule" => {
+            check_goal(
+                vc,
+                &pre_ctx,
+                format!("(> {} 0)", arg_terms[0]),
+                "precondition of scheduler_schedule: positive scheduler handle",
+            );
+            check_goal(
+                vc,
+                &pre_ctx,
+                format!("(> {} 0)", arg_terms[1]),
+                "precondition of scheduler_schedule: positive event id",
+            );
+            check_goal(
+                vc,
+                &pre_ctx,
+                format!("(>= {} 0)", arg_terms[2]),
+                "precondition of scheduler_schedule: non-negative due time",
+            );
+        }
+        "scheduler_cancel" | "scheduler_take" => {
+            check_goal(
+                vc,
+                &pre_ctx,
+                format!("(> {} 0)", arg_terms[0]),
+                "precondition of scheduler operation: positive scheduler handle",
+            );
+            check_goal(
+                vc,
+                &pre_ctx,
+                format!("(> {} 0)", arg_terms[1]),
+                "precondition of scheduler operation: positive event id",
+            );
+        }
+        "scheduler_next_due" => {
+            check_goal(
+                vc,
+                &pre_ctx,
+                format!("(> {} 0)", arg_terms[0]),
+                "precondition of scheduler_next_due: positive scheduler handle",
+            );
+            check_goal(
+                vc,
+                &pre_ctx,
+                format!("(>= {} 0)", arg_terms[1]),
+                "precondition of scheduler_next_due: non-negative now",
+            );
+        }
+        _ => {}
     }
     let mut result_state = path.state.clone();
     match (mode, out_ty) {
@@ -2770,6 +2898,7 @@ fn exec_builtin_call(
             if dom != "true" {
                 assume.push(dom);
             }
+            assume.extend(builtin_post_assumptions(name, &fresh, &arg_terms));
             result_state.vars.insert(
                 var.clone(),
                 SVal {
@@ -2799,6 +2928,7 @@ fn exec_builtin_call(
             if dom != "true" {
                 assume.push(dom);
             }
+            assume.extend(builtin_post_assumptions(name, &fresh, &arg_terms));
             result_state.vars.insert(
                 var.clone(),
                 SVal {
@@ -3950,6 +4080,10 @@ pub(super) fn verify_module(module: Module, z3: Option<&str>) -> R<(Module, Vec<
         lines.push(format!("{}: verified {body}", f.name));
     }
     for p in &module.procs {
+        if p.external {
+            lines.push(format!("{}: external effect proc", p.name));
+            continue;
+        }
         budget::phase(format!("{}: SMT verification", p.name))?;
         let mut vc = Vc {
             funs: &funs,

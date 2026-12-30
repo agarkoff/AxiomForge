@@ -91,15 +91,59 @@ mod platform {
         }
     }
 }
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
 mod platform {
     use super::*;
     pub struct Job;
     impl Job {
         pub fn attach(_: &Child, _: usize) -> R<Self> {
-            Err("hard memory supervision currently requires Windows".into())
+            // The address-space cap is installed in the child via pre_exec.
+            Ok(Job)
         }
     }
+}
+#[cfg(all(not(windows), not(target_os = "linux")))]
+mod platform {
+    use super::*;
+    pub struct Job;
+    impl Job {
+        pub fn attach(_: &Child, _: usize) -> R<Self> {
+            Err("hard memory supervision currently requires Windows or Linux".into())
+        }
+    }
+}
+#[cfg(target_os = "linux")]
+fn configure_memory_limit(command: &mut Command, mb: usize) -> R<()> {
+    use std::os::unix::process::CommandExt;
+    #[repr(C)]
+    struct RLimit {
+        rlim_cur: u64,
+        rlim_max: u64,
+    }
+    unsafe extern "C" {
+        fn setrlimit(resource: i32, rlim: *const RLimit) -> i32;
+    }
+    const RLIMIT_AS: i32 = 9;
+    let bytes = mb
+        .checked_mul(1024 * 1024)
+        .ok_or("memory limit too large")? as u64;
+    unsafe {
+        command.pre_exec(move || {
+            let limit = RLimit {
+                rlim_cur: bytes,
+                rlim_max: bytes,
+            };
+            if setrlimit(RLIMIT_AS, &limit) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    Ok(())
+}
+#[cfg(not(target_os = "linux"))]
+fn configure_memory_limit(_command: &mut Command, _mb: usize) -> R<()> {
+    Ok(())
 }
 fn reader(
     mut stream: impl Read + Send + 'static,
@@ -148,6 +192,7 @@ pub fn supervise_capture(args: &[String], limits: &Limits) -> R<Captured> {
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x08000000); // CREATE_NO_WINDOW
     }
+    configure_memory_limit(&mut command, limits.memory_mb)?;
     let mut child = command.spawn().map_err(|e| e.to_string())?;
     // The worker waits on stdin until the OS cap is installed.
     let job = match platform::Job::attach(&child, limits.memory_mb) {

@@ -1,0 +1,145 @@
+name: axiom-deposits
+
+x-app: &app
+  build:
+    context: ../..
+    dockerfile: prototype/deposits/Dockerfile
+  image: axiomforge-deposits:local
+  restart: unless-stopped
+
+x-app-env: &app-env
+  DATABASE_URL: postgresql://deposit:deposit@postgres:5432/deposits
+  KAFKA_BOOTSTRAP: kafka:9092
+  KAFKA_TOPIC: deposit.events
+  CORE_BIN: /app/deposit_core
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: deposit
+      POSTGRES_PASSWORD: deposit
+      POSTGRES_DB: deposits
+    ports:
+      - "25432:5432"
+    volumes:
+      - ./schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U deposit -d deposits"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+
+  kafka:
+    image: apache/kafka:3.7.0
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+    ports:
+      - "29092:9092"
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list >/dev/null 2>&1",
+        ]
+      interval: 5s
+      timeout: 10s
+      retries: 30
+      start_period: 15s
+
+  api1:
+    <<: *app
+    command: ["api"]
+    environment:
+      <<: *app-env
+      REPLICA_ID: api1
+    ports:
+      - "28081:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      kafka:
+        condition: service_started
+
+  api2:
+    <<: *app
+    command: ["api"]
+    environment:
+      <<: *app-env
+      REPLICA_ID: api2
+    ports:
+      - "28082:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      kafka:
+        condition: service_started
+
+  api3:
+    <<: *app
+    command: ["api"]
+    environment:
+      <<: *app-env
+      REPLICA_ID: api3
+    ports:
+      - "28083:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      kafka:
+        condition: service_started
+
+  effect-publisher:
+    <<: *app
+    command: ["publisher"]
+    environment:
+      <<: *app-env
+    depends_on:
+      postgres:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+
+  effect-consumer:
+    <<: *app
+    command: ["consumer"]
+    environment:
+      <<: *app-env
+      CONSUMER_GROUP: deposit-projection
+    depends_on:
+      postgres:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+
+  loadtest:
+    profiles: ["tools"]
+    build:
+      context: ../..
+      dockerfile: prototype/deposits/Dockerfile.loadtest
+    image: axiomforge-deposits-loadtest:local
+    command: ["python", "loadtest.py"]
+    environment:
+      KAFKA_BOOTSTRAP: kafka:9092
+      KAFKA_TOPIC: deposit.events
+      API_URLS: http://api1:8080,http://api2:8080,http://api3:8080
+      PYTHONUNBUFFERED: "1"
+    restart: "no"
+    depends_on:
+      - api1
+      - api2
+      - api3
+      - effect-publisher
+      - effect-consumer

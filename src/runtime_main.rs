@@ -1,9 +1,11 @@
 // Runtime linked into native Axiom programs. Compiled together with a small
 // generated wrapper by rustc; native functions are emitted separately by
 // Cranelift and linked from an object file.
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
+use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const BASE: u64 = 1_000_000_000;
 const MAX_LIMBS: usize = 2192;
@@ -878,6 +880,245 @@ pub extern "C" fn axiom_write_file(path: u64, content: u64) -> u64 {
     }
     0
 }
+fn monotonic_epoch() -> Instant {
+    static EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    *EPOCH.get_or_init(Instant::now)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_now_ms(_unused: u64) -> u64 {
+    let elapsed = monotonic_epoch().elapsed().as_millis();
+    encode_big(Big::from_i128(elapsed as i128))
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_sleep_ms(value: u64) -> u64 {
+    let duration = decode(value);
+    if duration.neg {
+        fault("sleep_ms duration must be non-negative");
+    }
+    let Some(ms) = duration.to_small() else {
+        fault("sleep_ms duration is too large");
+    };
+    if ms < 0 {
+        fault("sleep_ms duration must be non-negative");
+    }
+    std::thread::sleep(Duration::from_millis(ms as u64));
+    0
+}
+thread_local! {
+    static RANDOM_STATE: Cell<u64> = const { Cell::new(0) };
+}
+fn random_seed() -> u64 {
+    if let Ok(text) = std::env::var("AXIOM_RANDOM_SEED")
+        && let Ok(seed) = text.trim().parse::<u64>()
+        && seed != 0
+    {
+        return seed;
+    }
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos() as u64)
+        .unwrap_or(0);
+    let seed = nanos ^ ((std::process::id() as u64) << 32);
+    if seed == 0 { 0x9e3779b97f4a7c15 } else { seed }
+}
+fn random_next_u64() -> u64 {
+    RANDOM_STATE.with(|cell| {
+        let mut state = cell.get();
+        if state == 0 {
+            state = random_seed();
+        }
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        cell.set(state);
+        state.wrapping_mul(0x2545_f491_4f6c_dd1d)
+    })
+}
+fn random_big_below(bound: &Big) -> Big {
+    let limbs = bound.limbs.len();
+    let top = bound.limbs[limbs - 1];
+    loop {
+        let mut candidate = Big {
+            neg: false,
+            limbs: vec![0; limbs],
+        };
+        for limb in candidate.limbs.iter_mut().take(limbs - 1) {
+            *limb = (random_next_u64() % BASE) as u32;
+        }
+        candidate.limbs[limbs - 1] = (random_next_u64() % (top as u64 + 1)) as u32;
+        candidate.normalize();
+        if candidate.cmp(bound) == Ordering::Less {
+            return candidate;
+        }
+    }
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_random_bounded(value: u64) -> u64 {
+    let bound = decode(value);
+    if bound.neg || bound.limbs.is_empty() {
+        fault("random_bounded bound must be positive");
+    }
+    encode_big(random_big_below(&bound))
+}
+#[derive(Clone)]
+struct ScheduledEvent {
+    id: Big,
+    due: Big,
+    payload: String,
+}
+struct SchedulerRuntime {
+    next_handle: u64,
+    queues: BTreeMap<u64, Vec<ScheduledEvent>>,
+}
+thread_local! {
+    static SCHEDULERS: RefCell<SchedulerRuntime> = RefCell::new(SchedulerRuntime {
+        next_handle: 1,
+        queues: BTreeMap::new(),
+    });
+}
+fn scheduler_handle(value: u64) -> Option<u64> {
+    if !is_small(value) {
+        return None;
+    }
+    let handle = decode_small(value);
+    if handle > 0 { Some(handle as u64) } else { None }
+}
+fn scheduler_positive(value: u64, message: &str) -> Big {
+    let id = decode(value);
+    if id.neg || id.limbs.is_empty() {
+        fault(message);
+    }
+    id
+}
+fn scheduler_nonnegative(value: u64, message: &str) -> Big {
+    let time = decode(value);
+    if time.neg {
+        fault(message);
+    }
+    time
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_scheduler_new(_unused: u64) -> u64 {
+    SCHEDULERS.with(|cell| {
+        let mut state = cell.borrow_mut();
+        let handle = state.next_handle;
+        state.next_handle += 1;
+        state.queues.insert(handle, Vec::new());
+        encode_small(handle as i64)
+    })
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_scheduler_schedule(
+    handle: u64,
+    event_id: u64,
+    due_ms: u64,
+    payload: u64,
+) -> u64 {
+    let Some(handle) = scheduler_handle(handle) else {
+        return bool_value(false);
+    };
+    let event_id = scheduler_positive(event_id, "scheduler event id must be positive");
+    let due = scheduler_nonnegative(due_ms, "scheduler due time must be non-negative");
+    let payload = text_ref(payload).to_string();
+    let inserted = SCHEDULERS.with(|cell| {
+        let mut state = cell.borrow_mut();
+        let Some(queue) = state.queues.get_mut(&handle) else {
+            return false;
+        };
+        if queue
+            .iter()
+            .any(|event| event.id.cmp(&event_id) == Ordering::Equal)
+        {
+            return false;
+        }
+        queue.push(ScheduledEvent {
+            id: event_id,
+            due,
+            payload,
+        });
+        true
+    });
+    bool_value(inserted)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_scheduler_cancel(handle: u64, event_id: u64) -> u64 {
+    let Some(handle) = scheduler_handle(handle) else {
+        return bool_value(false);
+    };
+    let event_id = scheduler_positive(event_id, "scheduler event id must be positive");
+    let removed = SCHEDULERS.with(|cell| {
+        let mut state = cell.borrow_mut();
+        let Some(queue) = state.queues.get_mut(&handle) else {
+            return false;
+        };
+        if let Some(position) = queue
+            .iter()
+            .position(|event| event.id.cmp(&event_id) == Ordering::Equal)
+        {
+            queue.remove(position);
+            true
+        } else {
+            false
+        }
+    });
+    bool_value(removed)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_scheduler_next_due(handle: u64, now_ms: u64) -> u64 {
+    let Some(handle) = scheduler_handle(handle) else {
+        return axiom_make_none(0);
+    };
+    let now = scheduler_nonnegative(now_ms, "scheduler now must be non-negative");
+    let next_id = SCHEDULERS.with(|cell| {
+        let state = cell.borrow();
+        let Some(queue) = state.queues.get(&handle) else {
+            return None;
+        };
+        let mut best: Option<&ScheduledEvent> = None;
+        for event in queue {
+            if event.due.cmp(&now) == Ordering::Greater {
+                continue;
+            }
+            let replace = match best {
+                None => true,
+                Some(current) => match event.due.cmp(&current.due) {
+                    Ordering::Less => true,
+                    Ordering::Equal => event.id.cmp(&current.id) == Ordering::Less,
+                    Ordering::Greater => false,
+                },
+            };
+            if replace {
+                best = Some(event);
+            }
+        }
+        best.map(|event| event.id.clone())
+    });
+    match next_id {
+        Some(id) => axiom_make_some(encode_big(id)),
+        None => axiom_make_none(0),
+    }
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_scheduler_take(handle: u64, event_id: u64) -> u64 {
+    let Some(handle) = scheduler_handle(handle) else {
+        return axiom_make_none(0);
+    };
+    let event_id = scheduler_positive(event_id, "scheduler event id must be positive");
+    let payload = SCHEDULERS.with(|cell| {
+        let mut state = cell.borrow_mut();
+        let Some(queue) = state.queues.get_mut(&handle) else {
+            return None;
+        };
+        let position = queue
+            .iter()
+            .position(|event| event.id.cmp(&event_id) == Ordering::Equal)?;
+        Some(queue.remove(position).payload)
+    });
+    match payload {
+        Some(payload) => axiom_make_some(make_text(payload)),
+        None => axiom_make_none(0),
+    }
+}
 #[unsafe(no_mangle)]
 pub extern "C" fn axiom_array_slice(ptr: u64, lo: u64, hi: u64) -> u64 {
     let arr = array_ref(ptr);
@@ -913,7 +1154,9 @@ struct AxiomDesc {
     a: u32,
     b: u32,
     fields: &'static [u32],
+    field_names: &'static [&'static str],
     variants: &'static [&'static [u32]],
+    variant_names: &'static [&'static str],
 }
 
 fn desc_of(id: u32) -> &'static AxiomDesc {
@@ -1206,6 +1449,491 @@ fn parse_array_bool(text: &str) -> Result<u64, (i32, String)> {
         }
     }
     Ok(make_array(values))
+}
+
+#[derive(Clone, Debug)]
+enum JVal {
+    Null,
+    Bool(bool),
+    Num(String),
+    Str(String),
+    Arr(Vec<JVal>),
+    Obj(Vec<(String, JVal)>),
+}
+
+struct JParser {
+    chars: Vec<char>,
+    pos: usize,
+}
+
+impl JParser {
+    fn new(text: &str) -> Self {
+        Self {
+            chars: text.chars().collect(),
+            pos: 0,
+        }
+    }
+    fn peek(&self) -> Option<char> {
+        self.chars.get(self.pos).copied()
+    }
+    fn bump(&mut self) -> Option<char> {
+        let ch = self.peek();
+        if ch.is_some() {
+            self.pos += 1;
+        }
+        ch
+    }
+    fn skip_ws(&mut self) {
+        while matches!(self.peek(), Some(' ' | '\n' | '\r' | '\t')) {
+            self.pos += 1;
+        }
+    }
+    fn parse(mut self) -> Result<JVal, String> {
+        self.skip_ws();
+        let value = self.value()?;
+        self.skip_ws();
+        if self.pos != self.chars.len() {
+            return Err("trailing characters after JSON value".into());
+        }
+        Ok(value)
+    }
+    fn value(&mut self) -> Result<JVal, String> {
+        self.skip_ws();
+        match self.peek() {
+            Some('n') => {
+                self.keyword("null")?;
+                Ok(JVal::Null)
+            }
+            Some('t') => {
+                self.keyword("true")?;
+                Ok(JVal::Bool(true))
+            }
+            Some('f') => {
+                self.keyword("false")?;
+                Ok(JVal::Bool(false))
+            }
+            Some('"') => Ok(JVal::Str(self.string()?)),
+            Some('[') => {
+                self.pos += 1;
+                let mut items = vec![];
+                self.skip_ws();
+                if self.peek() == Some(']') {
+                    self.pos += 1;
+                    return Ok(JVal::Arr(items));
+                }
+                loop {
+                    items.push(self.value()?);
+                    self.skip_ws();
+                    match self.bump() {
+                        Some(',') => continue,
+                        Some(']') => break,
+                        _ => return Err("expected ',' or ']' in array".into()),
+                    }
+                }
+                Ok(JVal::Arr(items))
+            }
+            Some('{') => {
+                self.pos += 1;
+                let mut fields = vec![];
+                self.skip_ws();
+                if self.peek() == Some('}') {
+                    self.pos += 1;
+                    return Ok(JVal::Obj(fields));
+                }
+                loop {
+                    self.skip_ws();
+                    let key = self.string()?;
+                    self.skip_ws();
+                    if self.bump() != Some(':') {
+                        return Err("expected ':' in object".into());
+                    }
+                    let value = self.value()?;
+                    fields.push((key, value));
+                    self.skip_ws();
+                    match self.bump() {
+                        Some(',') => continue,
+                        Some('}') => break,
+                        _ => return Err("expected ',' or '}' in object".into()),
+                    }
+                }
+                Ok(JVal::Obj(fields))
+            }
+            Some('-' | '0'..='9') => {
+                let mut text = String::new();
+                if self.peek() == Some('-') {
+                    text.push(self.bump().unwrap_or('-'));
+                }
+                while let Some(ch) = self.peek() {
+                    if ch.is_ascii_digit() {
+                        text.push(ch);
+                        self.pos += 1;
+                    } else if matches!(ch, '.' | 'e' | 'E' | '+' | '-') {
+                        return Err("only integer JSON numbers are supported".into());
+                    } else {
+                        break;
+                    }
+                }
+                if text.is_empty() || text == "-" {
+                    return Err("invalid JSON number".into());
+                }
+                Ok(JVal::Num(text))
+            }
+            _ => Err(format!("unexpected JSON token at {}", self.pos)),
+        }
+    }
+    fn keyword(&mut self, word: &str) -> Result<(), String> {
+        for expected in word.chars() {
+            if self.bump() != Some(expected) {
+                return Err(format!("expected {word}"));
+            }
+        }
+        Ok(())
+    }
+    fn string(&mut self) -> Result<String, String> {
+        if self.bump() != Some('"') {
+            return Err("expected string".into());
+        }
+        let mut out = String::new();
+        loop {
+            let ch = self.bump().ok_or("unterminated string")?;
+            match ch {
+                '"' => return Ok(out),
+                '\\' => {
+                    let esc = self.bump().ok_or("unterminated escape")?;
+                    match esc {
+                        '"' => out.push('"'),
+                        '\\' => out.push('\\'),
+                        '/' => out.push('/'),
+                        'b' => out.push('\u{8}'),
+                        'f' => out.push('\u{c}'),
+                        'n' => out.push('\n'),
+                        'r' => out.push('\r'),
+                        't' => out.push('\t'),
+                        'u' => {
+                            let mut code = 0u32;
+                            for _ in 0..4 {
+                                let digit = self.bump().ok_or("short unicode escape")?;
+                                let value = digit.to_digit(16).ok_or("bad unicode escape")?;
+                                code = code * 16 + value;
+                            }
+                            let ch = char::from_u32(code).ok_or("invalid unicode scalar")?;
+                            out.push(ch);
+                        }
+                        _ => return Err("unknown JSON escape".into()),
+                    }
+                }
+                ch => out.push(ch),
+            }
+        }
+    }
+}
+
+fn json_escape(text: &str) -> String {
+    let mut out = String::new();
+    for ch in text.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{8}' => out.push_str("\\b"),
+            '\u{c}' => out.push_str("\\f"),
+            ch if (ch as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", ch as u32)),
+            ch => out.push(ch),
+        }
+    }
+    out
+}
+
+fn json_stringify(value: &JVal) -> String {
+    match value {
+        JVal::Null => "null".into(),
+        JVal::Bool(true) => "true".into(),
+        JVal::Bool(false) => "false".into(),
+        JVal::Num(text) => text.clone(),
+        JVal::Str(text) => format!("\"{}\"", json_escape(text)),
+        JVal::Arr(items) => {
+            let inner = items
+                .iter()
+                .map(json_stringify)
+                .collect::<Vec<_>>()
+                .join(",");
+            format!("[{inner}]")
+        }
+        JVal::Obj(fields) => {
+            let inner = fields
+                .iter()
+                .map(|(key, value)| format!("\"{}\":{}", json_escape(key), json_stringify(value)))
+                .collect::<Vec<_>>()
+                .join(",");
+            format!("{{{inner}}}")
+        }
+    }
+}
+
+fn value_to_json(desc_id: u32, value: u64) -> JVal {
+    let d = desc_of(desc_id);
+    match d.kind {
+        0 => JVal::Bool(value != 0),
+        1 => JVal::Num(int_text(value)),
+        2 => JVal::Str(text_ref(value).to_string()),
+        3 => {
+            let arr = array_ref(value);
+            let mut items = Vec::with_capacity(arr.len as usize);
+            for i in 0..arr.len as usize {
+                let elem = unsafe { *arr.data.add(i) };
+                items.push(value_to_json(d.a, elem));
+            }
+            JVal::Arr(items)
+        }
+        4 => {
+            if value == 0 {
+                fault("invalid record value");
+            }
+            let src = value as *const u64;
+            let mut fields = Vec::with_capacity(d.fields.len());
+            for (i, &field_desc) in d.fields.iter().enumerate() {
+                let name = d
+                    .field_names
+                    .get(i)
+                    .copied()
+                    .unwrap_or_else(|| fault("missing record field name"));
+                let field_value = unsafe { *src.add(i) };
+                fields.push((name.to_string(), value_to_json(field_desc, field_value)));
+            }
+            JVal::Obj(fields)
+        }
+        5 => {
+            if value == 0 {
+                fault("invalid enum value");
+            }
+            let src = value as *const u64;
+            let tag = unsafe { *src } as usize;
+            let variant = d
+                .variants
+                .get(tag)
+                .copied()
+                .unwrap_or_else(|| fault("invalid enum tag"));
+            let name = d
+                .variant_names
+                .get(tag)
+                .copied()
+                .unwrap_or_else(|| fault("missing enum variant name"));
+            let mut payload = Vec::with_capacity(variant.len());
+            for (i, &payload_desc) in variant.iter().enumerate() {
+                let item = unsafe { *src.add(1 + i) };
+                payload.push(value_to_json(payload_desc, item));
+            }
+            JVal::Obj(vec![(name.to_string(), JVal::Arr(payload))])
+        }
+        6 => {
+            if value == 0 {
+                fault("invalid option value");
+            }
+            let src = value as *const u64;
+            let tag = unsafe { *src };
+            if tag == 0 {
+                JVal::Null
+            } else {
+                value_to_json(d.a, unsafe { *src.add(1) })
+            }
+        }
+        7 => {
+            if value == 0 {
+                fault("invalid result value");
+            }
+            let src = value as *const u64;
+            let tag = unsafe { *src };
+            let (key, inner) = if tag == 0 {
+                ("Ok", d.a)
+            } else {
+                ("Err", d.b)
+            };
+            JVal::Obj(vec![(
+                key.to_string(),
+                value_to_json(inner, unsafe { *src.add(1) }),
+            )])
+        }
+        _ => fault("invalid type descriptor kind"),
+    }
+}
+
+fn json_to_value(desc_id: u32, value: &JVal) -> u64 {
+    let d = desc_of(desc_id);
+    match d.kind {
+        0 => match value {
+            JVal::Bool(true) => 1,
+            JVal::Bool(false) => 0,
+            _ => fault("external effect expected Bool"),
+        },
+        1 => match value {
+            JVal::Num(text) | JVal::Str(text) => {
+                let parsed = Big::parse(text).unwrap_or_else(|_| fault("invalid integer from effect"));
+                encode_big(parsed)
+            }
+            _ => fault("external effect expected Integer"),
+        },
+        2 => match value {
+            JVal::Str(text) => make_text(text.clone()),
+            _ => fault("external effect expected Text"),
+        },
+        3 => match value {
+            JVal::Arr(items) => {
+                let mut values = Vec::with_capacity(items.len());
+                for item in items {
+                    values.push(json_to_value(d.a, item));
+                }
+                alloc_array_values(values)
+            }
+            _ => fault("external effect expected Array"),
+        },
+        4 => match value {
+            JVal::Obj(fields) => {
+                let dst = alloc_raw_words(d.fields.len());
+                for (i, (&field_desc, name)) in
+                    d.fields.iter().zip(d.field_names.iter()).enumerate()
+                {
+                    let field = fields
+                        .iter()
+                        .find(|(key, _)| key.as_str() == *name)
+                        .map(|(_, value)| value)
+                        .unwrap_or_else(|| fault("external effect record is missing a field"));
+                    let decoded = json_to_value(field_desc, field);
+                    unsafe {
+                        *dst.add(i) = decoded;
+                    }
+                }
+                dst as u64
+            }
+            _ => fault("external effect expected Record object"),
+        },
+        5 => match value {
+            JVal::Obj(fields) if fields.len() == 1 => {
+                let (variant_name, payload) = &fields[0];
+                let tag = d
+                    .variant_names
+                    .iter()
+                    .position(|name| *name == variant_name.as_str())
+                    .unwrap_or_else(|| fault("external effect returned unknown enum variant"));
+                let variant = d.variants.get(tag).copied().unwrap_or_else(|| fault("bad variant"));
+                let JVal::Arr(items) = payload else {
+                    fault("external effect enum payload must be an array");
+                };
+                if items.len() != variant.len() {
+                    fault("external effect enum payload arity mismatch");
+                }
+                let max_len = d.variants.iter().map(|v| v.len()).max().unwrap_or(0);
+                let dst = alloc_raw_words(1 + max_len);
+                unsafe {
+                    *dst = tag as u64;
+                }
+                for (i, (&payload_desc, item)) in variant.iter().zip(items.iter()).enumerate() {
+                    let decoded = json_to_value(payload_desc, item);
+                    unsafe {
+                        *dst.add(1 + i) = decoded;
+                    }
+                }
+                dst as u64
+            }
+            _ => fault("external effect expected Enum object"),
+        },
+        6 => match value {
+            JVal::Null => make_tagged(0, 0),
+            other => make_tagged(1, json_to_value(d.a, other)),
+        },
+        7 => match value {
+            JVal::Obj(fields) if fields.len() == 1 => {
+                let (key, payload) = &fields[0];
+                match key.as_str() {
+                    "Ok" => make_tagged(0, json_to_value(d.a, payload)),
+                    "Err" => make_tagged(1, json_to_value(d.b, payload)),
+                    _ => fault("external effect Result must contain Ok or Err"),
+                }
+            }
+            _ => fault("external effect expected Result object"),
+        },
+        _ => fault("invalid type descriptor kind"),
+    }
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn axiom_ext_call(
+    op: u64,
+    count: u64,
+    d0: u64,
+    v0: u64,
+    d1: u64,
+    v1: u64,
+    d2: u64,
+    v2: u64,
+    d3: u64,
+    v3: u64,
+    d4: u64,
+    v4: u64,
+    d5: u64,
+    v5: u64,
+    d6: u64,
+    v6: u64,
+    d7: u64,
+    v7: u64,
+    res_desc: u64,
+) -> u64 {
+    let n = count as usize;
+    if n > 8 {
+        fault("too many external effect arguments");
+    }
+    let pairs = [(d0, v0), (d1, v1), (d2, v2), (d3, v3), (d4, v4), (d5, v5), (d6, v6), (d7, v7)];
+    let mut args = Vec::with_capacity(n);
+    for &(desc, val) in pairs.iter().take(n) {
+        args.push(value_to_json(desc as u32, val));
+    }
+    let op_name = text_ref(op).to_string();
+    let request = JVal::Obj(vec![
+        ("op".into(), JVal::Str(op_name.clone())),
+        ("args".into(), JVal::Arr(args)),
+    ]);
+    let mut line = json_stringify(&request);
+    line.push('\n');
+    let host = std::env::var("AXIOM_EFFECT_HOST")
+        .unwrap_or_else(|_| fault("AXIOM_EFFECT_HOST is not configured"));
+    let mut stream = std::net::TcpStream::connect(&host)
+        .unwrap_or_else(|error| fault(&format!("external effect host {host} unavailable: {error}")));
+    stream
+        .write_all(line.as_bytes())
+        .and_then(|_| stream.flush())
+        .unwrap_or_else(|error| fault(&format!("external effect send failed: {error}")));
+    let mut reader = std::io::BufReader::new(stream);
+    let mut response = String::new();
+    reader
+        .read_line(&mut response)
+        .unwrap_or_else(|error| fault(&format!("external effect receive failed: {error}")));
+    if response.is_empty() {
+        fault("external effect host closed connection");
+    }
+    let parsed = JParser::new(&response)
+        .parse()
+        .unwrap_or_else(|error| fault(&format!("invalid external effect response: {error}")));
+    let JVal::Obj(fields) = parsed else {
+        fault("external effect response must be an object");
+    };
+    if let Some(error_value) = fields.iter().find(|(key, _)| key == "error").map(|(_, value)| value) {
+        let message = match error_value {
+            JVal::Str(text) => text.clone(),
+            other => json_stringify(other),
+        };
+        fault(&format!("external effect {op_name} failed: {message}"));
+    }
+    let ok = fields
+        .iter()
+        .find(|(key, _)| key == "ok")
+        .map(|(_, value)| value)
+        .unwrap_or_else(|| fault("external effect response has no ok field"));
+    if res_desc == 0 {
+        return 0;
+    }
+    json_to_value(res_desc as u32, ok)
 }
 
 unsafe extern "C" {

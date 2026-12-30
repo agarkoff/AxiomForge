@@ -1,0 +1,232 @@
+# Прототип депозитов на AxiomForge: предметная программа без блокировок и outbox
+
+Главный принцип: **в программе на AxiomForge нет ни версий, ни оптимистичных
+блокировок, ни `expected_version`, ни конфликтов, ни outbox, ни повторов, ни
+Kafka.** Прикладной код описывает только предметную область:
+
+- состояние депозита и его инварианты;
+- команды (`TopUp`, `Withdraw`, `Close`);
+- переход `apply(deposit, command)`;
+- наблюдаемый бизнес-эффект (`Effect::Opened/ToppedUp/Withdrawn/Closed`).
+
+Всё, что относится к конкурентности и доставке, — ответственность платформы:
+сериализация команд, атомарная запись состояния и эффекта, идемпотентность
+повторных запросов, надёжная доставка эффектов во внешнюю систему, дедупликация
+повторных доставок и проекция. В прототипе платформа использует транзакции
+PostgreSQL (блокировку строки депозита на время команды), платформенный
+транзакционный журнал эффектов (outbox-паттерн спрятан внутри рантайма) и
+реальный Kafka. Программа об этих механизмах не знает.
+
+## Программа `core.ax`
+
+```text
+record Deposit {
+    owner: Integer,
+    balance: Integer,
+    status: Integer,
+    invariant owner >= 0
+    invariant balance >= 0
+    invariant status == 0 or status == 1
+    invariant status == 0 or balance == 0
+}
+
+enum Command { TopUp(Integer), Withdraw(Integer), Close }
+
+enum Effect {
+    Opened(Integer),
+    ToppedUp(Integer),
+    Withdrawn(Integer),
+    Closed(Integer)
+}
+
+enum Outcome {
+    Applied(Deposit, Effect),
+    Rejected(Integer)
+}
+```
+
+`open` создаёт активный депозит и объявляет эффект `Opened`. `apply` — тотальный
+переход домена:
+
+- при активном депозите и положительной сумме пополнение увеличивает баланс и
+  объявляет `ToppedUp(amount)`;
+- списание при достаточном балансе уменьшает баланс и объявляет
+  `Withdrawn(amount)`, иначе возвращает доменный отказ `Rejected(2)`;
+- закрытие обнуляет баланс, переводит депозит в закрытое состояние и объявляет
+  `Closed(старый_баланс)`;
+- после закрытия операции отклоняются (`Rejected(1)`), неположительная сумма —
+  `Rejected(3)`.
+
+Контракты `ensure match result { ... }` доказываются Z3 для всех допустимых
+значений: успешный переход сохраняет владельца, неотрицательность баланса и
+точное изменение баланса, а также связывает эффект с командой. `check` печатает:
+
+```text
+Deposit: verified record invariant
+open: verified proc
+apply: verified proc
+main: verified proc
+```
+
+Скомпилированный бинарник `deposit_core` — нативный Linux ELF, собранный из
+проверенного снимка исходника. Его протокол:
+
+```text
+deposit_core <kind> <owner> <balance> <status> <amount>
+```
+
+где `kind`: `0=open`, `1=topup`, `2=withdraw`, `3=close`;
+`status`: `0=active`, `1=closed`. Ответ:
+
+```text
+APPLIED <balance> <status> <effect_kind> <effect_amount>
+REJECTED <reason_code>
+```
+
+В протоколе нет версии, `expected_version`, `CONFLICT`, идентификатора outbox
+или адреса Kafka. Платформа сама решает, что делать с объявленным `Effect`.
+
+## Что делает платформа
+
+Платформенный рантайм — нативный Rust-бинарник `deposit-platform`
+(`prototype/deposits/platform-rs`), один и тот же для трёх ролей:
+`deposit-platform api`, `deposit-platform publisher`, `deposit-platform consumer`.
+В serving-path Python не используется; образ рантайма — `debian:bookworm-slim`
+без интерпретатора Python.
+
+| Компонент | Ответственность |
+| --- | --- |
+| `platform-rs/src/adapter.rs` (`api`) | HTTP, PostgreSQL, сериализация команд депозита через транзакцию и `SELECT ... FOR UPDATE`, идемпотентность по `op_id`, атомарная запись состояния и объявленного `Effect` в платформенный журнал `pending_effects` |
+| `platform-rs/src/publisher.rs` (`publisher`) | доставка `pending_effects` в Kafka at-least-once; падение между отправкой и пометкой `SENT` даёт дубликат, а не потерю |
+| `platform-rs/src/consumer.rs` (`consumer`) | Kafka consumer group, дедупликация по платформенному `event_id`, проекция `projected_deposits` |
+| `platform-rs/src/common.rs` | общие настройки, вызов проверенного `deposit_core`, конверт события, ожидание таблиц и создание topic |
+| `loadtest.py` | независимый конкурентный тест-харнесс (пока на Python; вне serving-path) |
+
+Платформенные детали, которых нет в программе:
+
+- `deposits.event_seq` — приватный счётчик платформы для упорядочивания событий
+  одного депозита; он не используется как optimistic-lock токен и не входит в
+  ответы API о состоянии депозита;
+- `operations` — идемпотентность повторных HTTP-запросов по `op_id`;
+- `pending_effects` — транзакционный журнал эффектов (внутри платформы это
+  outbox-паттерн);
+- `processed_events` и `projected_deposits` — дедупликация и проекция
+  потребителя.
+
+Клиентский API тоже не содержит версий и оптимистичных блокировок:
+
+```text
+POST /deposits                    {"owner": 7, "amount": 1000, "op_id": "open-1"}
+POST /deposits/{id}/ops           {"op_id": "op-1", "kind": "withdraw", "amount": 100}
+GET  /deposits/{id}
+GET  /deposits/{id}/events
+GET  /stats
+```
+
+Команда всегда применяется к актуальному состоянию депозита; конкурентные
+команды платформа выполняет последовательно. Повтор с тем же `op_id` возвращает
+сохранённый ответ и не применяет эффект второй раз.
+
+## Запуск в Docker
+
+Из корня репозитория:
+
+```powershell
+docker compose -f prototype\deposits\docker-compose.yml up -d --build
+```
+
+Поднимаются PostgreSQL (`localhost:25432`), Apache Kafka 3.7 KRaft
+(`localhost:29092`, topic `deposit.events`), три реплики API
+(`localhost:28081`, `28082`, `28083`), `effect-publisher` и `effect-consumer`.
+Первый build собирает компилятор AxiomForge в Linux-образе, проверяет `core.ax`
+через Z3, компилирует нативный `deposit_core` и собирает платформенный
+Rust-бинарник `deposit-platform`.
+
+Конкурентная проверка:
+
+```powershell
+docker compose -f prototype\deposits\docker-compose.yml --profile tools run --rm loadtest
+```
+
+`loadtest.py` не отправляет версий и не повторяет запросы на конфликтах:
+
+1. открывает депозит на 1000 и проверяет, что в состоянии и ответе нет полей
+   версии/блокировки;
+2. 24 одновременных списания по 10 — все применяются, баланс 760 (нет потерянных
+   обновлений);
+3. 60 параллельных пополнений/списаний — все применяются, баланс равен
+   сериализованной истории;
+4. 16 одновременных запросов с одним `op_id` — все получают один ответ, баланс
+   меняется ровно один раз;
+5. второй депозит на 150 и 20 одновременных списаний по 100 — ровно одно
+   успешно, 19 отклонены программой как `insufficient_funds`, баланс 50 (нет
+   двойного списания);
+6. закрытие депозита и отклонение операции после закрытия;
+7. все объявленные `Effect` доходят до Kafka, проекция совпадает с состоянием
+   (`projection_mismatches = 0`), последовательности событий непрерывны;
+8. поток событий независимо воспроизводится в то же конечное состояние;
+9. повторная публикация события в Kafka дедуплицируется: счётчик дубликатов
+   растёт, `processed_events` и проекция не меняются.
+
+Успешный прогон заканчивается `ALL CHECKS PASSED`.
+
+## Ручные запросы
+
+```powershell
+curl.exe -s -X POST http://localhost:28081/deposits `
+  -H "Content-Type: application/json" `
+  -d '{\"owner\":7,\"amount\":1000,\"op_id\":\"open-1\"}'
+
+curl.exe -s -X POST http://localhost:28082/deposits/1/ops `
+  -H "Content-Type: application/json" `
+  -d '{\"op_id\":\"withdraw-1\",\"kind\":\"withdraw\",\"amount\":100}'
+
+curl.exe -s http://localhost:28081/deposits/1
+curl.exe -s http://localhost:28081/deposits/1/events
+curl.exe -s http://localhost:28081/stats
+```
+
+Поля `/stats` о платформе: `effects_total`, `effects_pending`, `effects_sent`,
+`processed_events`, `consumer_deliveries`, `consumer_duplicates`,
+`projection_mismatches`, `sequence_effect_mismatches`,
+`contiguous_sequence_mismatches`.
+
+Остановить и очистить:
+
+```powershell
+docker compose -f prototype\deposits\docker-compose.yml down -v
+```
+
+## Проверка ядра на Windows (без Docker)
+
+```powershell
+cargo run -- check prototype\deposits\core.ax --z3 .tools\bin\z3.exe --no-synth
+cargo run -- compile prototype\deposits\core.ax --z3 .tools\bin\z3.exe --no-synth --out deposit_core.exe
+.\deposit_core.exe 0 7 0 0 1000
+.\deposit_core.exe 1 7 1000 0 250
+```
+
+## Изменения в компиляторе для Linux-сборки
+
+Чтобы проверять и компилировать программу внутри Docker, добавлены две
+платформенные ветки, не меняющие Windows-поведение:
+
+- `src/worker.rs` — на Linux ограничение памяти воркера ставится через
+  `setrlimit(RLIMIT_AS)` в дочернем процессе перед `exec`;
+- `src/codegen.rs` — на Linux рантайм линкуется как non-PIE ELF
+  (`relocation-model=static`).
+
+## Границы гарантий
+
+- Язык отвечает за инварианты домена, тотальный переход и корректность
+  объявленных эффектов; платформа — за сериализацию конкурентных команд,
+  атомарность «состояние + эффект», идемпотентность и доставку. В прототипе
+  платформа реализована как нативный Rust-рантайм поверх PostgreSQL/Kafka и
+  является доверенной базой.
+- Python остался только в независимом тест-харнессе `loadtest.py` (отдельный
+  образ `Dockerfile.loadtest`), не входит в serving-path и может быть перенесён
+  на Rust следующим шагом.
+- Один узел Kafka и PostgreSQL, эфемерные данные при `down -v`.
+- `loadtest` — демонстрационный, а не промышленный нагрузочный тест.
+- Проверка сертификатов Z3 и независимая проверка машинного кода, как и в
+  остальном AxiomForge, пока не входят в гарантии.
