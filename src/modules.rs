@@ -16,6 +16,8 @@ pub(super) struct SourceModule {
     pub name: String,
     pub path: String,
     pub source: String,
+    /// Byte/line/column span of the complete module source.
+    pub span: Span,
     /// Alias in the importing module -> index of the imported module.
     pub imports: Vec<(String, usize)>,
 }
@@ -29,8 +31,10 @@ pub(super) struct LoadedProgram {
 #[derive(Clone, Debug)]
 pub(super) struct ModuleMeta {
     pub name: String,
+    pub file: String,
     pub chain: String,
     pub prefix: String,
+    pub span: Span,
 }
 
 pub(super) struct LinkedProgram {
@@ -54,16 +58,39 @@ fn read_limited(path: &Path, limit: usize) -> R<String> {
     Ok(source)
 }
 
+fn locate_load_error(error: Diagnostic, module: &str, file: &str, fallback: Span) -> Diagnostic {
+    const DEFAULT_SPAN: Span = Span {
+        start: Position {
+            line: 1,
+            column: 1,
+            byte: 0,
+        },
+        end: Position {
+            line: 1,
+            column: 1,
+            byte: 0,
+        },
+    };
+    let mut error = error.coerce_kind(super::outcome::Kind::Module);
+    error.set_file_if_missing(file);
+    error.set_module_if_missing(module);
+    error.with_span(if fallback.is_empty() {
+        DEFAULT_SPAN
+    } else {
+        fallback
+    })
+}
+
 struct Loader {
     modules: Vec<SourceModule>,
     by_key: Map<String, usize>,
-    stack: Vec<(String, String, String)>,
+    stack: Vec<(String, String, String, Span)>,
     total: usize,
     limit: usize,
 }
 
 impl Loader {
-    fn visit(&mut self, path: &Path) -> R<usize> {
+    fn visit(&mut self, path: &Path, via: Option<(String, String, Span)>) -> R<usize> {
         budget::tick()?;
         let key = std::fs::canonicalize(path)
             .unwrap_or_else(|_| path.to_path_buf())
@@ -72,53 +99,75 @@ impl Loader {
         if let Some(&index) = self.by_key.get(&key) {
             return Ok(index);
         }
-        if let Some(position) = self.stack.iter().position(|(k, _, _)| k == &key) {
+        if let Some(position) = self.stack.iter().position(|(k, _, _, _)| k == &key) {
             let mut names: Vec<String> = self.stack[position..]
                 .iter()
-                .map(|(_, name, _)| name.clone())
+                .map(|(_, name, _, _)| name.clone())
                 .collect();
             names.push(self.stack[position].1.clone());
-            let (_, current_name, current_path) = self.stack.last().expect("stack current");
-            return Err(
-                Diagnostic::from(format!("import cycle: {}", names.join(" -> ")))
-                    .context(format!("{current_name} ({current_path})")),
-            );
+            let (_, current_name, current_path, current_span) =
+                self.stack.last().expect("stack current").clone();
+            let (attach_name, attach_path, attach_span) =
+                via.unwrap_or((current_name, current_path, current_span));
+            let error = Diagnostic::module(format!("import cycle: {}", names.join(" -> ")))
+                .context(format!("{attach_name} ({attach_path})"));
+            return Err(locate_load_error(
+                error,
+                &attach_name,
+                &attach_path,
+                attach_span,
+            ));
         }
         let stem = path
             .file_stem()
             .and_then(|s| s.to_str())
             .ok_or_else(|| {
-                Diagnostic::from(format!("invalid module file name {}", path.display()))
+                Diagnostic::module(format!("invalid module file name {}", path.display()))
             })?
             .to_string();
+        let display = path.to_string_lossy().to_string();
         if !ident(&stem) {
-            return Err(Diagnostic::from(format!(
+            let error = Diagnostic::module(format!(
                 "invalid module file name {stem}: module name must be an identifier"
             ))
-            .context(path.display().to_string()));
+            .context(display.clone());
+            let fallback = via.as_ref().map(|(_, _, span)| *span).unwrap_or_default();
+            return Err(locate_load_error(error, &stem, &display, fallback));
         }
-        let display = path.to_string_lossy().to_string();
         let remaining = self.limit.saturating_sub(self.total);
-        let source =
-            read_limited(path, remaining).map_err(|e| e.context(format!("{stem} ({display})")))?;
+        let source = read_limited(path, remaining).map_err(|e| {
+            let e = e.context(format!("{stem} ({display})"));
+            let fallback = via.as_ref().map(|(_, _, span)| *span).unwrap_or_default();
+            locate_load_error(e, &stem, &display, fallback)
+        })?;
         self.total += source.len();
-        let parsed = parse_module(&source).map_err(|e| e.context(format!("{stem} ({display})")))?;
+        let parsed = parse_module(&source).map_err(|e| {
+            let e = e.coerce_kind(super::outcome::Kind::Module);
+            let span = e.span().unwrap_or_else(|| source_full_span(&source));
+            let e = locate_load_error(e, &stem, &display, span);
+            e.context(format!("{stem} ({display})"))
+        })?;
+        let module_span = parsed.span;
         self.stack
-            .push((key.clone(), stem.clone(), display.clone()));
+            .push((key.clone(), stem.clone(), display.clone(), module_span));
         let parent = path.parent().unwrap_or_else(|| Path::new("."));
         let mut imports = Vec::new();
         for import in &parsed.imports {
             let target_path = parent.join(format!("{}.ax", import.name));
             if !target_path.is_file() {
                 self.stack.pop();
-                return Err(Diagnostic::from(format!(
+                let error = Diagnostic::module(format!(
                     "cannot import '{}': file not found: {}",
                     import.name,
                     target_path.display()
                 ))
-                .context(format!("{stem} ({display})")));
+                .context(format!("{stem} ({display})"));
+                return Err(locate_load_error(error, &stem, &display, import.loc.span));
             }
-            let target = match self.visit(&target_path) {
+            let target = match self.visit(
+                &target_path,
+                Some((stem.clone(), display.clone(), import.loc.span)),
+            ) {
                 Ok(target) => target,
                 Err(error) => {
                     self.stack.pop();
@@ -133,6 +182,7 @@ impl Loader {
             name: stem,
             path: display,
             source,
+            span: module_span,
             imports,
         });
         self.by_key.insert(key, index);
@@ -148,7 +198,7 @@ pub(super) fn load_program(root_path: &str, source_limit: usize) -> R<LoadedProg
         total: 0,
         limit: source_limit,
     };
-    let root = loader.visit(Path::new(root_path))?;
+    let root = loader.visit(Path::new(root_path), None)?;
     Ok(LoadedProgram {
         modules: loader.modules,
         root,
@@ -295,10 +345,12 @@ pub(super) fn decode_artifact(bytes: &[u8]) -> R<(LoadedProgram, String)> {
                 "source snapshot hash mismatch in verified artifact",
             ));
         }
+        let span = source_full_span(&source);
         modules.push(SourceModule {
             name,
             path,
             source,
+            span,
             imports,
         });
     }
@@ -323,6 +375,7 @@ pub(super) fn decode_artifact(bytes: &[u8]) -> R<(LoadedProgram, String)> {
 
 struct RawInfo {
     name: String,
+    file: String,
     chain: String,
     prefix: String,
     imports: Map<String, usize>,
@@ -337,7 +390,10 @@ struct RawInfo {
 }
 
 fn raw_error(raw: &RawInfo, message: impl Into<String>) -> Diagnostic {
-    Diagnostic::from(message.into()).context(format!("module {} ({})", raw.name, raw.chain))
+    let mut diagnostic =
+        Diagnostic::module(message).context(format!("module {} ({})", raw.name, raw.chain));
+    diagnostic = diagnostic.with_origin(raw.file.clone(), raw.name.clone());
+    diagnostic.with_span(raw.parsed.span)
 }
 
 fn mangle(prefix: &str, name: &str) -> String {
@@ -435,8 +491,12 @@ fn build_raws(program: &LoadedProgram) -> R<Vec<RawInfo>> {
     }
     let mut raws = Vec::with_capacity(program.modules.len());
     for (index, source) in program.modules.iter().enumerate() {
-        let parsed = parse_module(&source.source)
-            .map_err(|e| e.context(format!("{} ({})", source.name, chains[index])))?;
+        let parsed = parse_module(&source.source).map_err(|e| {
+            let e = e.coerce_kind(super::outcome::Kind::Module);
+            let span = e.span().unwrap_or(source.span);
+            let e = locate_load_error(e, &source.name, &source.path, span);
+            e.context(format!("{} ({})", source.name, chains[index]))
+        })?;
         let is_root = index == program.root;
         let prefix = if is_root {
             String::new()
@@ -501,6 +561,7 @@ fn build_raws(program: &LoadedProgram) -> R<Vec<RawInfo>> {
             .collect();
         raws.push(RawInfo {
             name: source.name.clone(),
+            file: source.path.clone(),
             chain: chains[index].clone(),
             prefix,
             imports,
@@ -1145,10 +1206,13 @@ pub(super) fn link_program(program: &LoadedProgram) -> R<LinkedProgram> {
                 .iter()
                 .map(|inv| translate_expr(inv, index, &raws, &const_exprs, &field_names))
                 .collect::<R<Vec<_>>>()?;
+            let mut loc = record.loc.clone();
+            loc.set_origin(&raw.file, &raw.name, &raw.chain);
             combined.records.push(RecordDecl {
                 name: raw.records[&record.name].clone(),
                 fields,
                 invariants,
+                loc,
             });
         }
         for decl in &raw.parsed.enums {
@@ -1160,9 +1224,12 @@ pub(super) fn link_program(program: &LoadedProgram) -> R<LinkedProgram> {
                     .collect::<R<Vec<_>>>()?;
                 variants.push((variant.clone(), payload));
             }
+            let mut loc = decl.loc.clone();
+            loc.set_origin(&raw.file, &raw.name, &raw.chain);
             combined.enums.push(EnumDecl {
                 name: raw.enums[&decl.name].clone(),
                 variants,
+                loc,
             });
         }
         for function in &raw.parsed.funs {
@@ -1186,6 +1253,8 @@ pub(super) fn link_program(program: &LoadedProgram) -> R<LinkedProgram> {
                 .as_ref()
                 .map(|x| translate_expr(x, index, &raws, &const_exprs, &locals))
                 .transpose()?;
+            let mut loc = function.loc.clone();
+            loc.set_origin(&raw.file, &raw.name, &raw.chain);
             combined.funs.push(Fun {
                 name: raw.funs[&function.name].clone(),
                 args,
@@ -1195,6 +1264,7 @@ pub(super) fn link_program(program: &LoadedProgram) -> R<LinkedProgram> {
                 decreases,
                 body,
                 entry: function.entry,
+                loc,
             });
         }
         for proc in &raw.parsed.procs {
@@ -1217,6 +1287,8 @@ pub(super) fn link_program(program: &LoadedProgram) -> R<LinkedProgram> {
                 .map(|x| translate_expr(x, index, &raws, &const_exprs, &locals))
                 .transpose()?;
             let body = translate_stmts(&proc.body, index, &raws, &const_exprs, &locals)?;
+            let mut loc = proc.loc.clone();
+            loc.set_origin(&raw.file, &raw.name, &raw.chain);
             combined.procs.push(Proc {
                 name: raw.procs[&proc.name].clone(),
                 args,
@@ -1230,6 +1302,7 @@ pub(super) fn link_program(program: &LoadedProgram) -> R<LinkedProgram> {
                 body,
                 entry: proc.entry,
                 external: proc.external,
+                loc,
             });
         }
     }
@@ -1244,6 +1317,17 @@ pub(super) fn link_program(program: &LoadedProgram) -> R<LinkedProgram> {
                 let expr = const_exprs[index]
                     .get(name)
                     .ok_or_else(|| raw_error(raw, format!("missing constant {name}")))?;
+                let loc = raw
+                    .parsed
+                    .consts
+                    .iter()
+                    .find(|c| c.name == *name)
+                    .map(|c| {
+                        let mut loc = c.loc.clone();
+                        loc.set_origin(&raw.file, &raw.name, &raw.chain);
+                        loc
+                    })
+                    .unwrap_or_default();
                 combined.funs.push(Fun {
                     name: format!("{}$const${name}", raw.prefix),
                     args: vec![],
@@ -1253,6 +1337,7 @@ pub(super) fn link_program(program: &LoadedProgram) -> R<LinkedProgram> {
                     decreases: None,
                     body: Some(expr.clone()),
                     entry: false,
+                    loc,
                 });
             }
         }
@@ -1262,8 +1347,10 @@ pub(super) fn link_program(program: &LoadedProgram) -> R<LinkedProgram> {
         .iter()
         .map(|raw| ModuleMeta {
             name: raw.name.clone(),
+            file: raw.file.clone(),
             chain: raw.chain.clone(),
             prefix: raw.prefix.clone(),
+            span: raw.parsed.span,
         })
         .collect();
     Ok(LinkedProgram {
@@ -1276,14 +1363,94 @@ pub(super) fn annotate_diagnostic(
     mut diagnostic: Diagnostic,
     modules: &[ModuleMeta],
 ) -> Diagnostic {
-    let text = format!("{} {}", diagnostic.message, diagnostic.context.join(" "));
+    let text = format!(
+        "{} {}",
+        diagnostic.message.as_ref(),
+        diagnostic.context_items().join(" ")
+    );
+    let mut matched = None;
     for meta in modules {
         if !meta.prefix.is_empty() && text.contains(&format!("{}${}", meta.prefix, "")) {
-            return diagnostic.context(format!("module {} ({})", meta.name, meta.chain));
+            matched = Some(meta);
+            break;
         }
     }
-    if let Some(root) = modules.iter().find(|meta| meta.prefix.is_empty()) {
+    if matched.is_none()
+        && let Some(file) = diagnostic.file()
+    {
+        matched = modules.iter().find(|meta| meta.file == file);
+    }
+    if let Some(meta) = matched {
+        diagnostic = diagnostic.context(format!("module {} ({})", meta.name, meta.chain));
+    } else if let Some(root) = modules.iter().find(|meta| meta.prefix.is_empty()) {
         diagnostic = diagnostic.context(format!("module {} ({})", root.name, root.chain));
+        matched = Some(root);
+    }
+    if let Some(meta) = matched {
+        diagnostic.set_file_if_missing(meta.file.clone());
+        diagnostic.set_module_if_missing(meta.name.clone());
+        if !diagnostic.has_span() {
+            diagnostic.set_span_if_missing(meta.span);
+        }
+    }
+    diagnostic
+}
+
+pub(super) fn annotate_root_error(mut diagnostic: Diagnostic, path: &str) -> Diagnostic {
+    if diagnostic.file().is_some() && diagnostic.module_name().is_some() && diagnostic.has_span() {
+        return diagnostic;
+    }
+    let module = Path::new(path)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("module");
+    diagnostic.set_file_if_missing(path);
+    diagnostic.set_module_if_missing(module);
+    if !diagnostic.has_span() {
+        let span = std::fs::read_to_string(path)
+            .map(|source| source_full_span(&source))
+            .unwrap_or(Span {
+                start: Position {
+                    line: 1,
+                    column: 1,
+                    byte: 0,
+                },
+                end: Position {
+                    line: 1,
+                    column: 1,
+                    byte: 0,
+                },
+            });
+        diagnostic.set_span_if_missing(span);
+    }
+    diagnostic
+}
+
+pub(super) fn annotate_program_error(
+    mut diagnostic: Diagnostic,
+    program: &LoadedProgram,
+) -> Diagnostic {
+    if diagnostic.file().is_some() && diagnostic.module_name().is_some() && diagnostic.has_span() {
+        return diagnostic;
+    }
+    let mut matched = program.modules.iter().find(|module| {
+        diagnostic
+            .context_items()
+            .iter()
+            .any(|c| c.starts_with(&format!("{} (", module.name)))
+    });
+    if matched.is_none() {
+        matched = program.modules.get(program.root);
+    }
+    if let Some(module) = matched {
+        diagnostic.set_file_if_missing(module.path.clone());
+        diagnostic.set_module_if_missing(module.name.clone());
+        if !diagnostic.has_span() {
+            diagnostic.set_span_if_missing(module.span);
+        }
+    }
+    if matches!(diagnostic.kind, super::outcome::Kind::InvalidInput) {
+        diagnostic.set_kind(super::outcome::Kind::Module);
     }
     diagnostic
 }

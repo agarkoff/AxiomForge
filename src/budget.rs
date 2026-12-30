@@ -37,6 +37,20 @@ pub struct Stats {
     pub nodes: usize,
     pub calls: usize,
     pub elapsed_ms: u128,
+    pub phase: String,
+}
+impl Stats {
+    pub fn json(&self) -> String {
+        format!(
+            "{{\"elapsed_ms\":{},\"candidates\":{},\"steps\":{},\"nodes\":{},\"calls\":{},\"phase\":{}}}",
+            self.elapsed_ms,
+            self.candidates,
+            self.steps,
+            self.nodes,
+            self.calls,
+            super::outcome::json_string(&self.phase)
+        )
+    }
 }
 struct State {
     limits: Limits,
@@ -129,6 +143,7 @@ pub fn stats() -> Stats {
         s.borrow().as_ref().map_or_else(Stats::default, |s| {
             let mut v = s.stats.clone();
             v.elapsed_ms = s.start.elapsed().as_millis();
+            v.phase = s.phase.clone();
             v
         })
     })
