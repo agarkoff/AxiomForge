@@ -4592,8 +4592,38 @@ fn is_fatal_verification_diag(diagnostic: &Diagnostic) -> bool {
     )
 }
 
-fn solve_one_obligation(prelude: &str, z3: &str, ob: &Check) -> R<()> {
+fn solve_one_obligation(
+    smt: &SmtBuilder,
+    prelude: &str,
+    z3: &str,
+    ob: &Check,
+    strict_proofs: bool,
+) -> R<()> {
     budget::tick()?;
+    if strict_proofs {
+        let variables = smt
+            .decls
+            .iter()
+            .filter_map(|(name, sort)| match sort.as_str() {
+                "Int" => Some((name.clone(), axiom::certificate::VarSort::Int)),
+                "Bool" => Some((name.clone(), axiom::certificate::VarSort::Bool)),
+                _ => None,
+            })
+            .collect();
+        let problem = axiom::certificate::Problem::new(
+            variables,
+            ob.assumptions.clone(),
+            ob.goal.clone(),
+        );
+        if let Err(error) = axiom::certificate::prove_and_verify(&problem) {
+            return Err(Diagnostic::new(
+                Kind::Unknown,
+                format!("strict proofs: {error} at {}", ob.label),
+            )
+            .with_obligation(ob.obligation.clone()));
+        }
+        return Ok(());
+    }
     let ms = budget::remaining_ms()?.clamp(100, 5000);
     let secs = ms.div_ceil(1000).max(1);
     let mut script = format!(
@@ -4679,7 +4709,12 @@ fn solve_one_obligation(prelude: &str, z3: &str, ob: &Check) -> R<()> {
     }
 }
 
-fn run_solver(smt: &SmtBuilder, z3: &str, all_errors: bool) -> Vec<Diagnostic> {
+fn run_solver(
+    smt: &SmtBuilder,
+    z3: &str,
+    all_errors: bool,
+    strict_proofs: bool,
+) -> Vec<Diagnostic> {
     let mut declarations = String::new();
     for (name, sort) in &smt.decls {
         declarations += &format!("(declare-const {name} {sort})\n");
@@ -4692,7 +4727,7 @@ fn run_solver(smt: &SmtBuilder, z3: &str, all_errors: bool) -> Vec<Diagnostic> {
     let prelude = format!("{}{extra_decls}{declarations}", smt.datatypes);
     let mut diagnostics = Vec::new();
     for ob in &smt.obligations {
-        if let Err(error) = solve_one_obligation(&prelude, z3, ob) {
+        if let Err(error) = solve_one_obligation(smt, &prelude, z3, ob, strict_proofs) {
             let fatal = is_fatal_verification_diag(&error);
             diagnostics.push(error);
             if !all_errors || fatal {
@@ -5347,14 +5382,19 @@ pub(super) fn verify_module(
     module: Module,
     z3: Option<&str>,
     all_errors: bool,
+    strict_proofs: bool,
 ) -> Result<(Module, Vec<String>, Vec<ProvenObligation>), Vec<Diagnostic>> {
-    let z3 = match z3 {
-        Some(z3) => z3,
-        None => {
-            return Err(vec![Diagnostic::new(
-                Kind::NotApplicable,
-                "SMT solver required for imperative modules; pass --z3 PATH",
-            )]);
+    let z3 = if strict_proofs {
+        z3.unwrap_or("")
+    } else {
+        match z3 {
+            Some(z3) => z3,
+            None => {
+                return Err(vec![Diagnostic::new(
+                    Kind::NotApplicable,
+                    "SMT solver required for imperative modules; pass --z3 PATH",
+                )]);
+            }
         }
     };
     let type_errors = typecheck_module_collect(&module, all_errors);
@@ -5451,7 +5491,7 @@ pub(super) fn verify_module(
             continue;
         }
         let mut record_ok = true;
-        for error in run_solver(&vc.smt, z3, all_errors) {
+        for error in run_solver(&vc.smt, z3, all_errors, strict_proofs) {
             let located = locate_verify(error, &rec.loc, &rec.name).context(rec.name.clone());
             if try_push_verify_diag(located, all_errors, &mut diagnostics) {
                 stopped = true;
@@ -5498,7 +5538,7 @@ pub(super) fn verify_module(
             continue;
         }
         let mut verified = true;
-        for error in run_solver(&vc.smt, z3, all_errors) {
+        for error in run_solver(&vc.smt, z3, all_errors, strict_proofs) {
             let located = locate_verify(error, &f.loc, &f.name).context(f.name.clone());
             if try_push_verify_diag(located, all_errors, &mut diagnostics) {
                 stopped = true;
@@ -5557,7 +5597,7 @@ pub(super) fn verify_module(
             continue;
         }
         let mut verified = true;
-        for error in run_solver(&vc.smt, z3, all_errors) {
+        for error in run_solver(&vc.smt, z3, all_errors, strict_proofs) {
             let located = locate_verify(error, &p.loc, &p.name).context(p.name.clone());
             if try_push_verify_diag(located, all_errors, &mut diagnostics) {
                 stopped = true;

@@ -36,11 +36,12 @@ pub(super) struct Options {
     pub(super) cache: Option<String>,
     pub(super) no_cache: bool,
     pub(super) refresh: bool,
+    pub(super) strict_proofs: bool,
 }
 
 impl Options {
     pub(super) fn parse(args: &[String]) -> R<Self> {
-        let usage = "axiom check|compile FILE [--z3 PATH] [--out PATH] [--release] [--time-ms N] [--memory-mb N] [--candidates N] [--steps N] [--nodes N] [--stats] [--format=text|json] [--all-errors] [--cache DIR] [--no-cache] [--refresh]";
+        let usage = "axiom check|compile FILE [--z3 PATH] [--out PATH] [--release] [--strict-proofs] [--time-ms N] [--memory-mb N] [--candidates N] [--steps N] [--nodes N] [--stats] [--format=text|json] [--all-errors] [--cache DIR] [--no-cache] [--refresh]";
         let mut a = args.iter();
         let command = match a.next().ok_or(usage)?.as_str() {
             "check" => Command::Check,
@@ -62,6 +63,7 @@ impl Options {
             cache: None,
             no_cache: false,
             refresh: false,
+            strict_proofs: false,
         };
         while let Some(k) = a.next() {
             match k.as_str() {
@@ -72,6 +74,7 @@ impl Options {
                 "--cache" => o.cache = Some(a.next().ok_or(usage)?.clone()),
                 "--no-cache" => o.no_cache = true,
                 "--refresh" => o.refresh = true,
+                "--strict-proofs" => o.strict_proofs = true,
                 "--z3" => o.z3 = Some(a.next().ok_or(usage)?.clone()),
                 "--out" => o.out = Some(a.next().ok_or(usage)?.clone()),
                 "--emit-verified" => o.emit_verified = Some(a.next().ok_or(usage)?.clone()),

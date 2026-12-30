@@ -16,7 +16,12 @@ fn run_normal(options: &Options) -> R<(Vec<String>, Option<String>)> {
         .map_err(|error| modules::annotate_program_error(error, &loaded))?;
     let metas = linked.modules;
     let (verified_module, lines, proven) =
-        imp::verify_module(linked.module, options.z3.as_deref(), false)
+        imp::verify_module(
+            linked.module,
+            options.z3.as_deref(),
+            false,
+            options.strict_proofs,
+        )
             .map_err(|mut errors| {
                 let error = errors.remove(0);
                 modules::annotate_diagnostic(error, &metas)
@@ -63,7 +68,12 @@ fn run_all_errors(options: &Options) -> Result<(Vec<String>, Option<String>), Ve
                 .collect::<Vec<_>>();
             errors.extend(type_errors);
             if errors.is_empty() {
-                match imp::verify_module(linked.module, options.z3.as_deref(), true) {
+                match imp::verify_module(
+                    linked.module,
+                    options.z3.as_deref(),
+                    true,
+                    options.strict_proofs,
+                ) {
                     Ok((verified_module, lines, proven)) => {
                         let marker = match &options.emit_verified {
                             Some(path) => {
