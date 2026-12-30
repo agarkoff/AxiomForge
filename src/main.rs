@@ -258,7 +258,15 @@ struct Module {
     imports: Vec<ImportDecl>,
     consts: Vec<ConstDecl>,
     aliases: Vec<(String, Ty)>,
+    services: Vec<ServiceDecl>,
     span: Span,
+}
+#[derive(Clone, Debug)]
+struct ServiceDecl {
+    name: String,
+    handler: String,
+    key: Ty,
+    loc: Box<Loc>,
 }
 #[derive(Clone, Debug)]
 struct ImportDecl {
@@ -373,6 +381,13 @@ impl Parser {
             return Err(format!("invalid name {s}").into());
         }
         Ok(s)
+    }
+    fn field_name(&mut self) -> R<String> {
+        if self.peek() == "effects" {
+            self.pop()?;
+            return Ok("effects".into());
+        }
+        self.name()
     }
     fn variant_name(&mut self) -> R<String> {
         let s = self.pop()?;
@@ -571,7 +586,7 @@ impl Parser {
         let mut args = vec![base];
         if !self.take("}") {
             loop {
-                let field = self.name()?;
+                let field = self.field_name()?;
                 self.need(":")?;
                 let value = self.expr(0)?;
                 args.push(leaf(&field));
@@ -645,7 +660,7 @@ impl Parser {
         let mut args = vec![];
         if !self.take("}") {
             loop {
-                let field = self.name()?;
+                let field = self.field_name()?;
                 self.need(":")?;
                 let value = self.expr(0)?;
                 args.push(leaf(&field));
@@ -760,7 +775,7 @@ impl Parser {
                 budget::charge(&x)?;
                 x = e("index", vec![x, idx]);
             } else if self.take(".") {
-                let field = self.name()?;
+                let field = self.field_name()?;
                 budget::charge(&x)?;
                 x = e("field", vec![x, leaf(&field)]);
             } else if self.record_update_ahead() {
@@ -1046,6 +1061,57 @@ impl Parser {
                 });
                 continue;
             }
+            if self.take("service") {
+                let name = self.name()?;
+                if module.imports.iter().any(|i| i.alias == name)
+                    || self.types.contains_key(&name)
+                    || module.funs.iter().any(|f| f.name == name)
+                    || module.procs.iter().any(|p| p.name == name)
+                    || module.records.iter().any(|r| r.name == name)
+                    || module.enums.iter().any(|e| e.name == name)
+                    || module.consts.iter().any(|c| c.name == name)
+                    || module.services.iter().any(|s| s.name == name)
+                {
+                    return Err(format!("duplicate {name}").into());
+                }
+                self.need("{")?;
+                let mut handler: Option<String> = None;
+                let mut key: Option<Ty> = None;
+                loop {
+                    if self.take("}") {
+                        break;
+                    }
+                    let field = self.name()?;
+                    self.need(":")?;
+                    match field.as_str() {
+                        "handler" => {
+                            if handler.is_some() {
+                                return Err("duplicate service handler".into());
+                            }
+                            handler = Some(self.name()?);
+                        }
+                        "key" => {
+                            if key.is_some() {
+                                return Err("duplicate service key".into());
+                            }
+                            key = Some(self.ty()?);
+                        }
+                        _ => return Err(format!("unknown service field {field}").into()),
+                    }
+                    let _ = self.take(",");
+                    let _ = self.take(";");
+                }
+                let handler = handler.ok_or("service requires handler: NAME")?;
+                let key = key.ok_or("service requires key: TYPE")?;
+                let loc = Box::new(Loc::named(self.span_since(decl_start), &name));
+                module.services.push(ServiceDecl {
+                    name,
+                    handler,
+                    key,
+                    loc,
+                });
+                continue;
+            }
             let is_entry = self.take("entry");
             let is_extern = self.take("extern");
             if is_entry && is_extern {
@@ -1089,7 +1155,7 @@ impl Parser {
                         let _ = self.take(",");
                         continue;
                     }
-                    let field = self.name()?;
+                    let field = self.field_name()?;
                     if fields.iter().any(|(n, _)| n == &field) {
                         return Err(format!("duplicate field {field}").into());
                     }
@@ -1372,6 +1438,7 @@ impl Parser {
             && module.enums.is_empty()
             && module.aliases.is_empty()
             && module.imports.is_empty()
+            && module.services.is_empty()
         {
             return Err("no functions".into());
         }

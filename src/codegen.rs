@@ -399,6 +399,22 @@ impl DescTable {
             }
             table.intern_stmts(&p.body, module)?;
         }
+        for service in &module.services {
+            table.intern(&service.key, module)?;
+            if let Some(f) = module.funs.iter().find(|f| f.name == service.handler) {
+                for (_, ty) in &f.args {
+                    table.intern(ty, module)?;
+                }
+                table.intern(&f.out, module)?;
+            } else if let Some(p) = module.procs.iter().find(|p| p.name == service.handler) {
+                for (_, ty) in &p.args {
+                    table.intern(ty, module)?;
+                }
+                if let Some(ty) = &p.out {
+                    table.intern(ty, module)?;
+                }
+            }
+        }
         Ok(table)
     }
     fn intern_stmts(&mut self, stmts: &[Stmt], module: &Module) -> R<()> {
@@ -2258,12 +2274,108 @@ fn define_proc_entry(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+fn define_service_entry(
+    module: &mut ObjectModule,
+    rt: &Runtime,
+    func_ids: &Map<String, FuncId>,
+    func_types: &Map<String, Ty>,
+    literals: &Map<String, usize>,
+    layout: &Layout,
+    handler: EntryTarget<'_>,
+    target_id: FuncId,
+    wrapper_id: FuncId,
+) -> R<()> {
+    let mut sig = module.make_signature();
+    sig.params.push(AbiParam::new(I64));
+    sig.params.push(AbiParam::new(I64));
+    sig.params.push(AbiParam::new(I64));
+    sig.returns.push(AbiParam::new(I64));
+    let mut ctx = Context::new();
+    ctx.func = Function::with_name_signature(UserFuncName::user(0, wrapper_id.as_u32()), sig);
+    let mem = MemFlagsData::trusted();
+    let mut fbc = FunctionBuilderContext::new();
+    {
+        let mut b = FunctionBuilder::new(&mut ctx.func, &mut fbc);
+        let entry = b.create_block();
+        b.append_block_params_for_function_params(entry);
+        b.switch_to_block(entry);
+        let params = b.block_params(entry).to_vec();
+        let args = handler.args();
+        let mut vals = Map::new();
+        let mut types = Map::new();
+        for (i, (name, ty)) in args.iter().enumerate() {
+            vals.insert(name.clone(), params[i]);
+            types.insert(name.clone(), ty.clone());
+        }
+        let out_ptr = params[2];
+        let mut domain_ok = b.ins().iconst(I64, 1);
+        {
+            let mut cg = Cg {
+                module,
+                rt,
+                func_ids,
+                func_types,
+                literals,
+                layout,
+            };
+            for (name, ty) in args {
+                if let Ty::Int(lower, upper) = ty {
+                    let value = vals[name];
+                    if let Some(bound) = lower {
+                        let bound = cg.literal(&mut b, bound);
+                        let check = cg.call_rt(&mut b, rt.ge, &[value, bound]);
+                        domain_ok = b.ins().band(domain_ok, check);
+                    }
+                    if let Some(bound) = upper {
+                        let bound = cg.literal(&mut b, bound);
+                        let check = cg.call_rt(&mut b, rt.le, &[value, bound]);
+                        domain_ok = b.ins().band(domain_ok, check);
+                    }
+                }
+            }
+            let domain_cond = truthy(&mut b, domain_ok);
+            let domain_fail = b.create_block();
+            let precheck = b.create_block();
+            b.ins().brif(domain_cond, precheck, &[], domain_fail, &[]);
+            b.switch_to_block(domain_fail);
+            let two = b.ins().iconst(I64, 2);
+            b.ins().return_(&[two]);
+            b.switch_to_block(precheck);
+            let pre = cg.emit(&mut b, handler.pre(), &vals, &types)?;
+            let pre_cond = truthy(&mut b, pre);
+            let pre_fail = b.create_block();
+            let call_block = b.create_block();
+            b.ins().brif(pre_cond, call_block, &[], pre_fail, &[]);
+            b.switch_to_block(pre_fail);
+            let three = b.ins().iconst(I64, 3);
+            b.ins().return_(&[three]);
+            b.switch_to_block(call_block);
+            let call_args: Vec<Value> = args.iter().map(|(name, _)| vals[name]).collect();
+            let fref = module.declare_func_in_func(target_id, b.func);
+            let call = b.ins().call(fref, &call_args);
+            let result = b.inst_results(call)[0];
+            b.ins().store(mem, result, out_ptr, 0);
+            let zero = b.ins().iconst(I64, 0);
+            b.ins().return_(&[zero]);
+        }
+        let cfg = cg_target_config(module);
+        b.seal_all_blocks();
+        b.finalize(cfg);
+    }
+    module
+        .define_function(wrapper_id, &mut ctx)
+        .map_err(|e| format!("codegen: {e}"))?;
+    Ok(())
+}
+
 struct EntryMeta {
     param_kinds: Vec<u8>,
     param_bounds: Vec<(String, String)>,
     result_kind: u8,
     text_literals: Vec<String>,
     desc_source: String,
+    service: Option<ServiceMeta>,
 }
 
 fn collect_text_literals_expr(x: &E, out: &mut Vec<String>) {
@@ -2380,9 +2492,81 @@ impl EntryTarget<'_> {
             Self::Proc(p) => p.out.as_ref(),
         }
     }
+    fn pre(&self) -> &E {
+        match self {
+            Self::Fun(f) => &f.p,
+            Self::Proc(p) => &p.p,
+        }
+    }
 }
 
-fn emit_object(module_src: &Module, entry: EntryTarget<'_>) -> R<(Vec<u8>, EntryMeta)> {
+struct ServiceMeta {
+    name: String,
+    handler: String,
+    key_desc: u32,
+    state_desc: u32,
+    event_desc: u32,
+    transition_desc: u32,
+    effects_desc: u32,
+    effect_desc: u32,
+    state_field: usize,
+    effects_field: usize,
+}
+
+fn service_meta(module: &Module, service: &ServiceDecl, descs: &DescTable) -> R<ServiceMeta> {
+    let handler = if let Some(f) = module.funs.iter().find(|f| f.name == service.handler) {
+        EntryTarget::Fun(f)
+    } else if let Some(p) = module.procs.iter().find(|p| p.name == service.handler) {
+        EntryTarget::Proc(p)
+    } else {
+        return Err(format!("codegen: unknown service handler {}", service.handler).into());
+    };
+    let args = handler.args();
+    if args.len() != 2 {
+        return Err(format!("codegen: service handler {} must take 2 args", service.handler).into());
+    }
+    let out = handler
+        .out()
+        .ok_or_else(|| format!("codegen: service handler {} must return Transition", service.handler))?;
+    let Ty::Record(transition_name) = out else {
+        return Err("codegen: service handler must return Transition record".into());
+    };
+    let transition = find_record_decl(module, transition_name)
+        .ok_or_else(|| format!("codegen: unknown transition record {transition_name}"))?;
+    let state_ty = &args[0].1;
+    let event_ty = &args[1].1;
+    let state_field = transition
+        .fields
+        .iter()
+        .position(|(name, _)| name == "state")
+        .ok_or("codegen: transition record must have field state")?;
+    let effects_field = transition
+        .fields
+        .iter()
+        .position(|(name, _)| name == "effects")
+        .ok_or("codegen: transition record must have field effects")?;
+    let Ty::List(effect_ty) = &transition.fields[effects_field].1 else {
+        return Err("codegen: transition.effects must be List<Effect>".into());
+    };
+    Ok(ServiceMeta {
+        name: service.name.clone(),
+        handler: service.handler.clone(),
+        key_desc: descs.id(&service.key)?,
+        state_desc: descs.id(state_ty)?,
+        event_desc: descs.id(event_ty)?,
+        transition_desc: descs.id(out)?,
+        effects_desc: descs.id(&transition.fields[effects_field].1)?,
+        effect_desc: descs.id(effect_ty)?,
+        state_field,
+        effects_field,
+    })
+}
+
+fn emit_object(
+    module_src: &Module,
+    entry: Option<EntryTarget<'_>>,
+    service: Option<&ServiceDecl>,
+) -> R<(Vec<u8>, EntryMeta)> {
     let isa_builder = cranelift_native::builder_with_options(false)
         .map_err(|e| format!("codegen: unsupported native target: {e}"))?;
     let isa = isa_builder
@@ -2431,14 +2615,38 @@ fn emit_object(module_src: &Module, entry: EntryTarget<'_>) -> R<(Vec<u8>, Entry
             .map_err(|e| format!("codegen: {e}"))?;
         func_ids.insert(p.name.clone(), id);
     }
+    let layout = build_layout(module_src)?;
     let mut entry_sig = module.make_signature();
     entry_sig.params.push(AbiParam::new(I64));
     entry_sig.params.push(AbiParam::new(I64));
     entry_sig.returns.push(AbiParam::new(I64));
-    let entry_id = module
-        .declare_function("axiom_entry", Linkage::Export, &entry_sig)
-        .map_err(|e| format!("codegen: {e}"))?;
-    let layout = build_layout(module_src)?;
+    let entry_id = if entry.is_some() {
+        Some(
+            module
+                .declare_function("axiom_entry", Linkage::Export, &entry_sig)
+                .map_err(|e| format!("codegen: {e}"))?,
+        )
+    } else {
+        None
+    };
+    let mut service_sig = module.make_signature();
+    service_sig.params.push(AbiParam::new(I64));
+    service_sig.params.push(AbiParam::new(I64));
+    service_sig.params.push(AbiParam::new(I64));
+    service_sig.returns.push(AbiParam::new(I64));
+    let service_id = if service.is_some() {
+        Some(
+            module
+                .declare_function("axiom_service_handle", Linkage::Export, &service_sig)
+                .map_err(|e| format!("codegen: {e}"))?,
+        )
+    } else {
+        None
+    };
+    let service_info = match service {
+        Some(service) => Some(service_meta(module_src, service, &layout.descs)?),
+        None => None,
+    };
     for f in &module_src.funs {
         define_function(
             &mut module,
@@ -2466,49 +2674,82 @@ fn emit_object(module_src: &Module, entry: EntryTarget<'_>) -> R<(Vec<u8>, Entry
             func_ids[&p.name],
         )?;
     }
-    match entry {
-        EntryTarget::Fun(f) => define_entry(
+    if let Some(entry) = entry {
+        let entry_id = entry_id.expect("entry id");
+        match entry {
+            EntryTarget::Fun(f) => define_entry(
+                &mut module,
+                &rt,
+                &func_ids,
+                &func_types,
+                &literals,
+                &layout,
+                f,
+                func_ids[&f.name],
+                entry_id,
+            )?,
+            EntryTarget::Proc(p) => define_proc_entry(
+                &mut module,
+                &rt,
+                &func_ids,
+                &func_types,
+                &literals,
+                &layout,
+                p,
+                func_ids[&p.name],
+                entry_id,
+            )?,
+        }
+    }
+    if let (Some(service), Some(service_id)) = (service, service_id) {
+        let handler = if let Some(f) = module_src.funs.iter().find(|f| f.name == service.handler)
+        {
+            EntryTarget::Fun(f)
+        } else {
+            let p = module_src
+                .procs
+                .iter()
+                .find(|p| p.name == service.handler)
+                .ok_or_else(|| format!("codegen: unknown service handler {}", service.handler))?;
+            EntryTarget::Proc(p)
+        };
+        define_service_entry(
             &mut module,
             &rt,
             &func_ids,
             &func_types,
             &literals,
             &layout,
-            f,
-            func_ids[&f.name],
-            entry_id,
-        )?,
-        EntryTarget::Proc(p) => define_proc_entry(
-            &mut module,
-            &rt,
-            &func_ids,
-            &func_types,
-            &literals,
-            &layout,
-            p,
-            func_ids[&p.name],
-            entry_id,
-        )?,
+            handler,
+            func_ids[&service.handler],
+            service_id,
+        )?;
     }
     let meta = EntryMeta {
-        param_kinds: entry.args().iter().map(|(_, ty)| param_kind(ty)).collect(),
+        param_kinds: entry
+            .map(|e| e.args().iter().map(|(_, ty)| param_kind(ty)).collect())
+            .unwrap_or_default(),
         param_bounds: entry
-            .args()
-            .iter()
-            .map(|(_, ty)| match ty {
-                Ty::Array(elem) => match elem.as_ref() {
-                    Ty::Int(l, h) => (
-                        l.as_ref().map(ToString::to_string).unwrap_or_default(),
-                        h.as_ref().map(ToString::to_string).unwrap_or_default(),
-                    ),
-                    _ => (String::new(), String::new()),
-                },
-                _ => (String::new(), String::new()),
+            .map(|e| {
+                e.args()
+                    .iter()
+                    .map(|(_, ty)| match ty {
+                        Ty::Array(elem) => match elem.as_ref() {
+                            Ty::Int(l, h) => (
+                                l.as_ref().map(ToString::to_string).unwrap_or_default(),
+                                h.as_ref().map(ToString::to_string).unwrap_or_default(),
+                            ),
+                            _ => (String::new(), String::new()),
+                        },
+                        _ => (String::new(), String::new()),
+                    })
+                    .collect()
             })
-            .collect(),
-        result_kind: result_kind(entry.out()),
+            .unwrap_or_default(),
+        result_kind: entry.map(|e| result_kind(e.out())).unwrap_or(2),
         text_literals,
         desc_source: layout.descs.source(),
+        service: service_info,
     };
     let product = module.finish();
     let bytes = product
@@ -2520,6 +2761,11 @@ fn emit_object(module_src: &Module, entry: EntryTarget<'_>) -> R<(Vec<u8>, Entry
 static BUILD_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 pub(super) fn compile(module: &Module, out: &str) -> R<String> {
+    let service = match module.services.as_slice() {
+        [] => None,
+        [service] => Some(service),
+        _ => return Err("multiple service declarations".into()),
+    };
     let mut entries = vec![];
     for f in &module.funs {
         if f.entry {
@@ -2531,15 +2777,26 @@ pub(super) fn compile(module: &Module, out: &str) -> R<String> {
             entries.push(EntryTarget::Proc(p));
         }
     }
-    let entry = match entries.as_slice() {
-        [entry] => *entry,
-        [] => {
-            return Err("module has no entry function; mark one with entry fn".into());
+    let entry = if service.is_some() {
+        if !entries.is_empty() {
+            return Err("service module cannot also declare entry fn/proc".into());
         }
-        _ => return Err("multiple entry functions".into()),
+        None
+    } else {
+        match entries.as_slice() {
+            [entry] => Some(*entry),
+            [] => {
+                return Err("module has no entry function; mark one with entry fn".into());
+            }
+            _ => return Err("multiple entry functions".into()),
+        }
     };
-    let entry_name = entry.name().to_string();
-    let (object, meta) = emit_object(module, entry)?;
+    let entry_name = match (service, entry) {
+        (Some(service), _) => format!("service {}", service.name),
+        (None, Some(entry)) => entry.name().to_string(),
+        _ => unreachable!(),
+    };
+    let (object, meta) = emit_object(module, entry, service)?;
     let unique = format!(
         "{}-{}",
         std::process::id(),
@@ -2552,30 +2809,49 @@ pub(super) fn compile(module: &Module, out: &str) -> R<String> {
     let result = (|| -> R<()> {
         std::fs::write(&object_path, &object)
             .map_err(|e| format!("cannot write generated object: {e}"))?;
-        let kinds = meta
-            .param_kinds
-            .iter()
-            .map(u8::to_string)
-            .collect::<Vec<_>>()
-            .join(", ");
-        let bounds = meta
-            .param_bounds
-            .iter()
-            .map(|(l, h)| format!("({l:?}, {h:?})"))
-            .collect::<Vec<_>>()
-            .join(", ");
         let literals = meta
             .text_literals
             .iter()
             .map(|s| format!("{s:?}"))
             .collect::<Vec<_>>()
             .join(", ");
-        let source = format!(
-            "const PARAM_KINDS: &[u8] = &[{kinds}];\nconst PARAM_BOUNDS: &[(&str, &str)] = &[{bounds}];\nconst RESULT_KIND: u8 = {};\nconst TEXT_LITERALS: &[&str] = &[{literals}];\n{}\n{}",
-            meta.result_kind,
-            meta.desc_source,
-            include_str!("runtime_main.rs")
-        );
+        let source = if let Some(service) = &meta.service {
+            format!(
+                "const SERVICE_NAME: &str = {:?};\nconst SERVICE_HANDLER: &str = {:?};\nconst KEY_DESC: u32 = {};\nconst STATE_DESC: u32 = {};\nconst EVENT_DESC: u32 = {};\nconst TRANSITION_DESC: u32 = {};\nconst EFFECTS_DESC: u32 = {};\nconst EFFECT_DESC: u32 = {};\nconst STATE_FIELD: usize = {};\nconst EFFECTS_FIELD: usize = {};\nconst TEXT_LITERALS: &[&str] = &[{literals}];\n{}\n{}\n{}",
+                service.name,
+                service.handler,
+                service.key_desc,
+                service.state_desc,
+                service.event_desc,
+                service.transition_desc,
+                service.effects_desc,
+                service.effect_desc,
+                service.state_field,
+                service.effects_field,
+                meta.desc_source,
+                include_str!("runtime_main.rs"),
+                include_str!("service_runtime.rs")
+            )
+        } else {
+            let kinds = meta
+                .param_kinds
+                .iter()
+                .map(u8::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            let bounds = meta
+                .param_bounds
+                .iter()
+                .map(|(l, h)| format!("({l:?}, {h:?})"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!(
+                "const PARAM_KINDS: &[u8] = &[{kinds}];\nconst PARAM_BOUNDS: &[(&str, &str)] = &[{bounds}];\nconst RESULT_KIND: u8 = {};\nconst TEXT_LITERALS: &[&str] = &[{literals}];\n{}\n{}",
+                meta.result_kind,
+                meta.desc_source,
+                include_str!("runtime_main.rs")
+            )
+        };
         std::fs::write(&source_path, source)
             .map_err(|e| format!("cannot write runtime wrapper: {e}"))?;
         let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into());
@@ -2586,8 +2862,11 @@ pub(super) fn compile(module: &Module, out: &str) -> R<String> {
             .arg("-C")
             .arg("opt-level=2")
             .arg("-C")
-            .arg("debuginfo=0")
-            .arg(&source_path)
+            .arg("debuginfo=0");
+        if meta.service.is_some() {
+            link.arg("--cfg").arg("axiom_service");
+        }
+        link.arg(&source_path)
             .arg("-o")
             .arg(out)
             .arg("-C")

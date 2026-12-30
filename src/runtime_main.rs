@@ -2484,10 +2484,12 @@ pub extern "C" fn axiom_ext_call(
     json_to_value(res_desc as u32, ok)
 }
 
+#[cfg(not(axiom_service))]
 unsafe extern "C" {
     fn axiom_entry(args: *const u64, out: *mut u64) -> i64;
 }
 
+#[cfg(not(axiom_service))]
 fn run() -> Result<(), (i32, String)> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.len() != PARAM_KINDS.len() {
@@ -2549,6 +2551,7 @@ fn run() -> Result<(), (i32, String)> {
     Ok(())
 }
 
+#[cfg(not(axiom_service))]
 fn main() {
     if let Err((code, message)) = run() {
         eprintln!("error: {message}");

@@ -1,0 +1,161 @@
+// Verified deposit aggregate for the 6b.1 service ABI.
+//
+// The program declares only the domain: state with invariants, incoming
+// events, outgoing observable effects and the pure transition. Storage,
+// idempotency, atomic state+effect commit, delivery and HTTP belong to the
+// linked support library; there is no transaction, lock, version, outbox,
+// retry or infrastructure name in this module.
+
+record DepositState {
+    owner: Integer,
+    balance: Integer,
+    status: Integer,
+    invariant owner >= 0
+    invariant balance >= 0
+    invariant status >= 0
+    invariant status <= 1
+    invariant status == 1 ==> balance == 0
+}
+
+enum Event {
+    Open(Integer, Integer),
+    TopUp(Integer),
+    Withdraw(Integer),
+    Close
+}
+
+enum Effect {
+    Opened(Integer),
+    ToppedUp(Integer),
+    Withdrawn(Integer),
+    Closed(Integer),
+    Reply(Text)
+}
+
+record Transition {
+    state: Option<DepositState>,
+    effects: List<Effect>
+}
+
+proc handle(state: Option<DepositState>, event: Event) -> Transition
+    ensure match result.state {
+        Some(d) => d.owner >= 0 and d.balance >= 0 and (d.status == 0 or d.status == 1) and (d.status == 0 or d.balance == 0),
+        None => true
+    }
+    ensure match event {
+        Open(owner, amount) =>
+            (owner >= 0 and amount >= 0 and match state {
+                None => true,
+                Some(_) => false
+            }) ==> match result.state {
+                Some(nd) => nd.owner == owner and nd.balance == amount and nd.status == 0,
+                None => false
+            },
+        TopUp(amount) =>
+            match state {
+                Some(d) =>
+                    (d.status == 0 and amount > 0) ==> match result.state {
+                        Some(nd) => nd.owner == d.owner and nd.status == 0 and nd.balance == d.balance + amount,
+                        None => false
+                    },
+                None => true
+            },
+        Withdraw(amount) =>
+            match state {
+                Some(d) =>
+                    (d.status == 0 and amount > 0 and amount <= d.balance) ==> match result.state {
+                        Some(nd) => nd.owner == d.owner and nd.status == 0 and nd.balance == d.balance - amount,
+                        None => false
+                    },
+                None => true
+            },
+        Close =>
+            match state {
+                Some(d) => match result.state {
+                    Some(nd) => nd.owner == d.owner and nd.status == 1 and nd.balance == 0,
+                    None => false
+                },
+                None => true
+            }
+    }
+{
+    return match event {
+        Open(owner, amount) =>
+            match state {
+                Some(_) => Transition {
+                    state: state,
+                    effects: list_singleton(Effect::Reply("deposit_exists"))
+                },
+                None =>
+                    if owner < 0 then Transition {
+                        state: None,
+                        effects: list_singleton(Effect::Reply("invalid_owner"))
+                    } else if amount < 0 then Transition {
+                        state: None,
+                        effects: list_singleton(Effect::Reply("invalid_amount"))
+                    } else Transition {
+                        state: Some(DepositState { owner: owner, balance: amount, status: 0 }),
+                        effects: list_singleton(Effect::Opened(amount))
+                    }
+            },
+        TopUp(amount) =>
+            match state {
+                None => Transition {
+                    state: None,
+                    effects: list_singleton(Effect::Reply("not_found"))
+                },
+                Some(d) =>
+                    if d.status != 0 then Transition {
+                        state: state,
+                        effects: list_singleton(Effect::Reply("deposit_closed"))
+                    } else if amount <= 0 then Transition {
+                        state: state,
+                        effects: list_singleton(Effect::Reply("invalid_amount"))
+                    } else Transition {
+                        state: Some(DepositState { owner: d.owner, balance: d.balance + amount, status: 0 }),
+                        effects: list_singleton(Effect::ToppedUp(amount))
+                    }
+            },
+        Withdraw(amount) =>
+            match state {
+                None => Transition {
+                    state: None,
+                    effects: list_singleton(Effect::Reply("not_found"))
+                },
+                Some(d) =>
+                    if d.status != 0 then Transition {
+                        state: state,
+                        effects: list_singleton(Effect::Reply("deposit_closed"))
+                    } else if amount <= 0 then Transition {
+                        state: state,
+                        effects: list_singleton(Effect::Reply("invalid_amount"))
+                    } else if amount > d.balance then Transition {
+                        state: state,
+                        effects: list_singleton(Effect::Reply("insufficient_funds"))
+                    } else Transition {
+                        state: Some(DepositState { owner: d.owner, balance: d.balance - amount, status: 0 }),
+                        effects: list_singleton(Effect::Withdrawn(amount))
+                    }
+            },
+        Close =>
+            match state {
+                None => Transition {
+                    state: None,
+                    effects: list_singleton(Effect::Reply("not_found"))
+                },
+                Some(d) =>
+                    if d.status != 0 then Transition {
+                        state: state,
+                        effects: list_singleton(Effect::Reply("deposit_closed"))
+                    } else Transition {
+                        state: Some(DepositState { owner: d.owner, balance: 0, status: 1 }),
+                        effects: list_singleton(Effect::Closed(d.balance))
+                    }
+            }
+    };
+}
+
+service DepositService {
+    handler: handle
+    key: Integer
+}

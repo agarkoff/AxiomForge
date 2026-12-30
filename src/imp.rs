@@ -1666,6 +1666,162 @@ fn typecheck_module(module: &Module) -> R<()> {
         visit(&f.name, &fun_graph, &mut visiting, &mut done)
             .map_err(|e| locate_type(e, &f.loc, &f.name))?;
     }
+    validate_services(module, &funs, &procs, &records, &enums)?;
+    Ok(())
+}
+
+fn service_ty_supported(
+    ty: &Ty,
+    records: &Map<String, RecordDecl>,
+    enums: &Map<String, EnumDecl>,
+    seen: &mut BTreeSet<String>,
+) -> bool {
+    match ty {
+        Ty::Bool | Ty::Int(..) | Ty::Text => true,
+        Ty::Array(_) | Ty::Slice(_) => false,
+        Ty::Record(name) => {
+            let key = format!("r:{name}");
+            if !seen.insert(key.clone()) {
+                return true;
+            }
+            let ok = records.get(name).is_some_and(|rec| {
+                rec.fields
+                    .iter()
+                    .all(|(_, ft)| service_ty_supported(ft, records, enums, seen))
+            });
+            seen.remove(&key);
+            ok
+        }
+        Ty::Enum(name) => {
+            let key = format!("e:{name}");
+            if !seen.insert(key.clone()) {
+                return true;
+            }
+            let ok = enums.get(name).is_some_and(|decl| {
+                decl.variants.iter().all(|(_, payload)| {
+                    payload
+                        .iter()
+                        .all(|pt| service_ty_supported(pt, records, enums, seen))
+                })
+            });
+            seen.remove(&key);
+            ok
+        }
+        Ty::Option(inner) => service_ty_supported(inner, records, enums, seen),
+        Ty::Result(ok, err) => {
+            service_ty_supported(ok, records, enums, seen)
+                && service_ty_supported(err, records, enums, seen)
+        }
+        Ty::List(inner) => service_ty_supported(inner, records, enums, seen),
+        Ty::Map(key, value) => {
+            service_ty_supported(key, records, enums, seen)
+                && service_ty_supported(value, records, enums, seen)
+        }
+    }
+}
+
+fn validate_services(
+    module: &Module,
+    funs: &Map<String, Fun>,
+    procs: &Map<String, Proc>,
+    records: &Map<String, RecordDecl>,
+    enums: &Map<String, EnumDecl>,
+) -> R<()> {
+    if module.services.len() > 1 {
+        return Err(Diagnostic::new(
+            Kind::Type,
+            "at most one service declaration is supported in this slice",
+        ));
+    }
+    if !module.services.is_empty()
+        && (module.funs.iter().any(|f| f.entry) || module.procs.iter().any(|p| p.entry))
+    {
+        return Err(Diagnostic::new(
+            Kind::Type,
+            "service module cannot also declare entry fn/proc",
+        ));
+    }
+    for service in &module.services {
+        let check = (|| -> R<()> {
+            let (args, out, pure) = if let Some(f) = funs.get(&service.handler) {
+                (f.args.clone(), Some(f.out.clone()), true)
+            } else if let Some(p) = procs.get(&service.handler) {
+                let pure = !p.external && p.effects.is_empty() && p.modifies.is_empty() && p.reads.is_empty();
+                (p.args.clone(), p.out.clone(), pure)
+            } else {
+                return Err(format!("unknown handler {}", service.handler).into());
+            };
+            if !pure {
+                return Err(format!(
+                    "service handler {} must be a pure function or effect-free proc",
+                    service.handler
+                )
+                .into());
+            }
+            if args.len() != 2 {
+                return Err(format!(
+                    "service handler {} must take (state, event)",
+                    service.handler
+                )
+                .into());
+            }
+            if !matches!(service.key, Ty::Bool | Ty::Int(..) | Ty::Text) {
+                return Err("service key must be Bool, Integer or Text".into());
+            }
+            let state_ty = &args[0].1;
+            let state_record = match state_ty {
+                Ty::Option(inner) => match inner.as_ref() {
+                    Ty::Record(name) => Some(name.as_str()),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if state_record.is_none() {
+                return Err("service state must be Option<StateRecord>".into());
+            }
+            let event_ty = &args[1].1;
+            let mut seen = BTreeSet::new();
+            if !service_ty_supported(state_ty, records, enums, &mut seen) {
+                return Err("unsupported service state type (arrays and slices are not part of the service ABI)".into());
+            }
+            seen.clear();
+            if !service_ty_supported(event_ty, records, enums, &mut seen) {
+                return Err("unsupported service event type (arrays and slices are not part of the service ABI)".into());
+            }
+            let out = out.ok_or("service handler must return Transition")?;
+            let Ty::Record(transition_name) = &out else {
+                return Err("service handler must return a Transition record".into());
+            };
+            let transition = records
+                .get(transition_name)
+                .ok_or_else(|| format!("unknown transition record {transition_name}"))?;
+            let state_field = transition
+                .fields
+                .iter()
+                .find(|(name, _)| name == "state")
+                .ok_or("transition record must have field state")?;
+            if &state_field.1 != state_ty {
+                return Err("transition.state must have the handler state type".into());
+            }
+            let effects_field = transition
+                .fields
+                .iter()
+                .find(|(name, _)| name == "effects")
+                .ok_or("transition record must have field effects")?;
+            let Ty::List(effect_ty) = &effects_field.1 else {
+                return Err("transition.effects must have type List<Effect>".into());
+            };
+            seen.clear();
+            if !service_ty_supported(effect_ty, records, enums, &mut seen) {
+                return Err(
+                    "unsupported service effect type (arrays and slices are not part of the service ABI)"
+                        .into(),
+                );
+            }
+            Ok(())
+        })();
+        check.map_err(|e| locate_type(e, &service.loc, &service.name))?;
+    }
     Ok(())
 }
 

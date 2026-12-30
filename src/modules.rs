@@ -511,6 +511,10 @@ fn build_raws(program: &LoadedProgram) -> R<Vec<RawInfo>> {
             return Err(Diagnostic::from("entry is only allowed in the root module")
                 .context(format!("module {} ({})", source.name, chains[index])));
         }
+        if !is_root && !parsed.services.is_empty() {
+            return Err(Diagnostic::from("service is only allowed in the root module")
+                .context(format!("module {} ({})", source.name, chains[index])));
+        }
         if parsed.imports.len() != source.imports.len() {
             return Err(Diagnostic::from(format!(
                 "module {} ({}) import metadata does not match source",
@@ -1277,6 +1281,20 @@ pub(super) fn link_program(program: &LoadedProgram) -> R<LinkedProgram> {
                 body,
                 entry: proc.entry,
                 external: proc.external,
+                loc,
+            });
+        }
+    }
+
+    if let Some(raw) = raws.get(program.root) {
+        for service in &raw.parsed.services {
+            let key = resolve_ty_new(program.root, &service.key, &raws)?;
+            let mut loc = service.loc.clone();
+            loc.set_origin(&raw.file, &raw.name, &raw.chain);
+            combined.services.push(ServiceDecl {
+                name: service.name.clone(),
+                handler: service.handler.clone(),
+                key,
                 loc,
             });
         }
