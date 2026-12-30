@@ -1319,7 +1319,7 @@ fn check_stmts(
     Ok(())
 }
 
-fn typecheck_module(module: &Module) -> R<()> {
+fn typecheck_module_collect(module: &Module, all_errors: bool) -> Vec<Diagnostic> {
     let funs: Map<String, Fun> = module
         .funs
         .iter()
@@ -1332,34 +1332,59 @@ fn typecheck_module(module: &Module) -> R<()> {
         .collect();
     let records: Map<String, RecordDecl> = all_records_map(module);
     let enums: Map<String, EnumDecl> = builtin_enums_map(module);
-    for rec in &module.records {
-        (|| -> R<()> {
-            if rec.fields.is_empty() {
-                return Err(format!("{}: record must have at least one field", rec.name).into());
-            }
-            Ok(())
-        })()
-        .map_err(|e| locate_type(e, &rec.loc, &rec.name))?;
-    }
-    for decl in &module.enums {
-        (|| -> R<()> {
-            if decl.variants.is_empty() {
-                return Err(format!("{}: enum must have at least one variant", decl.name).into());
-            }
-            Ok(())
-        })()
-        .map_err(|e| locate_type(e, &decl.loc, &decl.name))?;
-    }
-    for p in &module.procs {
-        (|| -> R<()> {
-            for effect in &p.effects {
-                if !registry::is_known_effect(effect) {
-                    return Err(format!("{}: unknown effect {effect}", p.name).into());
+    let mut errors: Vec<Diagnostic> = Vec::new();
+    macro_rules! record {
+        ($result:expr, $loc:expr, $symbol:expr) => {{
+            let result: R<()> = $result;
+            if let Err(error) = result {
+                let located = locate_type(error, $loc, $symbol);
+                let fatal = matches!(located.kind, Kind::Budget | Kind::Internal);
+                errors.push(located);
+                if !all_errors || fatal {
+                    return errors;
                 }
             }
-            Ok(())
-        })()
-        .map_err(|e| locate_type(e, &p.loc, &p.name))?;
+        }};
+    }
+    for rec in &module.records {
+        record!(
+            (|| -> R<()> {
+                if rec.fields.is_empty() {
+                    return Err(format!("{}: record must have at least one field", rec.name).into());
+                }
+                Ok(())
+            })(),
+            &rec.loc,
+            &rec.name
+        );
+    }
+    for decl in &module.enums {
+        record!(
+            (|| -> R<()> {
+                if decl.variants.is_empty() {
+                    return Err(
+                        format!("{}: enum must have at least one variant", decl.name).into(),
+                    );
+                }
+                Ok(())
+            })(),
+            &decl.loc,
+            &decl.name
+        );
+    }
+    for p in &module.procs {
+        record!(
+            (|| -> R<()> {
+                for effect in &p.effects {
+                    if !registry::is_known_effect(effect) {
+                        return Err(format!("{}: unknown effect {effect}", p.name).into());
+                    }
+                }
+                Ok(())
+            })(),
+            &p.loc,
+            &p.name
+        );
     }
     let ctx = TypeCtx {
         funs: &funs,
@@ -1367,18 +1392,21 @@ fn typecheck_module(module: &Module) -> R<()> {
         enums: &enums,
     };
     for rec in &module.records {
-        (|| -> R<()> {
-            let env: Map<String, Ty> = rec.fields.iter().cloned().collect();
-            for inv in &rec.invariants {
-                if check_expr(inv, &env, &ctx, &Map::new(), false, true, Some(&Ty::Bool))?
-                    != Ty::Bool
-                {
-                    return Err(format!("{}: record invariant must be Bool", rec.name).into());
+        record!(
+            (|| -> R<()> {
+                let env: Map<String, Ty> = rec.fields.iter().cloned().collect();
+                for inv in &rec.invariants {
+                    if check_expr(inv, &env, &ctx, &Map::new(), false, true, Some(&Ty::Bool))?
+                        != Ty::Bool
+                    {
+                        return Err(format!("{}: record invariant must be Bool", rec.name).into());
+                    }
                 }
-            }
-            Ok(())
-        })()
-        .map_err(|e| locate_type(e, &rec.loc, &rec.name))?;
+                Ok(())
+            })(),
+            &rec.loc,
+            &rec.name
+        );
     }
     fn unsupported_entry_ty(t: &Ty) -> bool {
         matches!(
@@ -1393,167 +1421,249 @@ fn typecheck_module(module: &Module) -> R<()> {
         )
     }
     for f in &module.funs {
-        (|| -> R<()> {
-            if f.entry
-                && (unsupported_entry_ty(&f.out)
-                    || f.args.iter().any(|(_, t)| unsupported_entry_ty(t)))
-            {
-                return Err(format!(
-                    "{}: record/enum entry parameters and results are not supported in this slice",
-                    f.name
-                )
-                .into());
-            }
-            let env: Map<String, Ty> = f.args.iter().cloned().collect();
-            if check_expr(&f.p, &env, &ctx, &Map::new(), false, false, Some(&Ty::Bool))? != Ty::Bool
-            {
-                return Err(format!("{}: require must be Bool", f.name).into());
-            }
-            let mut qenv = env.clone();
-            qenv.insert("result".into(), f.out.clone());
-            if check_expr(&f.q, &qenv, &ctx, &Map::new(), false, true, Some(&Ty::Bool))? != Ty::Bool
-            {
-                return Err(format!("{}: ensure must be Bool", f.name).into());
-            }
-            let body = f
-                .body
-                .as_ref()
-                .ok_or_else(|| format!("{}: explicit body required in stage 4", f.name))?;
-            let actual = check_expr(body, &env, &ctx, &Map::new(), false, false, Some(&f.out))?;
-            if !kind_compatible(&actual, &f.out) {
-                return Err(format!("{}: body type mismatch", f.name).into());
-            }
-            if let Some(dec) = &f.decreases
-                && !kind_compatible(
-                    &check_expr(dec, &env, &ctx, &Map::new(), false, false, None)?,
-                    &int_ty(),
-                )
-            {
-                return Err(format!("{}: decreases must be Integer", f.name).into());
-            }
-            Ok(())
-        })()
-        .map_err(|e| locate_type(e, &f.loc, &f.name))?;
-    }
-    for p in &module.procs {
-        (|| -> R<()> {
-            if p.external && p.args.len() > 8 {
-                return Err(format!(
-                    "{}: extern proc supports at most 8 parameters in this slice",
-                    p.name
-                )
-                .into());
-            }
-            if p.external && p.entry {
-                return Err(format!("{}: entry cannot be extern", p.name).into());
-            }
-            if p.entry
-                && (p.out.as_ref().is_some_and(unsupported_entry_ty)
-                    || p.args.iter().any(|(_, t)| unsupported_entry_ty(t)))
-            {
-                return Err(format!(
-                    "{}: record/enum entry parameters and results are not supported in this slice",
-                    p.name
-                )
-                .into());
-            }
-            let env: Map<String, Ty> = p.args.iter().cloned().collect();
-            let array_params: Vec<String> = p
-                .args
-                .iter()
-                .filter(|(_, t)| t.array())
-                .map(|(n, _)| n.clone())
-                .collect();
-            for name in p.reads.iter().chain(&p.modifies) {
-                if !array_params.iter().any(|a| a == name) {
-                    return Err(format!("{}: {name} is not an array parameter", p.name).into());
-                }
-            }
-            for name in &p.modifies {
-                if !array_params.iter().any(|a| a == name) {
-                    return Err(format!("{}: modifies {name} is not an array", p.name).into());
-                }
-            }
-            if let Some(t) = &p.out
-                && t.array()
-            {
-                return Err(
-                    format!("{}: array results are not supported in stage 4", p.name).into(),
-                );
-            }
-            if check_expr(&p.p, &env, &ctx, &Map::new(), false, false, Some(&Ty::Bool))? != Ty::Bool
-            {
-                return Err(format!("{}: require must be Bool", p.name).into());
-            }
-            let mut qenv = env.clone();
-            if let Some(t) = &p.out {
-                qenv.insert("result".into(), t.clone());
-            }
-            if check_expr(&p.q, &qenv, &ctx, &Map::new(), true, true, Some(&Ty::Bool))? != Ty::Bool
-            {
-                return Err(format!("{}: ensure must be Bool", p.name).into());
-            }
-            if let Some(dec) = &p.decreases
-                && !kind_compatible(
-                    &check_expr(dec, &env, &ctx, &Map::new(), false, false, None)?,
-                    &int_ty(),
-                )
-            {
-                return Err(format!("{}: decreases must be Integer", p.name).into());
-            }
-            let mut vars: Map<String, (Ty, bool)> = p
-                .args
-                .iter()
-                .map(|(n, t)| (n.clone(), (t.clone(), false)))
-                .collect();
-            let mut used_arrays = BTreeSet::new();
-            for c in [&p.p, &p.q] {
-                collect_array_names(c, &env, &mut used_arrays);
-                // Expressions may contain array names inside pure function calls;
-                // those arguments are still collected by their leaf names.
-            }
-            if let Some(dec) = &p.decreases {
-                collect_array_names(dec, &env, &mut used_arrays);
-            }
-            let mut used_effects = BTreeSet::new();
-            if !p.external {
-                check_stmts(
-                    &p.body,
-                    &mut vars,
-                    &array_params,
-                    &p.modifies,
-                    &ctx,
-                    &procs,
-                    &mut used_arrays,
-                    &mut used_effects,
-                    p.out.as_ref(),
-                    0,
-                )?;
-            }
-            for name in used_arrays {
-                if array_params.contains(&name)
-                    && !p.reads.contains(&name)
-                    && !p.modifies.contains(&name)
+        record!(
+            (|| -> R<()> {
+                if f.entry
+                    && (unsupported_entry_ty(&f.out)
+                        || f.args.iter().any(|(_, t)| unsupported_entry_ty(t)))
                 {
                     return Err(format!(
+                        "{}: record/enum entry parameters and results are not supported in this slice",
+                        f.name
+                    )
+                    .into());
+                }
+                Ok(())
+            })(),
+            &f.loc,
+            &f.name
+        );
+        let env: Map<String, Ty> = f.args.iter().cloned().collect();
+        record!(
+            (|| -> R<()> {
+                if check_expr(&f.p, &env, &ctx, &Map::new(), false, false, Some(&Ty::Bool))?
+                    != Ty::Bool
+                {
+                    return Err(format!("{}: require must be Bool", f.name).into());
+                }
+                Ok(())
+            })(),
+            &f.loc,
+            &f.name
+        );
+        let mut qenv = env.clone();
+        qenv.insert("result".into(), f.out.clone());
+        record!(
+            (|| -> R<()> {
+                if check_expr(&f.q, &qenv, &ctx, &Map::new(), false, true, Some(&Ty::Bool))?
+                    != Ty::Bool
+                {
+                    return Err(format!("{}: ensure must be Bool", f.name).into());
+                }
+                Ok(())
+            })(),
+            &f.loc,
+            &f.name
+        );
+        match f.body.as_ref() {
+            Some(body) => record!(
+                (|| -> R<()> {
+                    let actual =
+                        check_expr(body, &env, &ctx, &Map::new(), false, false, Some(&f.out))?;
+                    if !kind_compatible(&actual, &f.out) {
+                        return Err(format!("{}: body type mismatch", f.name).into());
+                    }
+                    Ok(())
+                })(),
+                &f.loc,
+                &f.name
+            ),
+            None => record!(
+                Err(format!("{}: explicit body required in stage 4", f.name).into()),
+                &f.loc,
+                &f.name
+            ),
+        }
+        if let Some(dec) = &f.decreases {
+            record!(
+                (|| -> R<()> {
+                    if !kind_compatible(
+                        &check_expr(dec, &env, &ctx, &Map::new(), false, false, None)?,
+                        &int_ty(),
+                    ) {
+                        return Err(format!("{}: decreases must be Integer", f.name).into());
+                    }
+                    Ok(())
+                })(),
+                &f.loc,
+                &f.name
+            );
+        }
+    }
+    for p in &module.procs {
+        record!(
+            (|| -> R<()> {
+                if p.external && p.args.len() > 8 {
+                    return Err(format!(
+                        "{}: extern proc supports at most 8 parameters in this slice",
+                        p.name
+                    )
+                    .into());
+                }
+                if p.external && p.entry {
+                    return Err(format!("{}: entry cannot be extern", p.name).into());
+                }
+                if p.entry
+                    && (p.out.as_ref().is_some_and(unsupported_entry_ty)
+                        || p.args.iter().any(|(_, t)| unsupported_entry_ty(t)))
+                {
+                    return Err(format!(
+                        "{}: record/enum entry parameters and results are not supported in this slice",
+                        p.name
+                    )
+                    .into());
+                }
+                let array_params: Vec<String> = p
+                    .args
+                    .iter()
+                    .filter(|(_, t)| t.array())
+                    .map(|(n, _)| n.clone())
+                    .collect();
+                for name in p.reads.iter().chain(&p.modifies) {
+                    if !array_params.iter().any(|a| a == name) {
+                        return Err(format!("{}: {name} is not an array parameter", p.name).into());
+                    }
+                }
+                for name in &p.modifies {
+                    if !array_params.iter().any(|a| a == name) {
+                        return Err(format!("{}: modifies {name} is not an array", p.name).into());
+                    }
+                }
+                if let Some(t) = &p.out
+                    && t.array()
+                {
+                    return Err(
+                        format!("{}: array results are not supported in stage 4", p.name).into(),
+                    );
+                }
+                Ok(())
+            })(),
+            &p.loc,
+            &p.name
+        );
+        let env: Map<String, Ty> = p.args.iter().cloned().collect();
+        let array_params: Vec<String> = p
+            .args
+            .iter()
+            .filter(|(_, t)| t.array())
+            .map(|(n, _)| n.clone())
+            .collect();
+        record!(
+            (|| -> R<()> {
+                if check_expr(&p.p, &env, &ctx, &Map::new(), false, false, Some(&Ty::Bool))?
+                    != Ty::Bool
+                {
+                    return Err(format!("{}: require must be Bool", p.name).into());
+                }
+                Ok(())
+            })(),
+            &p.loc,
+            &p.name
+        );
+        let mut qenv = env.clone();
+        if let Some(t) = &p.out {
+            qenv.insert("result".into(), t.clone());
+        }
+        record!(
+            (|| -> R<()> {
+                if check_expr(&p.q, &qenv, &ctx, &Map::new(), true, true, Some(&Ty::Bool))?
+                    != Ty::Bool
+                {
+                    return Err(format!("{}: ensure must be Bool", p.name).into());
+                }
+                Ok(())
+            })(),
+            &p.loc,
+            &p.name
+        );
+        if let Some(dec) = &p.decreases {
+            record!(
+                (|| -> R<()> {
+                    if !kind_compatible(
+                        &check_expr(dec, &env, &ctx, &Map::new(), false, false, None)?,
+                        &int_ty(),
+                    ) {
+                        return Err(format!("{}: decreases must be Integer", p.name).into());
+                    }
+                    Ok(())
+                })(),
+                &p.loc,
+                &p.name
+            );
+        }
+        let mut vars: Map<String, (Ty, bool)> = p
+            .args
+            .iter()
+            .map(|(n, t)| (n.clone(), (t.clone(), false)))
+            .collect();
+        let mut used_arrays = BTreeSet::new();
+        for c in [&p.p, &p.q] {
+            collect_array_names(c, &env, &mut used_arrays);
+            // Expressions may contain array names inside pure function calls;
+            // those arguments are still collected by their leaf names.
+        }
+        if let Some(dec) = &p.decreases {
+            collect_array_names(dec, &env, &mut used_arrays);
+        }
+        let mut used_effects = BTreeSet::new();
+        if !p.external {
+            let body_errors = typecheck_proc_body(
+                p,
+                &mut vars,
+                &array_params,
+                &ctx,
+                &procs,
+                &mut used_arrays,
+                &mut used_effects,
+            );
+            if let Err(error) = body_errors {
+                let located = locate_type(error, &p.loc, &p.name);
+                let fatal = matches!(located.kind, Kind::Budget | Kind::Internal);
+                errors.push(located);
+                if !all_errors || fatal {
+                    return errors;
+                }
+            }
+        }
+        for name in used_arrays {
+            if array_params.contains(&name)
+                && !p.reads.contains(&name)
+                && !p.modifies.contains(&name)
+            {
+                record!(
+                    Err(format!(
                         "{}: array {name} must be listed in reads or modifies",
                         p.name
                     )
-                    .into());
-                }
+                    .into()),
+                    &p.loc,
+                    &p.name
+                );
             }
-            for effect in used_effects {
-                if !p.effects.contains(&effect) {
-                    return Err(format!(
+        }
+        for effect in used_effects {
+            if !p.effects.contains(&effect) {
+                record!(
+                    Err(format!(
                         "{}: effect {effect} is used but not declared; add effects {effect}",
                         p.name
                     )
-                    .into());
-                }
+                    .into()),
+                    &p.loc,
+                    &p.name
+                );
             }
-            Ok(())
-        })()
-        .map_err(|e| locate_type(e, &p.loc, &p.name))?;
+        }
     }
     // Self-recursion is allowed only with a decreases measure; mutual
     // recursion cycles are rejected in this slice.
@@ -1613,11 +1723,11 @@ fn typecheck_module(module: &Module) -> R<()> {
         let mut calls = BTreeSet::new();
         collect_calls(&p.body, &mut calls);
         if calls.contains(&p.name) && p.decreases.is_none() {
-            return Err(locate_type(
-                format!("{}: recursive call requires decreases", p.name).into(),
+            record!(
+                Err(format!("{}: recursive call requires decreases", p.name).into()),
                 &p.loc,
-                &p.name,
-            ));
+                &p.name
+            );
         }
         calls.remove(&p.name);
         graph.insert(p.name.clone(), calls);
@@ -1625,8 +1735,11 @@ fn typecheck_module(module: &Module) -> R<()> {
     let mut visiting = BTreeSet::new();
     let mut done = BTreeSet::new();
     for p in &module.procs {
-        visit(&p.name, &graph, &mut visiting, &mut done)
-            .map_err(|e| locate_type(e, &p.loc, &p.name))?;
+        record!(
+            visit(&p.name, &graph, &mut visiting, &mut done),
+            &p.loc,
+            &p.name
+        );
     }
     let mut fun_graph = Map::new();
     for f in &module.funs {
@@ -1637,11 +1750,11 @@ fn typecheck_module(module: &Module) -> R<()> {
             collect_expr_calls(body, &mut calls);
         }
         if calls.contains(&f.name) && f.decreases.is_none() {
-            return Err(locate_type(
-                format!("{}: recursive call requires decreases", f.name).into(),
+            record!(
+                Err(format!("{}: recursive call requires decreases", f.name).into()),
                 &f.loc,
-                &f.name,
-            ));
+                &f.name
+            );
         }
         calls.remove(&f.name);
         fun_graph.insert(f.name.clone(), calls);
@@ -1649,11 +1762,45 @@ fn typecheck_module(module: &Module) -> R<()> {
     let mut visiting = BTreeSet::new();
     let mut done = BTreeSet::new();
     for f in &module.funs {
-        visit(&f.name, &fun_graph, &mut visiting, &mut done)
-            .map_err(|e| locate_type(e, &f.loc, &f.name))?;
+        record!(
+            visit(&f.name, &fun_graph, &mut visiting, &mut done),
+            &f.loc,
+            &f.name
+        );
     }
-    validate_services(module, &funs, &procs, &records, &enums)?;
-    Ok(())
+    record!(
+        validate_services(module, &funs, &procs, &records, &enums),
+        &Loc::default(),
+        ""
+    );
+    errors
+}
+
+pub(super) fn typecheck_module_errors(module: &Module) -> Vec<Diagnostic> {
+    typecheck_module_collect(module, true)
+}
+
+fn typecheck_proc_body(
+    p: &Proc,
+    vars: &mut Map<String, (Ty, bool)>,
+    array_params: &[String],
+    ctx: &TypeCtx<'_>,
+    procs: &Map<String, Proc>,
+    used_arrays: &mut BTreeSet<String>,
+    used_effects: &mut BTreeSet<String>,
+) -> R<()> {
+    check_stmts(
+        &p.body,
+        vars,
+        array_params,
+        &p.modifies,
+        ctx,
+        procs,
+        used_arrays,
+        used_effects,
+        p.out.as_ref(),
+        0,
+    )
 }
 
 fn service_ty_supported(
@@ -4633,7 +4780,131 @@ fn verify_proc(vc: &mut Vc, proc: &Proc) -> R<()> {
     Ok(())
 }
 
-fn run_solver(smt: &SmtBuilder, z3: &str) -> R<()> {
+fn is_fatal_verification_diag(diagnostic: &Diagnostic) -> bool {
+    matches!(
+        diagnostic.kind,
+        Kind::Budget | Kind::Internal | Kind::NotApplicable
+    )
+}
+
+fn solve_one_obligation(
+    smt: &SmtBuilder,
+    prelude: &str,
+    z3: &str,
+    ob: &Check,
+    strict_proofs: bool,
+) -> R<()> {
+    budget::tick()?;
+    if strict_proofs {
+        let variables = smt
+            .decls
+            .iter()
+            .filter_map(|(name, sort)| match sort.as_str() {
+                "Int" => Some((name.clone(), axiom::certificate::VarSort::Int)),
+                "Bool" => Some((name.clone(), axiom::certificate::VarSort::Bool)),
+                _ => None,
+            })
+            .collect();
+        let problem =
+            axiom::certificate::Problem::new(variables, ob.assumptions.clone(), ob.goal.clone());
+        if let Err(error) = axiom::certificate::prove_and_verify(&problem) {
+            return Err(Diagnostic::new(
+                Kind::Unknown,
+                format!("strict proofs: {error} at {}", ob.label),
+            )
+            .with_obligation(ob.obligation.clone()));
+        }
+        return Ok(());
+    }
+    let ms = budget::remaining_ms()?.clamp(100, 5000);
+    let secs = ms.div_ceil(1000).max(1);
+    let mut script = format!(
+        "(set-option :timeout {ms})\n(set-option :memory_max_size {})\n{}",
+        budget::memory_mb(),
+        prelude
+    );
+    script += &format!("; obligation: {}\n", ob.label);
+    for a in &ob.assumptions {
+        script += &format!("(assert {a})\n");
+    }
+    script += &format!("(assert (not {}))\n(check-sat)\n", ob.goal);
+    budget::text(script.len())?;
+    let mut child = Command::new(z3)
+        .args(["-in", "-smt2", &format!("-T:{secs}")])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| Diagnostic::new(Kind::NotApplicable, format!("solver unavailable: {e}")))?;
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(script.as_bytes())
+        .map_err(|e| e.to_string())?;
+    loop {
+        if child.try_wait().map_err(|e| e.to_string())?.is_some() {
+            break;
+        }
+        if let Err(e) = budget::tick() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(e);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    let out = child.wait_with_output().map_err(|e| e.to_string())?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let verdict = stdout.trim();
+    if !stderr.trim().is_empty() || !out.status.success() {
+        if stdout.contains("timeout")
+            || verdict == "unknown"
+            || verdict.contains("timeout")
+            || verdict.is_empty()
+        {
+            return Err(Diagnostic::new(
+                Kind::Unknown,
+                format!("solver timed out at {}", ob.label),
+            )
+            .with_obligation(ob.obligation.clone()));
+        }
+        return Err(Diagnostic::new(
+            Kind::Internal,
+            format!("solver error at {}: {}", ob.label, stderr.trim()),
+        )
+        .with_obligation(ob.obligation.clone()));
+    }
+    match verdict {
+        "unsat" => Ok(()),
+        "sat" => Err(Diagnostic::new(
+            Kind::Refuted(Box::new(Counterexample {
+                obligation: ob.obligation.clone(),
+                inputs: Env::new(),
+                outputs: vec![],
+            })),
+            format!("counterexample: {}", ob.label),
+        )
+        .with_obligation(ob.obligation.clone())),
+        "unknown" | "timeout" => Err(Diagnostic::new(
+            Kind::Unknown,
+            format!("solver returned unknown at {}", ob.label),
+        )
+        .with_obligation(ob.obligation.clone())),
+        other => Err(Diagnostic::new(
+            Kind::Internal,
+            format!("unexpected solver verdict at {}: {other}", ob.label),
+        )
+        .with_obligation(ob.obligation.clone())),
+    }
+}
+
+fn run_solver(
+    smt: &SmtBuilder,
+    z3: &str,
+    all_errors: bool,
+    strict_proofs: bool,
+) -> Vec<Diagnostic> {
     let mut declarations = String::new();
     for (name, sort) in &smt.decls {
         declarations += &format!("(declare-const {name} {sort})\n");
@@ -4643,95 +4914,18 @@ fn run_solver(smt: &SmtBuilder, z3: &str) -> R<()> {
         extra_decls += decl;
         extra_decls.push('\n');
     }
+    let prelude = format!("{}{extra_decls}{declarations}", smt.datatypes);
+    let mut diagnostics = Vec::new();
     for ob in &smt.obligations {
-        budget::tick()?;
-        let ms = budget::remaining_ms()?.clamp(100, 5000);
-        let secs = ms.div_ceil(1000).max(1);
-        let mut script = format!(
-            "(set-option :timeout {ms})\n(set-option :memory_max_size {})\n{}{extra_decls}{declarations}",
-            budget::memory_mb(),
-            smt.datatypes
-        );
-        script += &format!("; obligation: {}\n", ob.label);
-        for a in &ob.assumptions {
-            script += &format!("(assert {a})\n");
-        }
-        script += &format!("(assert (not {}))\n(check-sat)\n", ob.goal);
-        budget::text(script.len())?;
-        let mut child = Command::new(z3)
-            .args(["-in", "-smt2", &format!("-T:{secs}")])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| {
-                Diagnostic::new(Kind::NotApplicable, format!("solver unavailable: {e}"))
-            })?;
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(script.as_bytes())
-            .map_err(|e| e.to_string())?;
-        loop {
-            if child.try_wait().map_err(|e| e.to_string())?.is_some() {
+        if let Err(error) = solve_one_obligation(smt, &prelude, z3, ob, strict_proofs) {
+            let fatal = is_fatal_verification_diag(&error);
+            diagnostics.push(error);
+            if !all_errors || fatal {
                 break;
-            }
-            if let Err(e) = budget::tick() {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(e);
-            }
-            std::thread::sleep(std::time::Duration::from_millis(2));
-        }
-        let out = child.wait_with_output().map_err(|e| e.to_string())?;
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        let verdict = stdout.trim();
-        if !stderr.trim().is_empty() || !out.status.success() {
-            if stdout.contains("timeout") || verdict.is_empty() {
-                return Err(Diagnostic::new(
-                    Kind::Unknown,
-                    format!("solver timed out at {}", ob.label),
-                )
-                .with_obligation(ob.obligation.clone()));
-            }
-            return Err(Diagnostic::new(
-                Kind::Internal,
-                format!("solver error at {}: {}", ob.label, stderr.trim()),
-            )
-            .with_obligation(ob.obligation.clone()));
-        }
-        match verdict {
-            "unsat" => {}
-            "sat" => {
-                return Err(Diagnostic::new(
-                    Kind::Refuted(Box::new(Counterexample {
-                        obligation: ob.obligation.clone(),
-                        inputs: Env::new(),
-                        outputs: vec![],
-                    })),
-                    format!("counterexample: {}", ob.label),
-                )
-                .with_obligation(ob.obligation.clone()));
-            }
-            "unknown" | "timeout" => {
-                return Err(Diagnostic::new(
-                    Kind::Unknown,
-                    format!("solver returned unknown at {}", ob.label),
-                )
-                .with_obligation(ob.obligation.clone()));
-            }
-            other => {
-                return Err(Diagnostic::new(
-                    Kind::Internal,
-                    format!("unexpected solver verdict at {}: {other}", ob.label),
-                )
-                .with_obligation(ob.obligation.clone()));
             }
         }
     }
-    Ok(())
+    diagnostics
 }
 
 fn collect_all_types(
@@ -5367,7 +5561,7 @@ fn solve_proof_queries(
     queries: &[ProofQuery],
     z3: &str,
 ) -> Vec<(u64, ProofKind)> {
-    if queries.is_empty() {
+    if queries.is_empty() || z3.is_empty() {
         return vec![];
     }
     let remaining = match budget::remaining_ms() {
@@ -5508,14 +5702,27 @@ fn collect_proven(vc: &Vc, z3: &str, out: &mut Vec<ProvenObligation>) {
 pub(super) fn verify_module(
     module: Module,
     z3: Option<&str>,
-) -> R<(Module, Vec<String>, Vec<ProvenObligation>)> {
-    let z3 = z3.ok_or_else(|| {
-        Diagnostic::new(
-            Kind::NotApplicable,
-            "SMT solver required for imperative modules; pass --z3 PATH",
-        )
-    })?;
-    typecheck_module(&module)?;
+    all_errors: bool,
+    strict_proofs: bool,
+) -> Result<(Module, Vec<String>, Vec<ProvenObligation>), Vec<Diagnostic>> {
+    let z3 = if strict_proofs {
+        z3.unwrap_or("")
+    } else {
+        match z3 {
+            Some(z3) => z3,
+            None => {
+                return Err(vec![Diagnostic::new(
+                    Kind::NotApplicable,
+                    "SMT solver required for imperative modules; pass --z3 PATH",
+                )]);
+            }
+        }
+    };
+    let proof_solver = if strict_proofs { "" } else { z3 };
+    let type_errors = typecheck_module_collect(&module, all_errors);
+    if !type_errors.is_empty() {
+        return Err(type_errors);
+    }
     let funs: Map<String, Fun> = module
         .funs
         .iter()
@@ -5528,12 +5735,26 @@ pub(super) fn verify_module(
         .collect();
     let records: Map<String, RecordDecl> = all_records_map(&module);
     let enums: Map<String, EnumDecl> = builtin_enums_map(&module);
-    let datatypes =
-        datatype_declarations(&module, &records, &enums).map_err(|d| d.coerce_kind(Kind::Type))?;
+    let datatypes = match datatype_declarations(&module, &records, &enums)
+        .map_err(|d| d.coerce_kind(Kind::Type))
+    {
+        Ok(datatypes) => datatypes,
+        Err(error) => return Err(vec![error]),
+    };
     let mut lines = vec![];
     let mut proven = vec![];
+    let mut diagnostics: Vec<Diagnostic> = Vec::new();
+    let mut stopped = false;
     for rec in &module.records {
-        budget::phase(format!("{}: record invariant verification", rec.name))?;
+        if stopped {
+            break;
+        }
+        if let Err(error) = budget::phase(format!("{}: record invariant verification", rec.name)) {
+            let located = locate_verify(error, &rec.loc, &rec.name).context(rec.name.clone());
+            diagnostics.push(located);
+            stopped = true;
+            break;
+        }
         let mut vc = Vc {
             funs: &funs,
             procs: &procs,
@@ -5553,47 +5774,73 @@ pub(super) fn verify_module(
             rec_assumptions: vec![],
             invariant_stack: vec![],
         };
-        let mut state = State::default();
-        let mut assumptions = vec![];
-        for (fname, fty) in &rec.fields {
-            let sort = sort_of(fty)?;
-            let sym = vc.smt.fresh_const(&format!("rf_{fname}"), &sort);
-            let dom = vc.domain(fty, &sym)?;
-            if dom != "true" {
-                assumptions.push(dom);
+        let built: R<()> = (|| -> R<()> {
+            let mut state = State::default();
+            let mut assumptions = vec![];
+            for (fname, fty) in &rec.fields {
+                let sort = sort_of(fty)?;
+                let sym = vc.smt.fresh_const(&format!("rf_{fname}"), &sort);
+                let dom = vc.domain(fty, &sym)?;
+                if dom != "true" {
+                    assumptions.push(dom);
+                }
+                state.vars.insert(
+                    fname.clone(),
+                    SVal {
+                        term: sym,
+                        ty: fty.clone(),
+                    },
+                );
             }
-            state.vars.insert(
-                fname.clone(),
-                SVal {
-                    term: sym,
-                    ty: fty.clone(),
-                },
-            );
+            let mut previous = "true".to_string();
+            for inv in &rec.invariants {
+                let (t, d) = vc.encode(inv, &state, None, &Map::new(), None)?;
+                let guarded = if previous == "true" {
+                    d
+                } else {
+                    format!("(=> {previous} {d})")
+                };
+                check_defined(
+                    &mut vc,
+                    &assumptions,
+                    guarded,
+                    "record invariant definedness",
+                );
+                previous = and_s(previous, t);
+            }
+            Ok(())
+        })();
+        if let Err(error) = built {
+            let located = locate_verify(error, &rec.loc, &rec.name).context(rec.name.clone());
+            stopped = try_push_verify_diag(located, all_errors, &mut diagnostics);
+            continue;
         }
-        let mut previous = "true".to_string();
-        for inv in &rec.invariants {
-            let (t, d) = vc.encode(inv, &state, None, &Map::new(), None)?;
-            let guarded = if previous == "true" {
-                d
-            } else {
-                format!("(=> {previous} {d})")
-            };
-            check_defined(
-                &mut vc,
-                &assumptions,
-                guarded,
-                "record invariant definedness",
-            );
-            previous = and_s(previous, t);
+        let mut record_ok = true;
+        for error in run_solver(&vc.smt, z3, all_errors, strict_proofs) {
+            let located = locate_verify(error, &rec.loc, &rec.name).context(rec.name.clone());
+            if try_push_verify_diag(located, all_errors, &mut diagnostics) {
+                stopped = true;
+                record_ok = false;
+                break;
+            }
+            record_ok = false;
         }
-        run_solver(&vc.smt, z3)
-            .map_err(|d| locate_verify(d, &rec.loc, &rec.name).context(rec.name.clone()))?;
-        collect_proven(&vc, z3, &mut proven);
-        lines.push(format!("{}: verified record invariant", rec.name));
+        if record_ok {
+            collect_proven(&vc, proof_solver, &mut proven);
+            lines.push(format!("{}: verified record invariant", rec.name));
+        }
     }
     // Verify pure functions first.
     for f in &module.funs {
-        budget::phase(format!("{}: SMT verification", f.name))?;
+        if stopped {
+            break;
+        }
+        if let Err(error) = budget::phase(format!("{}: SMT verification", f.name)) {
+            let located = locate_verify(error, &f.loc, &f.name).context(f.name.clone());
+            diagnostics.push(located);
+            stopped = true;
+            break;
+        }
         let mut vc = Vc {
             funs: &funs,
             procs: &procs,
@@ -5613,20 +5860,49 @@ pub(super) fn verify_module(
             rec_assumptions: vec![],
             invariant_stack: vec![],
         };
-        verify_pure_function(&mut vc, f)
-            .map_err(|d| locate_verify(d, &f.loc, &f.name).context(f.name.clone()))?;
-        run_solver(&vc.smt, z3)
-            .map_err(|d| locate_verify(d, &f.loc, &f.name).context(f.name.clone()))?;
-        collect_proven(&vc, z3, &mut proven);
-        let body = f.body.as_ref().ok_or("missing body")?;
-        lines.push(format!("{}: verified {body}", f.name));
+        if let Err(error) = verify_pure_function(&mut vc, f) {
+            let located = locate_verify(error, &f.loc, &f.name).context(f.name.clone());
+            stopped = try_push_verify_diag(located, all_errors, &mut diagnostics);
+            continue;
+        }
+        let mut verified = true;
+        for error in run_solver(&vc.smt, z3, all_errors, strict_proofs) {
+            let located = locate_verify(error, &f.loc, &f.name).context(f.name.clone());
+            if try_push_verify_diag(located, all_errors, &mut diagnostics) {
+                stopped = true;
+                verified = false;
+                break;
+            }
+            verified = false;
+        }
+        if verified && !stopped {
+            collect_proven(&vc, proof_solver, &mut proven);
+            if let Some(body) = f.body.as_ref() {
+                lines.push(format!("{}: verified {body}", f.name));
+            } else {
+                diagnostics.push(locate_verify(
+                    Diagnostic::new(Kind::Type, format!("{}: explicit body required", f.name)),
+                    &f.loc,
+                    &f.name,
+                ));
+                stopped = true;
+                break;
+            }
+        }
     }
     for p in &module.procs {
+        if stopped {
+            break;
+        }
         if p.external {
             lines.push(format!("{}: external effect proc", p.name));
             continue;
         }
-        budget::phase(format!("{}: SMT verification", p.name))?;
+        if let Err(error) = budget::phase(format!("{}: SMT verification", p.name)) {
+            let located = locate_verify(error, &p.loc, &p.name).context(p.name.clone());
+            diagnostics.push(located);
+            break;
+        }
         let mut vc = Vc {
             funs: &funs,
             procs: &procs,
@@ -5646,12 +5922,38 @@ pub(super) fn verify_module(
             rec_assumptions: vec![],
             invariant_stack: vec![],
         };
-        verify_proc(&mut vc, p)
-            .map_err(|d| locate_verify(d, &p.loc, &p.name).context(p.name.clone()))?;
-        run_solver(&vc.smt, z3)
-            .map_err(|d| locate_verify(d, &p.loc, &p.name).context(p.name.clone()))?;
-        collect_proven(&vc, z3, &mut proven);
-        lines.push(format!("{}: verified proc", p.name));
+        if let Err(error) = verify_proc(&mut vc, p) {
+            let located = locate_verify(error, &p.loc, &p.name).context(p.name.clone());
+            stopped = try_push_verify_diag(located, all_errors, &mut diagnostics);
+            continue;
+        }
+        let mut verified = true;
+        for error in run_solver(&vc.smt, z3, all_errors, strict_proofs) {
+            let located = locate_verify(error, &p.loc, &p.name).context(p.name.clone());
+            if try_push_verify_diag(located, all_errors, &mut diagnostics) {
+                stopped = true;
+                verified = false;
+                break;
+            }
+            verified = false;
+        }
+        if verified && !stopped {
+            collect_proven(&vc, proof_solver, &mut proven);
+            lines.push(format!("{}: verified proc", p.name));
+        }
+    }
+    if !diagnostics.is_empty() {
+        return Err(diagnostics);
     }
     Ok((module, lines, proven))
+}
+
+fn try_push_verify_diag(
+    diagnosed: Diagnostic,
+    all_errors: bool,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> bool {
+    let stop = !all_errors || is_fatal_verification_diag(&diagnosed);
+    diagnostics.push(diagnosed);
+    stop
 }

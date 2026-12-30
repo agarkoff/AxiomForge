@@ -109,9 +109,27 @@ struct Loader {
     stack: Vec<(String, String, String, Span)>,
     total: usize,
     limit: usize,
+    all_errors: bool,
+    errors: Vec<Diagnostic>,
+    structural_failed: bool,
 }
 
 impl Loader {
+    fn record_error(&mut self, error: Diagnostic) -> Diagnostic {
+        if self.all_errors {
+            self.errors.push(error.clone());
+        }
+        error
+    }
+    fn chain_with(&self, display: &str) -> String {
+        let mut parts: Vec<&str> = self
+            .stack
+            .iter()
+            .map(|(_, _, path, _)| path.as_str())
+            .collect();
+        parts.push(display);
+        parts.join(" -> ")
+    }
     fn visit(&mut self, path: &Path, via: Option<(String, String, Span)>) -> R<usize> {
         budget::tick()?;
         let key = std::fs::canonicalize(path)
@@ -133,12 +151,9 @@ impl Loader {
                 via.unwrap_or((current_name, current_path, current_span));
             let error = Diagnostic::module(format!("import cycle: {}", names.join(" -> ")))
                 .context(format!("{attach_name} ({attach_path})"));
-            return Err(locate_load_error(
-                error,
-                &attach_name,
-                &attach_path,
-                attach_span,
-            ));
+            let located = locate_load_error(error, &attach_name, &attach_path, attach_span);
+            self.structural_failed = true;
+            return Err(self.record_error(located));
         }
         let stem = path
             .file_stem()
@@ -154,21 +169,50 @@ impl Loader {
             ))
             .context(display.clone());
             let fallback = via.as_ref().map(|(_, _, span)| *span).unwrap_or_default();
-            return Err(locate_load_error(error, &stem, &display, fallback));
+            let located = locate_load_error(error, &stem, &display, fallback);
+            self.structural_failed = true;
+            return Err(self.record_error(located));
         }
         let remaining = self.limit.saturating_sub(self.total);
-        let source = read_limited(path, remaining).map_err(|e| {
-            let e = e.context(format!("{stem} ({display})"));
-            let fallback = via.as_ref().map(|(_, _, span)| *span).unwrap_or_default();
-            locate_load_error(e, &stem, &display, fallback)
-        })?;
+        let source = match read_limited(path, remaining) {
+            Ok(source) => source,
+            Err(e) => {
+                let chain = self.chain_with(&display);
+                let context = if chain == display {
+                    format!("{stem} ({display})")
+                } else {
+                    format!("{stem} ({chain})")
+                };
+                let e = e.context(context);
+                let fallback = via.as_ref().map(|(_, _, span)| *span).unwrap_or_default();
+                let located = locate_load_error(e, &stem, &display, fallback);
+                self.structural_failed = true;
+                return Err(self.record_error(located));
+            }
+        };
         self.total += source.len();
-        let parsed = parse_module(&source).map_err(|e| {
-            let e = e.coerce_kind(super::outcome::Kind::Module);
-            let span = e.span().unwrap_or_else(|| source_full_span(&source));
-            let e = locate_load_error(e, &stem, &display, span);
-            e.context(format!("{stem} ({display})"))
-        })?;
+        let parsed = if self.all_errors {
+            let (parsed, errors) = parse_module_all(&source);
+            let chain = self.chain_with(&display);
+            for e in errors {
+                let span = e.span().unwrap_or_else(|| source_full_span(&source));
+                let e = locate_load_error(e, &stem, &display, span);
+                let e = if chain == display {
+                    e.context(format!("{stem} ({display})"))
+                } else {
+                    e.context(format!("{stem} ({chain})"))
+                };
+                self.errors.push(e);
+            }
+            parsed
+        } else {
+            parse_module(&source).map_err(|e| {
+                let e = e.coerce_kind(super::outcome::Kind::Module);
+                let span = e.span().unwrap_or_else(|| source_full_span(&source));
+                let e = locate_load_error(e, &stem, &display, span);
+                e.context(format!("{stem} ({display})"))
+            })?
+        };
         let module_span = parsed.span;
         self.stack
             .push((key.clone(), stem.clone(), display.clone(), module_span));
@@ -177,14 +221,31 @@ impl Loader {
         for import in &parsed.imports {
             let target_path = parent.join(format!("{}.ax", import.name));
             if !target_path.is_file() {
-                self.stack.pop();
+                let chain = self
+                    .stack
+                    .iter()
+                    .map(|(_, _, path, _)| path.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" -> ");
+                let context = if chain == display {
+                    format!("{stem} ({display})")
+                } else {
+                    format!("{stem} ({chain})")
+                };
                 let error = Diagnostic::module(format!(
                     "cannot import '{}': file not found: {}",
                     import.name,
                     target_path.display()
                 ))
-                .context(format!("{stem} ({display})"));
-                return Err(locate_load_error(error, &stem, &display, import.loc.span));
+                .context(context);
+                let located = locate_load_error(error, &stem, &display, import.loc.span);
+                if self.all_errors {
+                    self.errors.push(located);
+                    self.structural_failed = true;
+                    continue;
+                }
+                self.stack.pop();
+                return Err(located);
             }
             let target = match self.visit(
                 &target_path,
@@ -192,6 +253,9 @@ impl Loader {
             ) {
                 Ok(target) => target,
                 Err(error) => {
+                    if self.all_errors {
+                        continue;
+                    }
                     self.stack.pop();
                     return Err(error);
                 }
@@ -219,12 +283,51 @@ pub(super) fn load_program(root_path: &str, source_limit: usize) -> R<LoadedProg
         stack: Vec::new(),
         total: 0,
         limit: source_limit,
+        all_errors: false,
+        errors: Vec::new(),
+        structural_failed: false,
     };
     let root = loader.visit(Path::new(root_path), None)?;
     Ok(LoadedProgram {
         modules: loader.modules,
         root,
     })
+}
+
+pub(super) struct LoadAll {
+    pub program: LoadedProgram,
+    pub errors: Vec<Diagnostic>,
+    pub structural_failed: bool,
+}
+
+pub(super) fn load_program_all(root_path: &str, source_limit: usize) -> LoadAll {
+    let mut loader = Loader {
+        modules: Vec::new(),
+        by_key: Map::new(),
+        stack: Vec::new(),
+        total: 0,
+        limit: source_limit,
+        all_errors: true,
+        errors: Vec::new(),
+        structural_failed: false,
+    };
+    let root = match loader.visit(Path::new(root_path), None) {
+        Ok(root) => root,
+        Err(error) => {
+            if loader.errors.is_empty() {
+                loader.errors.push(error);
+            }
+            0
+        }
+    };
+    LoadAll {
+        program: LoadedProgram {
+            modules: loader.modules,
+            root,
+        },
+        errors: loader.errors,
+        structural_failed: loader.structural_failed,
+    }
 }
 
 fn encode_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
@@ -1586,6 +1689,427 @@ pub(super) fn link_program(program: &LoadedProgram) -> R<LinkedProgram> {
         module: combined,
         modules,
     })
+}
+
+fn module_error(
+    source: &SourceModule,
+    chain: &str,
+    span: Span,
+    message: impl Into<String>,
+) -> Diagnostic {
+    let span = if span.is_empty() { source.span } else { span };
+    Diagnostic::module(message)
+        .context(format!("module {} ({chain})", source.name))
+        .with_origin(source.path.clone(), source.name.clone())
+        .with_span(span)
+}
+
+fn build_raws_all(program: &LoadedProgram) -> (Vec<RawInfo>, Vec<Diagnostic>) {
+    let mut errors = Vec::new();
+    if let Err(error) = check_import_cycles(program) {
+        let diagnostic = program
+            .modules
+            .get(program.root)
+            .map(|source| module_error(source, &source.path, source.span, error.to_string()))
+            .unwrap_or(error);
+        errors.push(diagnostic);
+        return (Vec::new(), errors);
+    }
+    let chains = compute_chains(program);
+    let mut name_counts: Map<String, usize> = Map::new();
+    for module in &program.modules {
+        *name_counts.entry(module.name.clone()).or_insert(0) += 1;
+    }
+    let mut raws = Vec::with_capacity(program.modules.len());
+    for (index, source) in program.modules.iter().enumerate() {
+        let (parsed, _parse_errors) = parse_module_all(&source.source);
+        let is_root = index == program.root;
+        let prefix = if is_root {
+            String::new()
+        } else if name_counts.get(&source.name).copied().unwrap_or(0) == 1 {
+            source.name.clone()
+        } else {
+            format!("{}${}", source.name, index)
+        };
+        let mut valid = true;
+        if !is_root && (parsed.funs.iter().any(|f| f.entry) || parsed.procs.iter().any(|p| p.entry))
+        {
+            errors.push(module_error(
+                source,
+                &chains[index],
+                source.span,
+                "entry is only allowed in the root module",
+            ));
+            valid = false;
+        }
+        if !is_root && !parsed.services.is_empty() {
+            errors.push(module_error(
+                source,
+                &chains[index],
+                source.span,
+                "service is only allowed in the root module",
+            ));
+            valid = false;
+        }
+        if parsed.imports.len() != source.imports.len() {
+            errors.push(module_error(
+                source,
+                &chains[index],
+                source.span,
+                format!(
+                    "module {} ({}) import metadata does not match source",
+                    source.name, chains[index]
+                ),
+            ));
+            valid = false;
+        }
+        let mut imports = Map::new();
+        if valid {
+            for (decl, (alias, target)) in parsed.imports.iter().zip(&source.imports) {
+                if &decl.alias != alias || *target >= program.modules.len() {
+                    errors.push(module_error(
+                        source,
+                        &chains[index],
+                        source.span,
+                        format!(
+                            "module {} ({}) import metadata mismatch",
+                            source.name, chains[index]
+                        ),
+                    ));
+                    valid = false;
+                    break;
+                }
+                if program.modules[*target].name != decl.name {
+                    errors.push(module_error(
+                        source,
+                        &chains[index],
+                        source.span,
+                        format!(
+                            "module {} ({}) imports '{}' but snapshot module is '{}'",
+                            source.name, chains[index], decl.name, program.modules[*target].name
+                        ),
+                    ));
+                    valid = false;
+                    break;
+                }
+                imports.insert(alias.clone(), *target);
+            }
+        }
+        if !valid {
+            continue;
+        }
+        let funs = parsed
+            .funs
+            .iter()
+            .map(|f| (f.name.clone(), mangle(&prefix, &f.name)))
+            .collect();
+        let procs = parsed
+            .procs
+            .iter()
+            .map(|p| (p.name.clone(), mangle(&prefix, &p.name)))
+            .collect();
+        let records = parsed
+            .records
+            .iter()
+            .map(|r| (r.name.clone(), mangle(&prefix, &r.name)))
+            .collect();
+        let enums = parsed
+            .enums
+            .iter()
+            .map(|e| (e.name.clone(), mangle(&prefix, &e.name)))
+            .collect();
+        let aliases = parsed.aliases.iter().cloned().collect();
+        let const_names = parsed.consts.iter().map(|c| c.name.clone()).collect();
+        let const_decls = parsed
+            .consts
+            .iter()
+            .map(|c| (c.name.clone(), (c.ty.clone(), c.expr.clone())))
+            .collect();
+        raws.push(RawInfo {
+            name: source.name.clone(),
+            file: source.path.clone(),
+            chain: chains[index].clone(),
+            prefix,
+            imports,
+            funs,
+            procs,
+            records,
+            enums,
+            aliases,
+            const_names,
+            const_decls,
+            parsed,
+        });
+    }
+    (raws, errors)
+}
+
+pub(super) fn link_program_all(
+    program: &LoadedProgram,
+) -> (Option<LinkedProgram>, Vec<Diagnostic>) {
+    let (raws, mut errors) = build_raws_all(program);
+    let n = raws.len();
+    let mut const_exprs: Vec<Map<String, E>> = vec![Map::new(); n];
+    let mut const_tys: Vec<Map<String, Ty>> = vec![Map::new(); n];
+    let has_consts = raws.iter().any(|raw| !raw.const_names.is_empty());
+
+    for index in 0..n {
+        let deps_ok = match check_constant_dependencies(index, &raws) {
+            Ok(()) => true,
+            Err(error) => {
+                errors.push(error);
+                false
+            }
+        };
+        let raw = &raws[index];
+        for name in &raw.const_names {
+            let (raw_ty, raw_expr) = match raw.const_decls.get(name) {
+                Some(decl) => decl,
+                None => {
+                    errors.push(raw_error(raw, format!("unknown constant {name}")));
+                    continue;
+                }
+            };
+            if !deps_ok {
+                continue;
+            }
+            let ty = match resolve_ty_new(index, raw_ty, &raws) {
+                Ok(ty) => ty,
+                Err(error) => {
+                    errors.push(error);
+                    continue;
+                }
+            };
+            let expr = match translate_expr(raw_expr, index, &raws, &const_exprs, &BTreeSet::new())
+                .map_err(|e| e.context(format!("constant {name}")))
+            {
+                Ok(expr) => expr,
+                Err(error) => {
+                    errors.push(error);
+                    continue;
+                }
+            };
+            let wrapped = e(&format!("@typed:{}", encode_ty(&ty)), vec![expr]);
+            const_tys[index].insert(name.clone(), ty);
+            const_exprs[index].insert(name.clone(), wrapped);
+        }
+    }
+
+    let mut combined = Module::default();
+    for index in 0..n {
+        let raw = &raws[index];
+        for record in &raw.parsed.records {
+            let built = (|| -> R<RecordDecl> {
+                let mut fields = Vec::with_capacity(record.fields.len());
+                for (field, ty) in &record.fields {
+                    fields.push((field.clone(), resolve_ty_new(index, ty, &raws)?));
+                }
+                let field_names: BTreeSet<String> =
+                    fields.iter().map(|(name, _)| name.clone()).collect();
+                let invariants = record
+                    .invariants
+                    .iter()
+                    .map(|inv| translate_expr(inv, index, &raws, &const_exprs, &field_names))
+                    .collect::<R<Vec<_>>>()?;
+                let mut loc = record.loc.clone();
+                loc.set_origin(&raw.file, &raw.name, &raw.chain);
+                Ok(RecordDecl {
+                    name: raw.records[&record.name].clone(),
+                    fields,
+                    invariants,
+                    loc,
+                })
+            })();
+            match built {
+                Ok(record) => combined.records.push(record),
+                Err(error) => errors.push(error),
+            }
+        }
+        for decl in &raw.parsed.enums {
+            let built = (|| -> R<EnumDecl> {
+                let mut variants = Vec::with_capacity(decl.variants.len());
+                for (variant, payload) in &decl.variants {
+                    let payload = payload
+                        .iter()
+                        .map(|ty| resolve_ty_new(index, ty, &raws))
+                        .collect::<R<Vec<_>>>()?;
+                    variants.push((variant.clone(), payload));
+                }
+                let mut loc = decl.loc.clone();
+                loc.set_origin(&raw.file, &raw.name, &raw.chain);
+                Ok(EnumDecl {
+                    name: raw.enums[&decl.name].clone(),
+                    variants,
+                    loc,
+                })
+            })();
+            match built {
+                Ok(decl) => combined.enums.push(decl),
+                Err(error) => errors.push(error),
+            }
+        }
+        for function in &raw.parsed.funs {
+            let built = (|| -> R<Fun> {
+                let args = function
+                    .args
+                    .iter()
+                    .map(|(name, ty)| Ok((name.clone(), resolve_ty_new(index, ty, &raws)?)))
+                    .collect::<R<Vec<_>>>()?;
+                let out = resolve_ty_new(index, &function.out, &raws)?;
+                let locals: BTreeSet<String> =
+                    function.args.iter().map(|(name, _)| name.clone()).collect();
+                let p = translate_expr(&function.p, index, &raws, &const_exprs, &locals)?;
+                let q = translate_expr(&function.q, index, &raws, &const_exprs, &locals)?;
+                let decreases = function
+                    .decreases
+                    .as_ref()
+                    .map(|x| translate_expr(x, index, &raws, &const_exprs, &locals))
+                    .transpose()?;
+                let body = function
+                    .body
+                    .as_ref()
+                    .map(|x| translate_expr(x, index, &raws, &const_exprs, &locals))
+                    .transpose()?;
+                let mut loc = function.loc.clone();
+                loc.set_origin(&raw.file, &raw.name, &raw.chain);
+                Ok(Fun {
+                    name: raw.funs[&function.name].clone(),
+                    args,
+                    out,
+                    p,
+                    q,
+                    decreases,
+                    body,
+                    entry: function.entry,
+                    loc,
+                })
+            })();
+            match built {
+                Ok(function) => combined.funs.push(function),
+                Err(error) => errors.push(error),
+            }
+        }
+        for proc in &raw.parsed.procs {
+            let built = (|| -> R<Proc> {
+                let args = proc
+                    .args
+                    .iter()
+                    .map(|(name, ty)| Ok((name.clone(), resolve_ty_new(index, ty, &raws)?)))
+                    .collect::<R<Vec<_>>>()?;
+                let out = proc
+                    .out
+                    .as_ref()
+                    .map(|ty| resolve_ty_new(index, ty, &raws))
+                    .transpose()?;
+                let locals: BTreeSet<String> =
+                    proc.args.iter().map(|(name, _)| name.clone()).collect();
+                let p = translate_expr(&proc.p, index, &raws, &const_exprs, &locals)?;
+                let q = translate_expr(&proc.q, index, &raws, &const_exprs, &locals)?;
+                let decreases = proc
+                    .decreases
+                    .as_ref()
+                    .map(|x| translate_expr(x, index, &raws, &const_exprs, &locals))
+                    .transpose()?;
+                let body = translate_stmts(&proc.body, index, &raws, &const_exprs, &locals)?;
+                let mut loc = proc.loc.clone();
+                loc.set_origin(&raw.file, &raw.name, &raw.chain);
+                Ok(Proc {
+                    name: raw.procs[&proc.name].clone(),
+                    args,
+                    out,
+                    p,
+                    q,
+                    decreases,
+                    reads: proc.reads.clone(),
+                    modifies: proc.modifies.clone(),
+                    effects: proc.effects.clone(),
+                    body,
+                    entry: proc.entry,
+                    external: proc.external,
+                    loc,
+                })
+            })();
+            match built {
+                Ok(proc) => combined.procs.push(proc),
+                Err(error) => errors.push(error),
+            }
+        }
+    }
+
+    if let Some(raw) = raws.get(program.root) {
+        for service in &raw.parsed.services {
+            let built = (|| -> R<ServiceDecl> {
+                let key = resolve_ty_new(program.root, &service.key, &raws)?;
+                let mut loc = service.loc.clone();
+                loc.set_origin(&raw.file, &raw.name, &raw.chain);
+                Ok(ServiceDecl {
+                    name: service.name.clone(),
+                    handler: service.handler.clone(),
+                    key,
+                    loc,
+                })
+            })();
+            match built {
+                Ok(service) => combined.services.push(service),
+                Err(error) => errors.push(error),
+            }
+        }
+    }
+
+    if has_consts {
+        for index in 0..n {
+            let raw = &raws[index];
+            for name in &raw.const_names {
+                let (Some(ty), Some(expr)) = (
+                    const_tys[index].get(name).cloned(),
+                    const_exprs[index].get(name).cloned(),
+                ) else {
+                    continue;
+                };
+                let loc = raw
+                    .parsed
+                    .consts
+                    .iter()
+                    .find(|c| c.name == *name)
+                    .map(|c| {
+                        let mut loc = c.loc.clone();
+                        loc.set_origin(&raw.file, &raw.name, &raw.chain);
+                        loc
+                    })
+                    .unwrap_or_default();
+                combined.funs.push(Fun {
+                    name: format!("{}$const${name}", raw.prefix),
+                    args: vec![],
+                    out: ty,
+                    p: leaf("true"),
+                    q: leaf("true"),
+                    decreases: None,
+                    body: Some(expr),
+                    entry: false,
+                    loc,
+                });
+            }
+        }
+    }
+
+    let modules = raws
+        .iter()
+        .map(|raw| ModuleMeta {
+            name: raw.name.clone(),
+            file: raw.file.clone(),
+            chain: raw.chain.clone(),
+            prefix: raw.prefix.clone(),
+            span: raw.parsed.span,
+        })
+        .collect();
+    assign_node_ids(&mut combined);
+    (
+        Some(LinkedProgram {
+            module: combined,
+            modules,
+        }),
+        errors,
+    )
 }
 
 pub(super) fn annotate_diagnostic(
