@@ -1,0 +1,44 @@
+use super::locate_parent_error;
+use super::options::Options;
+use crate::R;
+use crate::outcome::{Diagnostic, Kind};
+use crate::worker;
+
+pub(super) fn run(args: &[String], options: &Options) -> R<()> {
+    if options.format.is_json() {
+        return run_json_parent(args, options);
+    }
+    worker::supervise(args, &options.limits)
+}
+
+fn run_json_parent(args: &[String], options: &Options) -> R<()> {
+    let captured = worker::supervise_capture(args, &options.limits)
+        .map_err(|e| locate_parent_error(e, options))?;
+    use std::io::Write as _;
+    std::io::stderr()
+        .write_all(&captured.stderr)
+        .map_err(|e| e.to_string())?;
+    if !captured.stdout.is_empty() {
+        std::io::stdout()
+            .write_all(&captured.stdout)
+            .map_err(|e| e.to_string())?;
+        std::io::stdout().flush().map_err(|e| e.to_string())?;
+        if !captured.success {
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+    if !captured.success {
+        return Err(Diagnostic::new(
+            Kind::Internal,
+            format!(
+                "verification worker failed ({}); no result accepted; memory cap {} MiB",
+                captured.status, options.limits.memory_mb
+            ),
+        ));
+    }
+    Err(Diagnostic::new(
+        Kind::Internal,
+        "verification worker produced no JSON document",
+    ))
+}
