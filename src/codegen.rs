@@ -4,6 +4,7 @@
 //! runtime, embedded in the compiler as source, supplies exact integers,
 //! command-line parsing and output, and is linked with the generated object.
 use super::*;
+use crate::proofs::{ElisionMode, ElisionStats, ProofKind, ProofSet};
 use cranelift_codegen::Context;
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::types::I64;
@@ -13,6 +14,7 @@ use cranelift_codegen::ir::{
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_module::{FuncId, Linkage, Module as _, default_libcall_names};
 use cranelift_object::{ObjectBuilder, ObjectModule};
+use std::cell::RefCell;
 use std::collections::{BTreeMap as Map, BTreeSet};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
@@ -689,6 +691,10 @@ struct Cg<'a> {
     func_types: &'a Map<String, Ty>,
     literals: &'a Map<String, usize>,
     layout: &'a Layout,
+    proofs: &'a ProofSet,
+    mode: ElisionMode,
+    stats: &'a RefCell<ElisionStats>,
+    symbol: &'a str,
 }
 
 impl Cg<'_> {
@@ -696,6 +702,46 @@ impl Cg<'_> {
         let fref = self.module.declare_func_in_func(id, b.func);
         let call = b.ins().call(fref, args);
         b.inst_results(call)[0]
+    }
+
+    fn take_guard(&mut self, node: Option<u64>, kind: ProofKind) -> bool {
+        let elided = self.mode == ElisionMode::Release
+            && node.is_some_and(|node_id| self.proofs.is_proven(self.symbol, node_id, kind));
+        self.stats.borrow_mut().record_guard(kind, elided);
+        elided
+    }
+
+    fn emit_proven_index_load(
+        &mut self,
+        b: &mut FunctionBuilder,
+        array: Value,
+        index: Value,
+    ) -> Value {
+        let mem = MemFlagsData::trusted();
+        let one = b.ins().iconst(I64, 1);
+        let tagged_index = b.ins().isub(index, one);
+        let shift = b.ins().iconst(I64, 2);
+        let offset = b.ins().ishl(tagged_index, shift);
+        let data = b.ins().load(I64, mem, array, 8);
+        let address = b.ins().iadd(data, offset);
+        b.ins().load(I64, mem, address, 0)
+    }
+
+    fn emit_proven_index_store(
+        &mut self,
+        b: &mut FunctionBuilder,
+        array: Value,
+        index: Value,
+        value: Value,
+    ) {
+        let mem = MemFlagsData::trusted();
+        let one = b.ins().iconst(I64, 1);
+        let tagged_index = b.ins().isub(index, one);
+        let shift = b.ins().iconst(I64, 2);
+        let offset = b.ins().ishl(tagged_index, shift);
+        let data = b.ins().load(I64, mem, array, 8);
+        let address = b.ins().iadd(data, offset);
+        b.ins().store(mem, value, address, 0);
     }
 
     fn call_func(&mut self, b: &mut FunctionBuilder, id: FuncId, args: &[Value]) -> Value {
@@ -824,7 +870,7 @@ impl Cg<'_> {
                 Ok(t) => Ok(t),
                 Err(_) => self.expr_type(&x.1[2], types),
             },
-            "index" => match self.expr_type(&x.1[0], types)? {
+            op if is_index_op(op) => match self.expr_type(&x.1[0], types)? {
                 Ty::Array(elem) | Ty::Slice(elem) | Ty::List(elem) => Ok(*elem),
                 Ty::Text => Ok(Ty::Text),
                 _ => Err("codegen: index expects an array or slice".into()),
@@ -1098,12 +1144,18 @@ impl Cg<'_> {
             return Ok(b.inst_results(call)[0]);
         }
         match op {
-            "index" => {
+            op if is_index_op(op) => {
                 if x.1.len() != 2 {
                     return Err("codegen: index expects two arguments".into());
                 }
+                let base_ty = self.expr_type(&x.1[0], types)?;
                 let array = self.emit(b, &x.1[0], vals, types)?;
                 let index = self.emit(b, &x.1[1], vals, types)?;
+                if matches!(base_ty, Ty::Array(_) | Ty::Slice(_))
+                    && self.take_guard(index_node_id(op), ProofKind::BoundsRead)
+                {
+                    return Ok(self.emit_proven_index_load(b, array, index));
+                }
                 Ok(self.call_rt(b, self.rt.array_get, &[array, index]))
             }
             "field" => {
@@ -1502,6 +1554,30 @@ impl Cg<'_> {
     }
 }
 
+fn dump_clif(ctx: &Context, name: &str) {
+    let Ok(dir) = std::env::var("AXIOM_DUMP_CLIF") else {
+        return;
+    };
+    if dir.is_empty() {
+        return;
+    }
+    let safe: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let _ = std::fs::create_dir_all(&dir);
+    let _ = std::fs::write(
+        std::path::Path::new(&dir).join(format!("{safe}.clif")),
+        format!("{}\n", ctx.func.display()),
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
 fn define_function(
     module: &mut ObjectModule,
@@ -1510,6 +1586,9 @@ fn define_function(
     func_types: &Map<String, Ty>,
     literals: &Map<String, usize>,
     layout: &Layout,
+    proofs: &ProofSet,
+    mode: ElisionMode,
+    stats: &RefCell<ElisionStats>,
     f: &Fun,
     id: FuncId,
 ) -> R<()> {
@@ -1542,6 +1621,10 @@ fn define_function(
                 func_types,
                 literals,
                 layout,
+                proofs,
+                mode,
+                stats,
+                symbol: &f.name,
             };
             cg.emit(&mut b, body, &vals, &types)?
         };
@@ -1550,6 +1633,7 @@ fn define_function(
         b.seal_all_blocks();
         b.finalize(cfg);
     }
+    dump_clif(&ctx, &f.name);
     module
         .define_function(id, &mut ctx)
         .map_err(|e| format!("codegen: {e}"))?;
@@ -1568,6 +1652,9 @@ fn define_entry(
     func_types: &Map<String, Ty>,
     literals: &Map<String, usize>,
     layout: &Layout,
+    proofs: &ProofSet,
+    mode: ElisionMode,
+    stats: &RefCell<ElisionStats>,
     f: &Fun,
     target_id: FuncId,
     entry_id: FuncId,
@@ -1604,6 +1691,10 @@ fn define_entry(
                 func_types,
                 literals,
                 layout,
+                proofs,
+                mode,
+                stats,
+                symbol: &f.name,
             };
             for (name, ty) in &f.args {
                 if let Ty::Int(lower, upper) = ty {
@@ -1649,6 +1740,7 @@ fn define_entry(
         b.seal_all_blocks();
         b.finalize(cfg);
     }
+    dump_clif(&ctx, &format!("__entry_fun_{}", f.name));
     module
         .define_function(entry_id, &mut ctx)
         .map_err(|e| format!("codegen: {e}"))?;
@@ -1786,6 +1878,7 @@ fn emit_proc_stmts(
                 array,
                 index,
                 value,
+                node,
             } => {
                 let vals = snapshot(b, vars);
                 let ptr = *vals
@@ -1793,7 +1886,15 @@ fn emit_proc_stmts(
                     .ok_or_else(|| format!("codegen: unknown array {array}"))?;
                 let idx = cg.emit(b, index, &vals, types)?;
                 let val = cg.emit(b, value, &vals, types)?;
-                let _ = cg.call_rt(b, cg.rt.array_set, &[ptr, idx, val]);
+                let is_array = types
+                    .get(array)
+                    .is_some_and(|ty| matches!(ty, Ty::Array(_) | Ty::Slice(_)));
+                if is_array && cg.take_guard((*node != 0).then_some(*node), ProofKind::BoundsWrite)
+                {
+                    cg.emit_proven_index_store(b, ptr, idx, val);
+                } else {
+                    let _ = cg.call_rt(b, cg.rt.array_set, &[ptr, idx, val]);
+                }
             }
             Stmt::Assert(cond) => {
                 let vals = snapshot(b, vars);
@@ -2087,6 +2188,9 @@ fn define_proc_function(
     func_types: &Map<String, Ty>,
     literals: &Map<String, usize>,
     layout: &Layout,
+    proofs: &ProofSet,
+    mode: ElisionMode,
+    stats: &RefCell<ElisionStats>,
     p: &Proc,
     id: FuncId,
 ) -> R<()> {
@@ -2121,6 +2225,10 @@ fn define_proc_function(
                 func_types,
                 literals,
                 layout,
+                proofs,
+                mode,
+                stats,
+                symbol: &p.name,
             };
             let mut loops: Vec<LoopCtx> = vec![];
             emit_proc_stmts(
@@ -2135,6 +2243,7 @@ fn define_proc_function(
         b.seal_all_blocks();
         b.finalize(cfg);
     }
+    dump_clif(&ctx, &p.name);
     module
         .define_function(id, &mut ctx)
         .map_err(|e| format!("codegen: {e}"))?;
@@ -2185,6 +2294,9 @@ fn define_proc_entry(
     func_types: &Map<String, Ty>,
     literals: &Map<String, usize>,
     layout: &Layout,
+    proofs: &ProofSet,
+    mode: ElisionMode,
+    stats: &RefCell<ElisionStats>,
     p: &Proc,
     target_id: FuncId,
     entry_id: FuncId,
@@ -2221,6 +2333,10 @@ fn define_proc_entry(
                 func_types,
                 literals,
                 layout,
+                proofs,
+                mode,
+                stats,
+                symbol: &p.name,
             };
             for (name, ty) in &p.args {
                 if let Ty::Int(lower, upper) = ty {
@@ -2268,6 +2384,7 @@ fn define_proc_entry(
         b.seal_all_blocks();
         b.finalize(cfg);
     }
+    dump_clif(&ctx, &format!("__entry_proc_{}", p.name));
     module
         .define_function(entry_id, &mut ctx)
         .map_err(|e| format!("codegen: {e}"))?;
@@ -2282,6 +2399,9 @@ fn define_service_entry(
     func_types: &Map<String, Ty>,
     literals: &Map<String, usize>,
     layout: &Layout,
+    proofs: &ProofSet,
+    mode: ElisionMode,
+    stats: &RefCell<ElisionStats>,
     handler: EntryTarget<'_>,
     target_id: FuncId,
     wrapper_id: FuncId,
@@ -2318,6 +2438,10 @@ fn define_service_entry(
                 func_types,
                 literals,
                 layout,
+                proofs,
+                mode,
+                stats,
+                symbol: handler.name(),
             };
             for (name, ty) in args {
                 if let Ty::Int(lower, upper) = ty {
@@ -2363,6 +2487,7 @@ fn define_service_entry(
         b.seal_all_blocks();
         b.finalize(cfg);
     }
+    dump_clif(&ctx, &format!("__service_{}", handler.name()));
     module
         .define_function(wrapper_id, &mut ctx)
         .map_err(|e| format!("codegen: {e}"))?;
@@ -2566,7 +2691,10 @@ fn emit_object(
     module_src: &Module,
     entry: Option<EntryTarget<'_>>,
     service: Option<&ServiceDecl>,
-) -> R<(Vec<u8>, EntryMeta)> {
+    proofs: &ProofSet,
+    mode: ElisionMode,
+) -> R<(Vec<u8>, EntryMeta, ElisionStats)> {
+    let stats = RefCell::new(ElisionStats::new(mode, proofs.digest()));
     let isa_builder = cranelift_native::builder_with_options(false)
         .map_err(|e| format!("codegen: unsupported native target: {e}"))?;
     let isa = isa_builder
@@ -2655,6 +2783,9 @@ fn emit_object(
             &func_types,
             &literals,
             &layout,
+            proofs,
+            mode,
+            &stats,
             f,
             func_ids[&f.name],
         )?;
@@ -2670,6 +2801,9 @@ fn emit_object(
             &func_types,
             &literals,
             &layout,
+            proofs,
+            mode,
+            &stats,
             p,
             func_ids[&p.name],
         )?;
@@ -2684,6 +2818,9 @@ fn emit_object(
                 &func_types,
                 &literals,
                 &layout,
+                proofs,
+                mode,
+                &stats,
                 f,
                 func_ids[&f.name],
                 entry_id,
@@ -2695,6 +2832,9 @@ fn emit_object(
                 &func_types,
                 &literals,
                 &layout,
+                proofs,
+                mode,
+                &stats,
                 p,
                 func_ids[&p.name],
                 entry_id,
@@ -2720,6 +2860,9 @@ fn emit_object(
             &func_types,
             &literals,
             &layout,
+            proofs,
+            mode,
+            &stats,
             handler,
             func_ids[&service.handler],
             service_id,
@@ -2755,12 +2898,17 @@ fn emit_object(
     let bytes = product
         .emit()
         .map_err(|e| format!("codegen: object emission failed: {e}"))?;
-    Ok((bytes, meta))
+    Ok((bytes, meta, stats.into_inner()))
 }
 
 static BUILD_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-pub(super) fn compile(module: &Module, out: &str) -> R<String> {
+pub(super) fn compile(
+    module: &Module,
+    out: &str,
+    proofs: &ProofSet,
+    mode: ElisionMode,
+) -> R<(String, ElisionStats)> {
     let service = match module.services.as_slice() {
         [] => None,
         [service] => Some(service),
@@ -2796,7 +2944,7 @@ pub(super) fn compile(module: &Module, out: &str) -> R<String> {
         (None, Some(entry)) => entry.name().to_string(),
         _ => unreachable!(),
     };
-    let (object, meta) = emit_object(module, entry, service)?;
+    let (object, meta, stats) = emit_object(module, entry, service, proofs, mode)?;
     let unique = format!(
         "{}-{}",
         std::process::id(),
@@ -2887,5 +3035,5 @@ pub(super) fn compile(module: &Module, out: &str) -> R<String> {
     })();
     let _ = std::fs::remove_dir_all(&dir);
     result?;
-    Ok(entry_name)
+    Ok((entry_name, stats))
 }

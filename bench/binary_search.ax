@@ -1,0 +1,40 @@
+// Binary-search benchmark: repeats the verified binary search loop over
+// a sorted array. Requires sortedness, proves every a[mid] is in bounds.
+fn sorted(a: Array<Integer>) -> Bool
+    ensure result == (forall i in 0..length(a) - 1 :: forall j in i..length(a) - 1 :: a[i] <= a[j])
+    body forall i in 0..length(a) - 1 :: forall j in i..length(a) - 1 :: a[i] <= a[j]
+
+entry proc search_loop(a: Array<Integer>, rounds: Integer) -> Integer
+    require sorted(a)
+    require rounds >= 0
+    ensure true
+    reads a
+{
+    var r: Integer := 0;
+    var found: Integer := 0;
+    while r < rounds
+        invariant 0 <= r and r <= rounds
+        decreases rounds - r
+    {
+        var lo: Integer := 0;
+        var hi: Integer := length(a) - 1;
+        var key: Integer := r;
+        while lo <= hi
+            invariant 0 <= lo and hi < length(a)
+            invariant lo <= hi + 1
+            decreases hi - lo + 1
+        {
+            var mid: Integer := lo + (hi - lo) / 2;
+            if a[mid] < key {
+                lo := mid + 1;
+            } else if a[mid] > key {
+                hi := mid - 1;
+            } else {
+                found := found + mid;
+                break;
+            }
+        }
+        r := r + 1;
+    }
+    return found;
+}

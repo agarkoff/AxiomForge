@@ -8,6 +8,7 @@ type Env = Map<String, N>;
 mod budget;
 mod inspect;
 mod modules;
+mod proofs;
 mod registry;
 pub(crate) use cli::{args_format_json, sha256_hex, write_stdout_json};
 use registry::{builtin_enums_map, builtin_json_enum, builtin_records, builtin_records_map};
@@ -35,6 +36,14 @@ impl Ty {
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct E(String, Vec<E>);
+pub(crate) fn is_index_op(op: &str) -> bool {
+    op == "index" || op.starts_with("index#")
+}
+
+pub(crate) fn index_node_id(op: &str) -> Option<u64> {
+    op.strip_prefix("index#")?.parse().ok()
+}
+
 fn e(s: &str, v: Vec<E>) -> E {
     E(s.into(), v)
 }
@@ -59,7 +68,7 @@ impl std::fmt::Display for E {
                 write!(f, "{s}")
             }
             "if" => write!(f, "(if {} then {} else {})", a[0], a[1], a[2]),
-            "index" => write!(f, "({}[{}])", a[0], a[1]),
+            s if is_index_op(s) => write!(f, "({}[{}])", a[0], a[1]),
             "forall_b" => write!(f, "(forall {} in {}..{} :: {})", a[0], a[1], a[2], a[3]),
             "exists_b" => write!(f, "(exists {} in {}..{} :: {})", a[0], a[1], a[2], a[3]),
             "forall_u" => write!(f, "(forall {}: Integer :: {})", a[0], a[1]),
@@ -204,6 +213,7 @@ enum Stmt {
         array: String,
         index: E,
         value: E,
+        node: u64,
     },
     If {
         cond: E,
@@ -1000,6 +1010,7 @@ impl Parser {
                 array: name,
                 index,
                 value,
+                node: 0,
             });
         }
         Err(format!("expected assignment to {name}").into())

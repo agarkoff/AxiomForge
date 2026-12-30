@@ -1,0 +1,24 @@
+// Text/JSON benchmark: repeated split/join, substring search and JSON round-trip.
+entry proc text_json(rounds: Integer) -> Integer
+    require rounds >= 0
+    ensure true
+{
+    var i: Integer := 0;
+    var checksum: Integer := 0;
+    while i < rounds
+        invariant 0 <= i and i <= rounds
+        decreases rounds - i
+    {
+        let parts: List<Text> = split("alpha,beta,,gamma", ",");
+        let joined: Text = join(parts, "|");
+        let pos: Integer = text_index_of(joined, "gamma");
+        let parsed: Result<Json, Text> = json_parse("{\"name\":\"deposit\",\"amount\":1500}");
+        let n: Integer = match parsed {
+            Ok(value) => length(json_encode(value)),
+            Err(message) => 0
+        };
+        checksum := checksum + length(joined) + pos + n;
+        i := i + 1;
+    }
+    return checksum;
+}

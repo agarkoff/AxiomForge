@@ -6,6 +6,7 @@ use crate::budget;
 use crate::imp;
 use crate::modules;
 use crate::outcome;
+use crate::proofs::ProofSet;
 
 pub(super) fn run(mut options: Options) -> R<()> {
     use std::io::BufRead;
@@ -28,15 +29,17 @@ pub(super) fn run(mut options: Options) -> R<()> {
         let linked = modules::link_program(&loaded)
             .map_err(|error| modules::annotate_program_error(error, &loaded))?;
         let metas = linked.modules;
-        let (verified_module, lines) = imp::verify_module(linked.module, options.z3.as_deref())
-            .map_err(|error| modules::annotate_diagnostic(error, &metas))?;
+        let (verified_module, lines, proven) =
+            imp::verify_module(linked.module, options.z3.as_deref())
+                .map_err(|error| modules::annotate_diagnostic(error, &metas))?;
         let marker = if let Some(path) = &options.emit_verified {
             let mut bodies = String::new();
             for f in &verified_module.funs {
                 let body = f.body.as_ref().ok_or("internal: missing verified body")?;
                 bodies.push_str(&format!("{}\t{}\n", f.name, body));
             }
-            let artifact = modules::encode_artifact(&loaded, &bodies);
+            let proofs = ProofSet::new(modules::snapshot_sha256(&loaded), proven);
+            let artifact = modules::encode_artifact(&loaded, &bodies, &proofs);
             std::fs::write(path, &artifact).map_err(|e| e.to_string())?;
             Some(format!("{ARTIFACT_MARKER}{}", sha256_hex(&artifact)))
         } else {

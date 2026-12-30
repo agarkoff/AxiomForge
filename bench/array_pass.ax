@@ -1,0 +1,41 @@
+// Array-heavy benchmark: probes a window of 32 elements on every iteration.
+// Over 10^6 iterations that is 32 * 10^6 array reads. Every index is a
+// constant proven inside the array by `require length(a) >= 33`, so release
+// elides all 32 read guards; guard mode calls the checked runtime helper.
+entry proc array_pass(a: Array<Integer>, n: Integer) -> Integer
+    require length(a) >= 33
+    require n >= 0
+    ensure true
+    reads a
+{
+    var i: Integer := 0;
+    var hits: Integer := 0;
+    var ok: Bool := true;
+    while i < n
+        invariant 0 <= i and i <= n
+        decreases n - i
+    {
+        ok := true;
+        ok := ok and a[0] == a[1];
+        ok := ok and a[2] == a[3];
+        ok := ok and a[4] == a[5];
+        ok := ok and a[6] == a[7];
+        ok := ok and a[8] == a[9];
+        ok := ok and a[10] == a[11];
+        ok := ok and a[12] == a[13];
+        ok := ok and a[14] == a[15];
+        ok := ok and a[16] == a[17];
+        ok := ok and a[18] == a[19];
+        ok := ok and a[20] == a[21];
+        ok := ok and a[22] == a[23];
+        ok := ok and a[24] == a[25];
+        ok := ok and a[26] == a[27];
+        ok := ok and a[28] == a[29];
+        ok := ok and a[30] == a[32];
+        if ok {
+            hits := hits + 1;
+        }
+        i := i + 1;
+    }
+    return hits;
+}
