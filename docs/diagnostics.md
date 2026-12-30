@@ -34,6 +34,7 @@ axiom check|compile FILE [--z3 PATH] [--out PATH] [бюджет...]
 | `AX3xxx` | модули, импорт, константы, снимок исходников |
 | `AX4xxx` | контракты и обязательства: опровержение, `unknown`, бюджет, решатель |
 | `AX5xxx` | ввод CLI, рантайм-адаптер, внутренние ошибки |
+| `AX6xxx` | предупреждения `axiom lint` (`severity: "warning"`, не влияют на вердикты `check`/`compile`/`test`; [docs/evolution-tooling.md](evolution-tooling.md)) |
 
 `Kind` в `src/outcome.rs` расширяется до источника кода: синтаксис, тип, модуль, `Refuted`, `NotApplicable`, `Unknown`, `Budget`, `Internal`. Для каждого обязательства сохраняется его вид (`Postcondition`, `Precondition`, `Invariant`, `LoopInvariant`, `Decreases`, `Call` и т. д.), а не только `Postcondition` текущего среза.
 
@@ -84,6 +85,10 @@ axiom check|compile FILE [--z3 PATH] [--out PATH] [бюджет...]
 Правила формата:
 
 - Контракт ответа — `code`, `kind`, `severity`, `span`, `file`, `module`, `symbol`, `obligation`, `counterexample`, `context`, `budget`; `message` предназначен для человека и может меняться без смены версии схемы.
+- Аддитивные объекты верхнего уровня; при отсутствии применимости поле опускается, а не пишется как `null`. При наличии следуют в фиксированном порядке после `budget`: `cache`, затем `elision`.
+  - `cache` — счётчики кэша доказательств (`docs/incremental-verification.md`, V2): `enabled` (bool), `hits`, `misses`, `writes`, `reused_refuted`, `verified_hits` (неотрицательные целые числа).
+  - `elision` — статистика устранения доказанных проверок (`docs/check-elision.md`, S1–S4): `mode` (`"guards"` | `"release"`), `guards_total`, `guards_elided`, `by_kind` (объект «имя вида проверки» → число, ключи в детерминированном лексикографическом порядке), `proofs_digest` (строка).
+- Аддитивные поля не меняют существующие поля и коды; сериализация при их отсутствии побайтово совпадает с прежней.
 - Точные целые в `counterexample` и `budget` передаются десятичными строками, чтобы не терять разрядность при разборе JSON стандартными парсерами.
 - `kind` различает `Refuted`, `Unknown`, `Budget`, `NotApplicable`, `InvalidInput`/синтаксис/тип/модуль; по `kind` и `code` агент отличает «программа неверна» от «доказать не удалось».
 - `counterexample` присутствует только у подтверждённого опровержения; свидетельство, не подтверждённое перепроверкой по семантике ядра, не выдаётся за ошибку программы (см. `README.md`, §«Независимость от решателя», п. 4).
@@ -105,4 +110,19 @@ axiom check|compile FILE [--z3 PATH] [--out PATH] [бюджет...]
 - LSP/редакторская интеграция — отдельный инструмент поверх того же JSON и позиций.
 - Новые методы доказательства и изменение бюджета — вне этого плана; `--all-errors` пользуется существующим общим бюджетом.
 - Воспроизведение и минимизация контрпримеров, генерация тестовых входов из контрактов (`--seed`, shrinking, replay-токен) — отдельный план [docs/test-inputs.md](test-inputs.md); протокол `counterexample` здесь служит для него общим форматом.
-- Кэш доказательств и счётчики `cache` в `--stats`/JSON (схема `axiom.proof-cache.v1`, `axiom check FILE SYM...`, `--changed`, `axiom test --changed`) — отдельный план [docs/incremental-verification.md](incremental-verification.md); при срезе V2 в схему `axiom.diagnostics.v1` добавляется аддитивный объект `cache`, существующие поля и коды не меняются.
+- Кэш доказательств и счётчики `cache` в `--stats`/JSON (схема `axiom.proof-cache.v1`, `axiom check FILE SYM...`, `--changed`, `axiom test --changed`) — отдельный план [docs/incremental-verification.md](incremental-verification.md); контракт аддитивного объекта `cache` в схеме `axiom.diagnostics.v1` зафиксирован в §5, наполнение — при срезе V2, существующие поля и коды не меняются.
+
+## 8. Состояние реализации
+
+Статус срезов на текущем дереве (проверено `cargo test --test diagnostics`: 6 тестов зелёные, Z3 из `.tools\bin\z3.exe`):
+
+| Срез | Статус | Что сделано / что осталось |
+| --- | --- | --- |
+| D1. Позиции, коды, JSON | **Реализован** | `Position`/`Span` (строка/столбец/байт), `Kind::code` (`AX1000`, `AX1001`, `AX2001`, `AX3001`, `AX4101`–`AX4104`, `AX5001`, `AX5000`), `Span`/`file`/`module`/`symbol`/`obligation` в `Diagnostic`, `obligation.name()` для видов обязательств, `--format=text\|json` (схема `axiom.diagnostics.v1`, один JSON-документ в stdout, stderr отдельно), `--format=json` для `compile`, коды выхода 2/3/4 и запрет выпуска артефакта сохранены, text-вывод не изменился |
+| D2. `--all-errors` по обязательствам | Не начат | Флаг не принимается; проверка по-прежнему останавливается на первом нарушении |
+| D3. `--all-errors` для разбора/типов/модулей | Не начат | Сбор нескольких ошибок до SMT не реализован |
+| D4. Бюджет и `unknown` в JSON | **Частично** | `Refuted`/`Unknown`/`Budget`/`NotApplicable` различаются в JSON, `budget` при `--stats` содержит `phase`, тесты бюджета и `NotApplicable` есть; отдельного теста сценария `unknown` от решателя нет |
+| D5. Совместимость с `compile` и артефактом | **Частично** | `compile --format=json` выдаёт `status: "ok"` после успешной проверки; тесты `compile` в JSON-режиме (успех без изменения `AXIOM_VERIFIED_V2`, отказ без `.exe`) в `tests/diagnostics.rs` ещё не добавлены |
+| Контракт аддитивных полей (`cache`, `elision`) | **Реализован** | `CacheReport`, `ElisionReport`/`ElisionMode`, `ReportExtras`, `outcome::document_with`; при отсутствии полей байты документа прежние, `by_kind` сортируется, юнит-тесты в `src/outcome.rs`; наполнение — в срезах V2 и E |
+
+Следующий шаг по плану: D2 → D3, затем закрыть D4 (`unknown`) и D5 (тесты `compile --format=json`).
