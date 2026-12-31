@@ -75,8 +75,9 @@ fn run_normal(
             let body = f.body.as_ref().ok_or("internal: missing verified body")?;
             bodies.push_str(&format!("{}\t{}\n", f.name, body));
         }
-        let proofs = ProofSet::new(modules::snapshot_sha256(&loaded), proven);
-        let artifact = modules::encode_artifact(&loaded, &bodies, &proofs);
+        let artifact_program = modules::sanitize_for_artifact(&loaded);
+        let proofs = ProofSet::new(modules::snapshot_sha256(&artifact_program), proven);
+        let artifact = modules::encode_artifact(&artifact_program, &bodies, &proofs);
         std::fs::write(path, &artifact).map_err(|e| e.to_string())?;
         Some(format!("{ARTIFACT_MARKER}{}", sha256_hex(&artifact)))
     } else {
@@ -193,12 +194,14 @@ fn run_all_errors(
                                     };
                                     bodies.push_str(&format!("{}\t{}\n", f.name, body));
                                 }
+                                let artifact_program =
+                                    modules::sanitize_for_artifact(&loaded.program);
                                 let proofs = ProofSet::new(
-                                    modules::snapshot_sha256(&loaded.program),
+                                    modules::snapshot_sha256(&artifact_program),
                                     proven,
                                 );
                                 let artifact =
-                                    modules::encode_artifact(&loaded.program, &bodies, &proofs);
+                                    modules::encode_artifact(&artifact_program, &bodies, &proofs);
                                 match std::fs::write(path, &artifact) {
                                     Ok(()) => {
                                         Some(format!("{ARTIFACT_MARKER}{}", sha256_hex(&artifact)))

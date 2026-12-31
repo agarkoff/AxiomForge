@@ -778,9 +778,112 @@ pub fn baseline_key(root_path: &str) -> String {
     sha256_hex(canonical.to_string_lossy().as_bytes())
 }
 
+pub const TEST_BASELINE_SCHEMA: &str = "axiom.test-selection.v1";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TestBaseline {
+    pub schema: String,
+    pub snapshot: String,
+    pub symbols: BTreeMap<String, SymbolHashes>,
+    pub tests: BTreeMap<String, SymbolHashes>,
+}
+
+fn symbol_map_json(map: &BTreeMap<String, SymbolHashes>) -> Json {
+    Json::Object(
+        map.iter()
+            .map(|(name, hashes)| {
+                (
+                    name.clone(),
+                    Json::object([
+                        ("contract", Json::String(hashes.contract.clone())),
+                        ("body", Json::String(hashes.body.clone())),
+                    ]),
+                )
+            })
+            .collect(),
+    )
+}
+
+fn parse_symbol_map(value: &Json) -> CacheResult<BTreeMap<String, SymbolHashes>> {
+    let mut symbols = BTreeMap::new();
+    for (name, value) in value.as_object()? {
+        let fields = value.as_object()?;
+        symbols.insert(
+            name.clone(),
+            SymbolHashes {
+                contract: field_string(fields, "contract")?,
+                body: field_string(fields, "body")?,
+            },
+        );
+    }
+    Ok(symbols)
+}
+
+impl TestBaseline {
+    pub fn new(snapshot: impl Into<String>) -> Self {
+        Self {
+            schema: TEST_BASELINE_SCHEMA.to_string(),
+            snapshot: snapshot.into(),
+            symbols: BTreeMap::new(),
+            tests: BTreeMap::new(),
+        }
+    }
+
+    pub fn to_json(&self) -> String {
+        Json::object([
+            ("schema", Json::String(self.schema.clone())),
+            ("snapshot", Json::String(self.snapshot.clone())),
+            ("symbols", symbol_map_json(&self.symbols)),
+            ("tests", symbol_map_json(&self.tests)),
+        ])
+        .to_json()
+    }
+
+    pub fn from_json(text: &str) -> CacheResult<Self> {
+        let value = Json::parse(text)?;
+        let map = value.as_object()?;
+        let schema = field_string(map, "schema")?;
+        if schema != TEST_BASELINE_SCHEMA {
+            return Err(CacheError::new("unsupported test baseline schema"));
+        }
+        let snapshot = field_string(map, "snapshot")?;
+        let symbols = parse_symbol_map(
+            map.get("symbols")
+                .ok_or_else(|| CacheError::new("test baseline.symbols missing"))?,
+        )?;
+        let tests = parse_symbol_map(
+            map.get("tests")
+                .ok_or_else(|| CacheError::new("test baseline.tests missing"))?,
+        )?;
+        Ok(Self {
+            schema,
+            snapshot,
+            symbols,
+            tests,
+        })
+    }
+}
+
 pub fn baseline_path(dir: &Path, root_path: &str) -> PathBuf {
     dir.join("baselines")
         .join(format!("{}.json", baseline_key(root_path)))
+}
+
+pub fn test_baseline_path(dir: &Path, root_path: &str) -> PathBuf {
+    dir.join("test-baselines")
+        .join(format!("{}.json", baseline_key(root_path)))
+}
+
+pub fn load_test_baseline(dir: &Path, root_path: &str) -> Option<TestBaseline> {
+    let text = fs::read_to_string(test_baseline_path(dir, root_path)).ok()?;
+    TestBaseline::from_json(&text).ok()
+}
+
+pub fn save_test_baseline(dir: &Path, root_path: &str, baseline: &TestBaseline) -> CacheResult<()> {
+    if baseline.schema != TEST_BASELINE_SCHEMA || baseline.snapshot.is_empty() {
+        return Err(CacheError::new("refusing to store invalid test baseline"));
+    }
+    write_small_atomic(&test_baseline_path(dir, root_path), &baseline.to_json())
 }
 
 pub fn load_baseline(dir: &Path, root_path: &str) -> Option<Baseline> {
@@ -900,7 +1003,7 @@ fn managed_files(dir: &Path) -> Vec<ManagedFile> {
             && dir_name
                 .bytes()
                 .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
-        let is_baselines = dir_name == "baselines";
+        let is_baselines = dir_name == "baselines" || dir_name == "test-baselines";
         let is_solvers = dir_name == "solvers";
         let is_proof_sat = dir_name == "proof-sat";
         if !is_shard && !is_baselines && !is_solvers && !is_proof_sat {
@@ -997,6 +1100,7 @@ fn cleanup_empty_dirs(dir: &Path) {
         }
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
         let managed = name == "baselines"
+            || name == "test-baselines"
             || name == "solvers"
             || name == "proof-sat"
             || (name.len() == 2 && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));

@@ -827,7 +827,7 @@ fn targeted_check_and_unknown_symbol_exit_codes() {
     assert_eq!(out.status.code(), Some(2));
     assert_eq!(str_value(field(&rejected, "status")), "rejected");
     let diagnostic = &field(&rejected, "diagnostics").as_array().unwrap()[0];
-    assert_eq!(str_value(field(diagnostic, "code")), "AX5201");
+    assert_eq!(str_value(field(diagnostic, "code")), "AX5202");
     assert_eq!(str_value(field(diagnostic, "kind")), "InvalidInput");
     assert_eq!(str_value(field(diagnostic, "file")), source_text);
 

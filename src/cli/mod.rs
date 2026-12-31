@@ -8,6 +8,7 @@ mod verify;
 
 use crate::R;
 use crate::budget;
+use crate::guide;
 use crate::inspect;
 use crate::outcome::{self, Diagnostic};
 use options::{Command, Options};
@@ -15,6 +16,9 @@ use options::{Command, Options};
 pub(crate) use artifact::sha256_hex;
 
 pub(crate) fn main(args: Vec<String>) -> i32 {
+    if args.first().is_some_and(|command| command == "guide") {
+        return guide::main(args.into_iter().skip(1).collect());
+    }
     if args
         .first()
         .is_some_and(|command| command == "map" || command == "show")
@@ -23,6 +27,9 @@ pub(crate) fn main(args: Vec<String>) -> i32 {
     }
     if args.first().is_some_and(|command| command == "cache") {
         return cache_cmd::main(args);
+    }
+    if args.first().is_some_and(|command| command == "test") {
+        return crate::testing::main(args);
     }
     let json_mode = args_format_json(&args);
     let want_stats = args.iter().any(|a| a == "--stats");

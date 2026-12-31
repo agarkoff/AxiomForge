@@ -88,6 +88,7 @@ pub struct Counterexample {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Kind {
     InvalidInput,
+    TestInput,
     Lex,
     Syntax,
     Type,
@@ -112,13 +113,14 @@ impl Kind {
             Self::Budget => "AX4103",
             Self::NotApplicable => "AX4104",
             Self::InvalidInput => "AX5001",
+            Self::TestInput => "AX5201",
             Self::Internal => "AX5000",
-            Self::UnknownSymbol => "AX5201",
+            Self::UnknownSymbol => "AX5202",
         }
     }
     pub fn name(&self) -> &'static str {
         match self {
-            Self::InvalidInput | Self::UnknownSymbol => "InvalidInput",
+            Self::InvalidInput | Self::TestInput | Self::UnknownSymbol => "InvalidInput",
             Self::Lex | Self::Syntax => "Syntax",
             Self::Type => "Type",
             Self::Module => "Module",

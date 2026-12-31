@@ -6,6 +6,7 @@ use outcome::{Diagnostic, Kind, Position, Span};
 type R<T> = Result<T, Diagnostic>;
 type Env = Map<String, N>;
 mod budget;
+mod guide;
 mod incremental;
 mod inspect;
 mod modules;
@@ -214,6 +215,10 @@ enum Stmt {
         init: E,
         mutable: bool,
     },
+    Provide {
+        bindings: Vec<(String, E)>,
+        body: Vec<Stmt>,
+    },
     Assign {
         name: String,
         value: E,
@@ -235,7 +240,7 @@ enum Stmt {
         decreases: Vec<E>,
         body: Vec<Stmt>,
     },
-    Assert(E, u64),
+    Assert(E, Span, u64),
     Return(Option<E>),
     Block(Vec<Stmt>),
     Break,
@@ -268,6 +273,13 @@ struct Proc {
     external: bool,
     loc: Box<Loc>,
 }
+#[derive(Clone, Debug)]
+struct TestDecl {
+    name: String,
+    effects: Vec<String>,
+    body: Vec<Stmt>,
+    loc: Box<Loc>,
+}
 #[derive(Clone, Debug, Default)]
 struct Module {
     funs: Vec<Fun>,
@@ -278,6 +290,7 @@ struct Module {
     consts: Vec<ConstDecl>,
     aliases: Vec<(String, Ty)>,
     services: Vec<ServiceDecl>,
+    tests: Vec<TestDecl>,
     span: Span,
 }
 #[derive(Clone, Debug)]
@@ -392,11 +405,7 @@ impl Parser {
     }
     fn name(&mut self) -> R<String> {
         let s = self.pop()?;
-        if !ident(&s)
-            || "fn proc type entry extern Array Integer Bool Text String Slice Option Result true false if then else not and or in result require requires ensure ensures var let while invariant decreases assert return reads modifies effects forall exists old length call break continue record enum match import as const"
-                .split_whitespace()
-                .any(|w| w == s)
-        {
+        if !ident(&s) || registry::is_reserved_word(&s) {
             return Err(format!("invalid name {s}").into());
         }
         Ok(s)
@@ -456,6 +465,29 @@ impl Parser {
     }
     fn ty(&mut self) -> R<Ty> {
         let s = self.pop()?;
+        if s == "std" && self.peek() == "." {
+            let mut name = "std".to_string();
+            while self.take(".") {
+                let segment = self.pop()?;
+                if !ident(&segment) {
+                    return Err(format!("invalid type name segment {segment}").into());
+                }
+                name.push('.');
+                name.push_str(&segment);
+            }
+            return match name.as_str() {
+                "std.test.CaptureConsole"
+                | "std.test.MemFs"
+                | "std.test.FixedClock"
+                | "std.test.SeededRandom"
+                | "std.test.MemoryScheduler"
+                | "std.test.ScriptedHost" => Ok(Ty::Record(name)),
+                "std.test.HostResponse" => Ok(Ty::Record("HostResponse".into())),
+                "std.test.HostCall" => Ok(Ty::Record("HostCall".into())),
+                "std.test.HostOutcome" => Ok(Ty::Enum("HostOutcome".into())),
+                _ => Err(format!("unknown type {name}").into()),
+            };
+        }
         if ident(&s) && self.take(".") {
             let name = self.name()?;
             return Ok(Ty::Record(format!("{s}.{name}")));
@@ -742,6 +774,35 @@ impl Parser {
         if let Some(text) = s.strip_prefix('\u{1}') {
             return Ok(e("text_lit", vec![leaf(text)]));
         }
+        if s == "std" && self.peek() == "." {
+            let mut name = "std".to_string();
+            while self.take(".") {
+                let segment = self.pop()?;
+                if !ident(&segment) {
+                    return Err(format!("invalid qualified name segment {segment}").into());
+                }
+                name.push('.');
+                name.push_str(&segment);
+            }
+            let canonical = match name.as_str() {
+                "std.test.HostResponse" => "HostResponse".to_string(),
+                "std.test.HostCall" => "HostCall".to_string(),
+                "std.test.HostOutcome" => "HostOutcome".to_string(),
+                _ => name.clone(),
+            };
+            if self.peek() == "::" {
+                return self.parse_enum_new(&canonical);
+            }
+            if canonical == "HostResponse" || canonical == "HostCall" {
+                if self.record_literal_ahead() {
+                    return self.parse_record_new(&canonical);
+                }
+            }
+            if self.take("(") {
+                return self.parse_call_expr(&name);
+            }
+            return Ok(leaf(&canonical));
+        }
         match s {
             "(" => {
                 let v = self.expr(0)?;
@@ -968,10 +1029,32 @@ impl Parser {
                 body,
             });
         }
+        if self.take("provide") {
+            self.need("{")?;
+            let mut bindings = vec![];
+            if !self.take("}") {
+                loop {
+                    let effect = self.name()?;
+                    self.need("=>")?;
+                    let provider = self.expr(0)?;
+                    bindings.push((effect, provider));
+                    if self.take("}") {
+                        break;
+                    }
+                    self.need(",")?;
+                    if self.take("}") {
+                        break;
+                    }
+                }
+            }
+            let body = self.parse_block()?;
+            return Ok(Stmt::Provide { bindings, body });
+        }
         if self.take("assert") {
+            let start = self.i - 1;
             let cond = self.expr(0)?;
             self.need(";")?;
-            return Ok(Stmt::Assert(cond, 0));
+            return Ok(Stmt::Assert(cond, self.span_since(start), 0));
         }
         if self.take("return") {
             if self.take(";") {
@@ -1086,6 +1169,32 @@ impl Parser {
                         name,
                         ty,
                         expr,
+                        loc,
+                    });
+                    return Ok(());
+                }
+                if self.take("test") {
+                    let raw_name = self.pop()?;
+                    let name = raw_name
+                        .strip_prefix('\u{1}')
+                        .ok_or("test name must be a string literal")?
+                        .to_string();
+                    if name.is_empty() {
+                        return Err("test name must not be empty".into());
+                    }
+                    if module.tests.iter().any(|t| t.name == name) {
+                        return Err(format!("duplicate test {name}").into());
+                    }
+                    let mut effects = vec![];
+                    if self.take("effects") {
+                        self.parse_names(&mut effects)?;
+                    }
+                    let body = self.parse_block()?;
+                    let loc = Box::new(Loc::named(self.span_since(decl_start), &name));
+                    module.tests.push(TestDecl {
+                        name,
+                        effects,
+                        body,
                         loc,
                     });
                     return Ok(());
@@ -1500,6 +1609,7 @@ impl Parser {
             && module.aliases.is_empty()
             && module.imports.is_empty()
             && module.services.is_empty()
+            && module.tests.is_empty()
         {
             return Err("no functions".into());
         }
@@ -1530,10 +1640,11 @@ fn is_item_start(token: &str) -> bool {
             | "type"
             | "fn"
             | "proc"
+            | "test"
     )
 }
 fn is_reserved_keyword(s: &str) -> bool {
-    "fn proc type entry extern Array Integer Bool Text String Slice Option Result true false if then else not and or in result require requires ensure ensures var let while invariant decreases assert return reads modifies effects forall exists old length call break continue record enum match import as const"
+    "fn proc type entry extern Array Integer Bool Text String Slice Option Result true false if then else not and or in result require requires ensure ensures var let while invariant decreases assert return reads modifies effects forall exists old length call break continue record enum match import as const test provide"
         .split_whitespace()
         .any(|w| w == s)
 }
@@ -1951,6 +2062,7 @@ fn parse_module_mode(src: &str, recover: bool) -> R<(Module, Vec<Diagnostic>)> {
     }
     let mut types: Map<String, Ty> = Map::new();
     types.insert("Json".into(), Ty::Enum("Json".into()));
+    types.insert("HostOutcome".into(), Ty::Enum("HostOutcome".into()));
     for record in builtin_records() {
         types.insert(record.name.clone(), Ty::Record(record.name));
     }
@@ -2003,6 +2115,7 @@ fn parse_module_all(src: &str) -> (Module, Vec<Diagnostic>) {
 }
 mod codegen;
 mod imp;
+mod testing;
 mod worker;
 
 fn main() {

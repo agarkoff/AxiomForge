@@ -2,7 +2,10 @@
 //! declaration hashes, `--changed` selection and baseline persistence.
 use super::modules::{LinkedProgram, LoadedProgram};
 use super::*;
-use axiom::cache::{Baseline, SymbolHashes, load_baseline, save_baseline};
+use axiom::cache::{
+    Baseline, SymbolHashes, TestBaseline as CacheTestBaseline, load_baseline, load_test_baseline,
+    save_baseline, save_test_baseline,
+};
 use std::collections::{BTreeMap as Map, BTreeSet};
 use std::path::Path;
 
@@ -13,6 +16,8 @@ pub(super) struct Analysis {
     pub hashes: Map<String, SymbolHashes>,
     pub deps: Map<String, BTreeSet<String>>,
     pub reverse: Map<String, BTreeSet<String>>,
+    pub test_hashes: Map<String, SymbolHashes>,
+    pub test_deps: Map<String, BTreeSet<String>>,
 }
 
 impl Analysis {
@@ -80,6 +85,12 @@ fn visit_stmts(stmts: &[Stmt], known: &BTreeSet<String>, out: &mut BTreeSet<Stri
     for stmt in stmts {
         match stmt {
             Stmt::Let { init, .. } => visit_expr(init, known, out),
+            Stmt::Provide { bindings, body } => {
+                for (_, expr) in bindings {
+                    visit_expr(expr, known, out);
+                }
+                visit_stmts(body, known, out);
+            }
             Stmt::Assign { value, .. } => visit_expr(value, known, out),
             Stmt::IndexAssign { index, value, .. } => {
                 visit_expr(index, known, out);
@@ -109,7 +120,7 @@ fn visit_stmts(stmts: &[Stmt], known: &BTreeSet<String>, out: &mut BTreeSet<Stri
                 }
                 visit_stmts(body, known, out);
             }
-            Stmt::Assert(cond, _) => visit_expr(cond, known, out),
+            Stmt::Assert(cond, _, _) => visit_expr(cond, known, out),
             Stmt::Return(Some(value)) => visit_expr(value, known, out),
             Stmt::Return(None) | Stmt::Break | Stmt::Continue => {}
             Stmt::Block(body) => visit_stmts(body, known, out),
@@ -123,6 +134,80 @@ fn visit_stmts(stmts: &[Stmt], known: &BTreeSet<String>, out: &mut BTreeSet<Stri
             }
         }
     }
+}
+
+fn stmts_text(stmts: &[Stmt]) -> String {
+    let mut out = String::from("[");
+    for stmt in stmts {
+        match stmt {
+            Stmt::Let {
+                name,
+                ty,
+                init,
+                mutable,
+            } => {
+                out.push_str(&format!("let {name}:{ty:?}:{mutable}={init:?};"));
+            }
+            Stmt::Provide { bindings, body } => {
+                out.push_str("provide[");
+                for (effect, provider) in bindings {
+                    out.push_str(&format!("{effect}={provider:?},"));
+                }
+                out.push_str(&stmts_text(body));
+                out.push_str("];");
+            }
+            Stmt::Assign { name, value } => {
+                out.push_str(&format!("{name}={value:?};"));
+            }
+            Stmt::IndexAssign {
+                array,
+                index,
+                value,
+                ..
+            } => {
+                out.push_str(&format!("{array}[{index:?}]={value:?};"));
+            }
+            Stmt::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                out.push_str(&format!(
+                    "if({cond:?}){}{}",
+                    stmts_text(then_body),
+                    stmts_text(else_body)
+                ));
+            }
+            Stmt::While {
+                cond,
+                invariants,
+                decreases,
+                body,
+            } => {
+                out.push_str(&format!(
+                    "while({cond:?}|{invariants:?}|{decreases:?}){}",
+                    stmts_text(body)
+                ));
+            }
+            Stmt::Assert(cond, _, _) => {
+                out.push_str(&format!("assert({cond:?});"));
+            }
+            Stmt::Return(Some(value)) => {
+                out.push_str(&format!("return({value:?});"));
+            }
+            Stmt::Return(None) => out.push_str("return;"),
+            Stmt::Block(body) => {
+                out.push_str(&format!("block{}", stmts_text(body)));
+            }
+            Stmt::Break => out.push_str("break;"),
+            Stmt::Continue => out.push_str("continue;"),
+            Stmt::Call { proc, args, mode } => {
+                out.push_str(&format!("call {proc}({args:?}){mode:?};"));
+            }
+        }
+    }
+    out.push(']');
+    out
 }
 
 fn fun_hashes(f: &Fun) -> SymbolHashes {
@@ -150,7 +235,7 @@ fn proc_hashes(p: &Proc) -> SymbolHashes {
             p.entry,
             p.external
         )),
-        body: hash_text(&format!("{:?}", p.body)),
+        body: hash_text(&stmts_text(&p.body)),
     }
 }
 
@@ -165,6 +250,13 @@ fn enum_hashes(e: &EnumDecl) -> SymbolHashes {
     SymbolHashes {
         contract: hash_text(&format!("enum|{:?}", e.variants)),
         body: hash_text(""),
+    }
+}
+
+fn test_hashes(t: &TestDecl) -> SymbolHashes {
+    SymbolHashes {
+        contract: hash_text(&format!("test|{}|{:?}", t.name, t.effects)),
+        body: hash_text(&stmts_text(&t.body)),
     }
 }
 
@@ -237,6 +329,14 @@ pub(super) fn analyze(module: &Module) -> Analysis {
             }
         }
         analysis.deps.insert(decl.name.clone(), deps);
+    }
+    for test in &module.tests {
+        analysis
+            .test_hashes
+            .insert(test.name.clone(), test_hashes(test));
+        let mut deps = BTreeSet::new();
+        visit_stmts(&test.body, &known, &mut deps);
+        analysis.test_deps.insert(test.name.clone(), deps);
     }
 
     let named_deps: Vec<(String, BTreeSet<String>)> = analysis
@@ -443,6 +543,127 @@ pub(super) fn full_plan(_analysis: &Analysis) -> Plan {
         update_full: true,
         update_set: None,
     }
+}
+
+pub(super) struct TestPlan {
+    pub changed_only: bool,
+    pub baseline: Option<String>,
+    pub selected: Vec<String>,
+    pub skipped_unchanged: usize,
+    pub filter: Option<BTreeSet<String>>,
+    pub report_selection: bool,
+}
+
+pub(super) fn plan_tests(
+    module: &Module,
+    analysis: &Analysis,
+    root_path: &str,
+    cache_dir: Option<&Path>,
+    changed: bool,
+    list: bool,
+) -> TestPlan {
+    let effect_tests = !module.tests.is_empty();
+    let units: Vec<String> = if effect_tests {
+        module.tests.iter().map(|test| test.name.clone()).collect()
+    } else {
+        module
+            .funs
+            .iter()
+            .filter(|f| !f.name.contains("$const$"))
+            .map(|f| f.name.clone())
+            .collect()
+    };
+    let baseline = cache_dir.and_then(|dir| load_test_baseline(dir, root_path));
+    if !changed {
+        return TestPlan {
+            changed_only: false,
+            baseline: baseline.map(|base| base.snapshot),
+            selected: units,
+            skipped_unchanged: 0,
+            filter: None,
+            report_selection: list,
+        };
+    }
+    let Some(baseline) = baseline else {
+        return TestPlan {
+            changed_only: true,
+            baseline: None,
+            selected: units,
+            skipped_unchanged: 0,
+            filter: None,
+            report_selection: true,
+        };
+    };
+    let mut changed_symbols = BTreeSet::new();
+    for (name, current) in &analysis.hashes {
+        if baseline.symbols.get(name) != Some(current) {
+            changed_symbols.insert(name.clone());
+        }
+    }
+    let mut changed_tests = BTreeSet::new();
+    for (name, current) in &analysis.test_hashes {
+        if baseline.tests.get(name) != Some(current) {
+            changed_tests.insert(name.clone());
+        }
+    }
+    let mut selected = Vec::new();
+    if effect_tests {
+        for test in &module.tests {
+            let mut affected = changed_tests.contains(&test.name);
+            if !affected && let Some(direct) = analysis.test_deps.get(&test.name) {
+                let closure = transitive_closure(direct, &analysis.deps);
+                affected = closure
+                    .iter()
+                    .any(|symbol| changed_symbols.contains(symbol));
+            }
+            if affected {
+                selected.push(test.name.clone());
+            }
+        }
+    } else {
+        for f in &module.funs {
+            if f.name.contains("$const$") {
+                continue;
+            }
+            if changed_symbols.contains(&f.name) {
+                selected.push(f.name.clone());
+                continue;
+            }
+            let roots = BTreeSet::from([f.name.clone()]);
+            let closure = transitive_closure(&roots, &analysis.deps);
+            if closure
+                .iter()
+                .any(|symbol| changed_symbols.contains(symbol))
+            {
+                selected.push(f.name.clone());
+            }
+        }
+    }
+    let skipped_unchanged = units.len().saturating_sub(selected.len());
+    let filter = Some(selected.iter().cloned().collect());
+    TestPlan {
+        changed_only: true,
+        baseline: Some(baseline.snapshot),
+        selected,
+        skipped_unchanged,
+        filter,
+        report_selection: true,
+    }
+}
+
+pub(super) fn record_test_baseline(
+    cache_dir: Option<&Path>,
+    root_path: &str,
+    analysis: &Analysis,
+    snapshot: &str,
+) {
+    let Some(cache_dir) = cache_dir else {
+        return;
+    };
+    let mut baseline = CacheTestBaseline::new(snapshot);
+    baseline.symbols = analysis.hashes.clone();
+    baseline.tests = analysis.test_hashes.clone();
+    let _ = save_test_baseline(cache_dir, root_path, &baseline);
 }
 
 pub(super) fn record_baseline(

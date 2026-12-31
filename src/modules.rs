@@ -335,6 +335,38 @@ fn encode_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
     out.push(b'\n');
 }
 
+pub(super) fn sanitize_for_artifact(program: &LoadedProgram) -> LoadedProgram {
+    let modules = program
+        .modules
+        .iter()
+        .map(|module| {
+            let mut source = module.source.clone();
+            let mut spans = Vec::new();
+            if let Ok(parsed) = parse_module(&module.source) {
+                for test in &parsed.tests {
+                    let start = test.loc.span.start.byte;
+                    let end = test.loc.span.end.byte;
+                    if start < end && end <= module.source.len() {
+                        spans.push((start, end));
+                    }
+                }
+            }
+            spans.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+            for (start, end) in spans {
+                source.replace_range(start..end, "");
+            }
+            let mut clean = module.clone();
+            clean.span = source_full_span(&source);
+            clean.source = source;
+            clean
+        })
+        .collect();
+    LoadedProgram {
+        modules,
+        root: program.root,
+    }
+}
+
 pub(super) fn encode_artifact(program: &LoadedProgram, bodies: &str, proofs: &ProofSet) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(SOURCE_ARTIFACT_MAGIC.as_bytes());
@@ -810,6 +842,9 @@ fn resolve_named(
     if name == "HttpRequest" || name == "HttpResponse" {
         return Ok(Ty::Record(name.into()));
     }
+    if let Some(ty) = crate::testing::resolve_builtin_type(name) {
+        return Ok(ty);
+    }
     let raw = &raws[index];
     if let Some((alias, member)) = name.split_once('.') {
         let target = *raw
@@ -889,7 +924,11 @@ fn collect_const_refs(
     if op == "text_lit" {
         return Ok(());
     }
-    if x.1.is_empty() && !op.starts_with("record_new:") && !op.starts_with("enum_new:") {
+    if x.1.is_empty()
+        && !op.starts_with("record_new:")
+        && !op.starts_with("enum_new:")
+        && !op.starts_with('@')
+    {
         if locals.contains(op) {
             return Ok(());
         }
@@ -1056,7 +1095,7 @@ fn check_constant_dependencies(index: usize, raws: &[RawInfo]) -> R<()> {
 }
 
 fn resolve_call_name(index: usize, name: &str, raws: &[RawInfo]) -> R<String> {
-    if registry::is_builtin_function(name) {
+    if registry::is_builtin_function(name) || crate::testing::is_test_builtin_name(name) {
         return Ok(name.to_string());
     }
     let raw = &raws[index];
@@ -1095,7 +1134,11 @@ fn translate_expr(
     if op == "text_lit" {
         return Ok(x.clone());
     }
-    if x.1.is_empty() && !op.starts_with("record_new:") && !op.starts_with("enum_new:") {
+    if x.1.is_empty()
+        && !op.starts_with("record_new:")
+        && !op.starts_with("enum_new:")
+        && !op.starts_with('@')
+    {
         if locals.contains(op) {
             return Ok(x.clone());
         }
@@ -1303,9 +1346,11 @@ fn translate_stmts(
                     .collect::<R<Vec<_>>>()?,
                 body: translate_stmts(body, index, raws, const_exprs, &scope)?,
             },
-            Stmt::Assert(cond, _) => {
-                Stmt::Assert(translate_expr(cond, index, raws, const_exprs, &scope)?, 0)
-            }
+            Stmt::Assert(cond, span, node) => Stmt::Assert(
+                translate_expr(cond, index, raws, const_exprs, &scope)?,
+                *span,
+                *node,
+            ),
             Stmt::Return(value) => Stmt::Return(
                 value
                     .as_ref()
@@ -1314,6 +1359,19 @@ fn translate_stmts(
             ),
             Stmt::Block(body) => {
                 Stmt::Block(translate_stmts(body, index, raws, const_exprs, &scope)?)
+            }
+            Stmt::Provide { bindings, body } => {
+                let mut translated = Vec::with_capacity(bindings.len());
+                for (effect, provider) in bindings {
+                    translated.push((
+                        effect.clone(),
+                        translate_expr(provider, index, raws, const_exprs, &scope)?,
+                    ));
+                }
+                Stmt::Provide {
+                    bindings: translated,
+                    body: translate_stmts(body, index, raws, const_exprs, &scope)?,
+                }
             }
             Stmt::Call { proc, args, mode } => {
                 let raw = &raws[index];
@@ -1454,10 +1512,16 @@ fn assign_stmt_node_ids(stmts: &mut [Stmt], next: &mut u64) {
                 assign_expr_node_ids(cond, next);
                 assign_stmt_node_ids(body, next);
             }
-            Stmt::Assert(cond, node) => {
+            Stmt::Assert(cond, _, node) => {
                 *node = *next;
                 *next += 1;
                 assign_expr_node_ids(cond, next);
+            }
+            Stmt::Provide { bindings, body } => {
+                for (_, provider) in bindings {
+                    assign_expr_node_ids(provider, next);
+                }
+                assign_stmt_node_ids(body, next);
             }
             Stmt::Return(Some(value)) => assign_expr_node_ids(value, next),
             Stmt::Block(body) => assign_stmt_node_ids(body, next),
@@ -1619,6 +1683,21 @@ pub(super) fn link_program(program: &LoadedProgram) -> R<LinkedProgram> {
                 body,
                 entry: proc.entry,
                 external: proc.external,
+                loc,
+            });
+        }
+    }
+
+    for index in 0..n {
+        let raw = &raws[index];
+        for test in &raw.parsed.tests {
+            let body = translate_stmts(&test.body, index, &raws, &const_exprs, &BTreeSet::new())?;
+            let mut loc = test.loc.clone();
+            loc.set_origin(&raw.file, &raw.name, &raw.chain);
+            combined.tests.push(TestDecl {
+                name: test.name.clone(),
+                effects: test.effects.clone(),
+                body,
                 loc,
             });
         }
@@ -2088,6 +2167,25 @@ pub(super) fn link_program_all(
                     entry: false,
                     loc,
                 });
+            }
+        }
+    }
+
+    for index in 0..n {
+        let raw = &raws[index];
+        for test in &raw.parsed.tests {
+            match translate_stmts(&test.body, index, &raws, &const_exprs, &BTreeSet::new()) {
+                Ok(body) => {
+                    let mut loc = test.loc.clone();
+                    loc.set_origin(&raw.file, &raw.name, &raw.chain);
+                    combined.tests.push(TestDecl {
+                        name: test.name.clone(),
+                        effects: test.effects.clone(),
+                        body,
+                        loc,
+                    });
+                }
+                Err(error) => errors.push(error),
             }
         }
     }

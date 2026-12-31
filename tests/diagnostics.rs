@@ -457,7 +457,12 @@ entry fn main() -> Integer
     assert_eq!(diag.get("file").str(), p);
     let span = diag.get("span");
     assert_eq!(span.get("start").get("line").num(), "2");
-    assert!(diag.get("counterexample").get("inputs").obj().is_empty());
+    let cx_inputs = diag.get("counterexample").get("inputs").obj();
+    assert!(
+        cx_inputs.contains_key("x"),
+        "counterexample must contain concrete argument x: {cx_inputs:?}"
+    );
+    assert!(cx_inputs.get("x").unwrap().str().parse::<i128>().is_ok());
     assert!(diag.get("counterexample").get("outputs").obj().is_empty());
     assert!(diag.get("context").arr().iter().any(|c| c.str() == "f"));
     assert!(!diag.get("counterexample").is_null());

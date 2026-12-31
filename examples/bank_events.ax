@@ -827,3 +827,25 @@ entry proc run_loop(seen: Array<Integer>, timers: Array<Integer>)
     }
     call println("BYE");
 }
+
+test "bank event core rules and provider console" effects console {
+    let s: BankState = BankState {
+        main_balance: 100,
+        reserve_balance: 0,
+        now_ms: 0,
+        processed_count: 0
+    };
+    assert can_apply(s, 2, 0, 0, 50);
+    assert not can_apply(s, 2, 0, 0, 500);
+    let s2: BankState = call apply_checked(s, 2, 0, 0, 50);
+    assert s2.main_balance == 50;
+    let con: std.test.CaptureConsole = std.test.CaptureConsole.new(list_empty());
+    let tr: Transition = Transition {
+        state: s2,
+        effect: Effect { kind: 1, op: 7, a: 0, b: 50, c: 0 }
+    };
+    provide { console => con } {
+        call emit(tr);
+        assert console_text(con) == "OK deposit acct=0 amount=50\n";
+    }
+}

@@ -2059,7 +2059,7 @@ fn emit_proc_stmts(
                     let _ = cg.call_rt(b, cg.rt.array_set, &[ptr, idx, val]);
                 }
             }
-            Stmt::Assert(cond, node) => {
+            Stmt::Assert(cond, _, node) => {
                 let vals = snapshot(b, vars);
                 let value = cg.emit(b, cond, &vals, types)?;
                 if cg.take_guard((*node != 0).then_some(*node), ProofKind::AssertTrue) {
@@ -2207,6 +2207,9 @@ fn emit_proc_stmts(
                 let _ = cg.call_rt(b, cg.rt.loop_exit_commit, &[]);
                 b.ins().jump(exit, &[]);
                 b.switch_to_block(exit);
+            }
+            Stmt::Provide { .. } => {
+                return Err("codegen: provide is only allowed inside test declarations".into());
             }
             Stmt::Block(body) => {
                 let mut block_vars = vars.clone();
@@ -2729,7 +2732,7 @@ fn collect_text_literals_stmts(stmts: &[Stmt], out: &mut Vec<String>) {
                 }
                 collect_text_literals_stmts(body, out);
             }
-            Stmt::Assert(cond, _) => collect_text_literals_expr(cond, out),
+            Stmt::Assert(cond, _, _) => collect_text_literals_expr(cond, out),
             Stmt::Return(Some(value)) => collect_text_literals_expr(value, out),
             Stmt::Call { args, .. } => {
                 for arg in args {
