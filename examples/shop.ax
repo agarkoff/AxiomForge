@@ -27,8 +27,8 @@ entry fn order_total(weight: Weight, price: Price, express: Bool, member: Bool) 
         else (if member then 100 + 8 * weight else 120 + 8 * weight))
         + price
         - price * (if member
-            then (if price >= 10000 then 20 else 10)
-            else (if price >= 10000 then 10 else 0)) / 100
+        then (if price >= 10000 then 20 else 10)
+        else (if price >= 10000 then 10 else 0)) / 100
     body shipping(weight, express, member)
         + price
         - price * discount(price, member) / 100

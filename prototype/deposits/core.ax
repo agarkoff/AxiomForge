@@ -176,8 +176,8 @@ entry proc main(
         let op: Command = if kind == 1
             then Command::TopUp(amount)
             else if kind == 2
-                then Command::Withdraw(amount)
-                else Command::Close;
+            then Command::Withdraw(amount)
+            else Command::Close;
         let outcome: Outcome = call apply(d, op);
         line := match outcome {
             Applied(nd, effect) => match effect {

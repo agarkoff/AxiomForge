@@ -28,6 +28,9 @@ pub(crate) fn main(args: Vec<String>) -> i32 {
     if args.first().is_some_and(|command| command == "cache") {
         return cache_cmd::main(args);
     }
+    if args.first().is_some_and(|command| command == "fmt") {
+        return crate::fmt::main(args);
+    }
     if args.first().is_some_and(|command| command == "test") {
         return crate::testing::main(args);
     }
