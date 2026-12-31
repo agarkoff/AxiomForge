@@ -121,3 +121,15 @@ axiom test FILE [--filter TEXT] [--seed N] [--trials N] [--shrink-probes N]
 - Порядок: P1 → P2 → P3 → P4 → P5.
 - Состояние: срезы P2–P4 реализованы: синтаксис `test`/`provide` с проверкой типов и эффектов, встроенные провайдеры `std.test.*` (`CaptureConsole`, `MemFs`, `FixedClock`, `SeededRandom`, `MemoryScheduler`, `ScriptedHost`), исполнение `axiom test` с изоляцией, бюджетами, отчётом `axiom.test.v1`, `provided`/`observed` и кодами выхода 0/1/2/3/4; тестовый код исключается из production-артефакта и `.exe`; тесты — `tests/effect_providers.rs`, пример — `examples/providers_demo.ax`. P5 (сеть 6c и пользовательские провайдеры) остаётся в плане 6c.
 - Завершение среза — обновить `docs/language.md` (§6, §10), README, `docs/stage-6.md` §6, `docs/test-inputs.md` §2 (граница «только чистый срез»: эффектные тесты исполняются через провайдеры, доказательство по-прежнему только SMT), `docs/agent-reference.md` и CI.
+
+## 8. Состояние реализации
+
+| Срез | Статус | Что сделано / что осталось |
+| --- | --- | --- |
+| P1. Реестр эффектов и их интерфейсов | **Реализован** | `src/registry.rs`: `EffectSpec` и таблица `EFFECTS` (эффекты `language.md` §6 и операции `extern proc`), `find_effect`/`is_known_effect`; интерфейсы доступны через `axiom map`/`show` и JSON; реестр общий с G1; тесты `tests/registry.rs` |
+| P2. Синтаксис `test`/`provide` и проверка типов | **Реализован** | `test "..." effects ... { ... }`, `provide { эффект => провайдер }`, проверка типов/эффектов, исключение из артефакта и `.exe` |
+| P3. Встроенные провайдеры | **Реализован** | `CaptureConsole`, `MemFs` с `fs_fault`, `FixedClock`, `SeededRandom`, `MemoryScheduler`, `ScriptedHost` и операции наблюдения |
+| P4. `axiom test` и интеграция с 6b | **Реализован** | Исполнение тестов, изоляция, `axiom.test.v1` (`provided`/`observed`), тест в `examples/bank_events.ax`, пример `examples/providers_demo.ax` |
+| P5. Сеть 6c и пользовательские провайдеры | Не начат | Зависит от 6c и first-class функций/интерфейсов |
+
+Следующий шаг по плану: P5 (сеть 6c и пользовательские провайдеры).
