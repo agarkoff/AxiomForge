@@ -4787,48 +4787,13 @@ fn is_fatal_verification_diag(diagnostic: &Diagnostic) -> bool {
     )
 }
 
-fn solve_one_obligation(
-    smt: &SmtBuilder,
-    prelude: &str,
-    z3: &str,
-    ob: &Check,
-    strict_proofs: bool,
-) -> R<()> {
+enum SolverVerdict {
+    Unsat,
+    Sat,
+}
+
+fn run_z3_script(z3: &str, script: &str, ob: &Check, secs: u64) -> R<SolverVerdict> {
     budget::tick()?;
-    if strict_proofs {
-        let variables = smt
-            .decls
-            .iter()
-            .filter_map(|(name, sort)| match sort.as_str() {
-                "Int" => Some((name.clone(), axiom::certificate::VarSort::Int)),
-                "Bool" => Some((name.clone(), axiom::certificate::VarSort::Bool)),
-                _ => None,
-            })
-            .collect();
-        let problem =
-            axiom::certificate::Problem::new(variables, ob.assumptions.clone(), ob.goal.clone());
-        if let Err(error) = axiom::certificate::prove_and_verify(&problem) {
-            return Err(Diagnostic::new(
-                Kind::Unknown,
-                format!("strict proofs: {error} at {}", ob.label),
-            )
-            .with_obligation(ob.obligation.clone()));
-        }
-        return Ok(());
-    }
-    let ms = budget::remaining_ms()?.clamp(100, 5000);
-    let secs = ms.div_ceil(1000).max(1);
-    let mut script = format!(
-        "(set-option :timeout {ms})\n(set-option :memory_max_size {})\n{}",
-        budget::memory_mb(),
-        prelude
-    );
-    script += &format!("; obligation: {}\n", ob.label);
-    for a in &ob.assumptions {
-        script += &format!("(assert {a})\n");
-    }
-    script += &format!("(assert (not {}))\n(check-sat)\n", ob.goal);
-    budget::text(script.len())?;
     let mut child = Command::new(z3)
         .args(["-in", "-smt2", &format!("-T:{secs}")])
         .stdin(Stdio::piped())
@@ -4876,16 +4841,8 @@ fn solve_one_obligation(
         .with_obligation(ob.obligation.clone()));
     }
     match verdict {
-        "unsat" => Ok(()),
-        "sat" => Err(Diagnostic::new(
-            Kind::Refuted(Box::new(Counterexample {
-                obligation: ob.obligation.clone(),
-                inputs: Env::new(),
-                outputs: vec![],
-            })),
-            format!("counterexample: {}", ob.label),
-        )
-        .with_obligation(ob.obligation.clone())),
+        "unsat" => Ok(SolverVerdict::Unsat),
+        "sat" => Ok(SolverVerdict::Sat),
         "unknown" | "timeout" => Err(Diagnostic::new(
             Kind::Unknown,
             format!("solver returned unknown at {}", ob.label),
@@ -4899,11 +4856,133 @@ fn solve_one_obligation(
     }
 }
 
+fn solve_one_obligation(
+    smt: &SmtBuilder,
+    prelude: &str,
+    z3: &str,
+    ob: &Check,
+    strict_proofs: bool,
+    cache: &mut axiom::cache::CacheSession,
+) -> R<()> {
+    if strict_proofs {
+        budget::tick()?;
+        let variables = smt
+            .decls
+            .iter()
+            .filter_map(|(name, sort)| match sort.as_str() {
+                "Int" => Some((name.clone(), axiom::certificate::VarSort::Int)),
+                "Bool" => Some((name.clone(), axiom::certificate::VarSort::Bool)),
+                _ => None,
+            })
+            .collect();
+        let problem =
+            axiom::certificate::Problem::new(variables, ob.assumptions.clone(), ob.goal.clone());
+        if let Err(error) = axiom::certificate::prove_and_verify(&problem) {
+            return Err(Diagnostic::new(
+                Kind::Unknown,
+                format!("strict proofs: {error} at {}", ob.label),
+            )
+            .with_obligation(ob.obligation.clone()));
+        }
+        return Ok(());
+    }
+    let ms = budget::remaining_ms()?.clamp(100, 5000);
+    let secs = ms.div_ceil(1000).max(1);
+    let mut script = format!(
+        "(set-option :timeout {ms})\n(set-option :memory_max_size {})\n{}",
+        budget::memory_mb(),
+        prelude
+    );
+    script += &format!("; obligation: {}\n", ob.label);
+    for a in &ob.assumptions {
+        script += &format!("(assert {a})\n");
+    }
+    script += &format!("(assert (not {}))\n(check-sat)\n", ob.goal);
+
+    let mut fingerprint = None;
+    if cache.enabled() {
+        let solver = cache.solver(z3).map_err(|error| {
+            Diagnostic::new(Kind::NotApplicable, format!("solver unavailable: {error}"))
+                .with_obligation(ob.obligation.clone())
+        })?;
+        if let Ok(fp) = axiom::cache::fingerprint(&script, axiom::cache::ENCODING_VERSION, &solver)
+        {
+            fingerprint = Some(fp);
+        }
+    }
+
+    if let Some(fp) = &fingerprint {
+        if cache.reads()
+            && let Some(entry) = cache.lookup(fp)
+            && entry.verdict == axiom::cache::Verdict::Unsat
+            && entry.confirmed
+        {
+            cache.record_hit();
+            if cache.verify_hits() {
+                budget::text(script.len())?;
+                match run_z3_script(z3, &script, ob, secs) {
+                    Ok(SolverVerdict::Unsat) => cache.record_verified_hit(),
+                    Ok(SolverVerdict::Sat) => {
+                        return Err(Diagnostic::new(
+                            Kind::Internal,
+                            format!(
+                                "cache verification mismatch at {}: cached unsat, solver returned sat",
+                                ob.label
+                            ),
+                        )
+                        .with_obligation(ob.obligation.clone()));
+                    }
+                    Err(error) => {
+                        return Err(Diagnostic::new(
+                            Kind::Internal,
+                            format!(
+                                "cache verification mismatch at {}: cached unsat, fresh verification failed: {error}",
+                                ob.label
+                            ),
+                        )
+                        .with_obligation(ob.obligation.clone()));
+                    }
+                }
+            }
+            return Ok(());
+        }
+        cache.record_miss();
+    } else if cache.enabled() {
+        cache.record_miss();
+    }
+
+    budget::text(script.len())?;
+    match run_z3_script(z3, &script, ob, secs)? {
+        SolverVerdict::Unsat => {
+            if cache.writes()
+                && let Some(fp) = &fingerprint
+            {
+                let entry =
+                    axiom::cache::CacheEntry::new(fp, axiom::cache::Verdict::Unsat, None, true);
+                if cache.put(&entry).is_ok() {
+                    cache.record_write();
+                }
+            }
+            Ok(())
+        }
+        SolverVerdict::Sat => Err(Diagnostic::new(
+            Kind::Refuted(Box::new(Counterexample {
+                obligation: ob.obligation.clone(),
+                inputs: Env::new(),
+                outputs: vec![],
+            })),
+            format!("counterexample: {}", ob.label),
+        )
+        .with_obligation(ob.obligation.clone())),
+    }
+}
+
 fn run_solver(
     smt: &SmtBuilder,
     z3: &str,
     all_errors: bool,
     strict_proofs: bool,
+    cache: &mut axiom::cache::CacheSession,
 ) -> Vec<Diagnostic> {
     let mut declarations = String::new();
     for (name, sort) in &smt.decls {
@@ -4917,7 +4996,7 @@ fn run_solver(
     let prelude = format!("{}{extra_decls}{declarations}", smt.datatypes);
     let mut diagnostics = Vec::new();
     for ob in &smt.obligations {
-        if let Err(error) = solve_one_obligation(smt, &prelude, z3, ob, strict_proofs) {
+        if let Err(error) = solve_one_obligation(smt, &prelude, z3, ob, strict_proofs, cache) {
             let fatal = is_fatal_verification_diag(&error);
             diagnostics.push(error);
             if !all_errors || fatal {
@@ -5560,6 +5639,7 @@ fn solve_proof_queries(
     smt: &SmtBuilder,
     queries: &[ProofQuery],
     z3: &str,
+    cache: &mut axiom::cache::CacheSession,
 ) -> Vec<(u64, ProofKind)> {
     if queries.is_empty() || z3.is_empty() {
         return vec![];
@@ -5580,10 +5660,83 @@ fn solve_proof_queries(
         extra_decls += decl;
         extra_decls.push('\n');
     }
+    let mut query_fingerprints: Vec<Option<axiom::cache::Fingerprint>> = vec![None; queries.len()];
+    if cache.enabled()
+        && let Ok(solver) = cache.solver(z3)
+    {
+        for (index, query) in queries.iter().enumerate() {
+            let mut query_script = format!(
+                "(set-option :timeout 80)\n(set-option :memory_max_size {})\n{}{extra_decls}{declarations}",
+                budget::memory_mb(),
+                smt.datatypes
+            );
+            query_script.push_str(&format!(
+                "; proof {} {}\n",
+                query.node_id,
+                query.kind.as_str()
+            ));
+            for assumption in &query.assumptions {
+                query_script.push_str(&format!("(assert {assumption})\n"));
+            }
+            query_script.push_str(&format!("(assert (not {}))\n(check-sat)\n", query.goal));
+            query_fingerprints[index] =
+                axiom::cache::fingerprint(&query_script, axiom::cache::ENCODING_VERSION, &solver)
+                    .ok();
+        }
+    }
+    let mut positive = vec![false; queries.len()];
+    let mut negative = vec![false; queries.len()];
+    if cache.enabled() && !cache.verify_hits() && cache.reads() {
+        for (index, fp) in query_fingerprints.iter().enumerate() {
+            if let Some(fp) = fp {
+                if let Some(entry) = cache.lookup(fp)
+                    && entry.verdict == axiom::cache::Verdict::Unsat
+                    && entry.confirmed
+                {
+                    positive[index] = true;
+                    continue;
+                }
+                if cache.proof_sat_lookup(fp) {
+                    negative[index] = true;
+                }
+            }
+        }
+    }
+    if cache.enabled() {
+        for index in 0..queries.len() {
+            if positive[index] || negative[index] {
+                cache.record_hit();
+            }
+        }
+    }
+    let pending: Vec<usize> = (0..queries.len())
+        .filter(|index| !positive[*index] && !negative[*index])
+        .collect();
+    let proven_from_flags = |flags: &[bool]| -> Vec<(u64, ProofKind)> {
+        let mut proven: Map<(u64, ProofKind), bool> = Map::new();
+        for (index, query) in queries.iter().enumerate() {
+            let entry = proven.entry((query.node_id, query.kind)).or_insert(true);
+            if !flags[index] {
+                *entry = false;
+            }
+        }
+        proven
+            .into_iter()
+            .filter_map(|((node_id, kind), ok)| ok.then_some((node_id, kind)))
+            .collect()
+    };
+    if pending.is_empty() {
+        return proven_from_flags(&positive);
+    }
+    if cache.enabled() {
+        for _ in &pending {
+            cache.record_miss();
+        }
+    }
     let mut groups: Map<Vec<String>, Vec<usize>> = Map::new();
-    for (index, query) in queries.iter().enumerate() {
+    for &index in &pending {
         groups
-            .entry(query.assumptions.clone())
+            .entry(queries[index].assumptions.clone())
             .or_default()
             .push(index);
     }
@@ -5592,7 +5745,7 @@ fn solve_proof_queries(
         budget::memory_mb(),
         smt.datatypes
     );
-    let mut ordered = Vec::with_capacity(queries.len());
+    let mut ordered = Vec::with_capacity(pending.len());
     for (assumptions, indices) in groups {
         script.push_str("(push 1)\n");
         for assumption in &assumptions {
@@ -5618,17 +5771,17 @@ fn solve_proof_queries(
         .stderr(Stdio::piped())
         .spawn()
     else {
-        return vec![];
+        return proven_from_flags(&positive);
     };
     let Some(mut stdin) = child.stdin.take() else {
         let _ = child.kill();
         let _ = child.wait();
-        return vec![];
+        return proven_from_flags(&positive);
     };
     if stdin.write_all(script.as_bytes()).is_err() {
         let _ = child.kill();
         let _ = child.wait();
-        return vec![];
+        return proven_from_flags(&positive);
     }
     drop(stdin);
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(cap_ms);
@@ -5649,7 +5802,7 @@ fn solve_proof_queries(
         }
     }
     let Ok(output) = child.wait_with_output() else {
-        return vec![];
+        return proven_from_flags(&positive);
     };
     let stdout = String::from_utf8_lossy(&output.stdout);
     let lines: Vec<&str> = stdout
@@ -5662,25 +5815,40 @@ fn solve_proof_queries(
             .iter()
             .any(|line| !matches!(*line, "sat" | "unsat" | "unknown" | "timeout"))
     {
-        return vec![];
+        return proven_from_flags(&positive);
     }
-    let mut proven: Map<(u64, ProofKind), bool> = Map::new();
-    for query in queries {
-        proven.entry((query.node_id, query.kind)).or_insert(true);
-    }
+    let mut proven_flags = positive.clone();
     for (position, index) in ordered.iter().enumerate() {
-        let query = &queries[*index];
-        if lines[position] != "unsat" {
-            proven.insert((query.node_id, query.kind), false);
+        let status = lines[position];
+        if status == "unsat" {
+            proven_flags[*index] = true;
+            if cache.enabled()
+                && cache.writes()
+                && let Some(fp) = &query_fingerprints[*index]
+            {
+                let entry =
+                    axiom::cache::CacheEntry::new(fp, axiom::cache::Verdict::Unsat, None, true);
+                if cache.put(&entry).is_ok() {
+                    cache.record_write();
+                }
+            }
+        } else if status == "sat"
+            && cache.enabled()
+            && cache.writes()
+            && let Some(fp) = &query_fingerprints[*index]
+        {
+            cache.put_proof_sat(fp);
         }
     }
-    proven
-        .into_iter()
-        .filter_map(|((node_id, kind), ok)| ok.then_some((node_id, kind)))
-        .collect()
+    proven_from_flags(&proven_flags)
 }
 
-fn collect_proven(vc: &Vc, z3: &str, out: &mut Vec<ProvenObligation>) {
+fn collect_proven(
+    vc: &Vc,
+    z3: &str,
+    cache: &mut axiom::cache::CacheSession,
+    out: &mut Vec<ProvenObligation>,
+) {
     for check in &vc.smt.obligations {
         for &(node_id, kind) in &check.sites {
             out.push(ProvenObligation {
@@ -5690,7 +5858,7 @@ fn collect_proven(vc: &Vc, z3: &str, out: &mut Vec<ProvenObligation>) {
             });
         }
     }
-    for (node_id, kind) in solve_proof_queries(&vc.smt, &vc.proof_queries, z3) {
+    for (node_id, kind) in solve_proof_queries(&vc.smt, &vc.proof_queries, z3, cache) {
         out.push(ProvenObligation {
             symbol: vc.current_symbol.clone(),
             node_id,
@@ -5699,12 +5867,27 @@ fn collect_proven(vc: &Vc, z3: &str, out: &mut Vec<ProvenObligation>) {
     }
 }
 
+fn symbol_reused(cache: &axiom::cache::CacheSession, hits_before: u64, misses_before: u64) -> bool {
+    cache.enabled()
+        && cache.counters().misses == misses_before
+        && cache.counters().hits > hits_before
+}
+
+pub(super) struct VerifiedModule {
+    pub module: Module,
+    pub lines: Vec<String>,
+    pub proven: Vec<ProvenObligation>,
+    pub reused: Vec<String>,
+}
+
 pub(super) fn verify_module(
     module: Module,
     z3: Option<&str>,
     all_errors: bool,
     strict_proofs: bool,
-) -> Result<(Module, Vec<String>, Vec<ProvenObligation>), Vec<Diagnostic>> {
+    cache: &mut axiom::cache::CacheSession,
+    selection: Option<&BTreeSet<String>>,
+) -> Result<VerifiedModule, Vec<Diagnostic>> {
     let z3 = if strict_proofs {
         z3.unwrap_or("")
     } else {
@@ -5743,11 +5926,16 @@ pub(super) fn verify_module(
     };
     let mut lines = vec![];
     let mut proven = vec![];
+    let mut reused = vec![];
     let mut diagnostics: Vec<Diagnostic> = Vec::new();
     let mut stopped = false;
+    let selected = |name: &str| selection.is_none_or(|set| set.contains(name));
     for rec in &module.records {
         if stopped {
             break;
+        }
+        if !selected(&rec.name) {
+            continue;
         }
         if let Err(error) = budget::phase(format!("{}: record invariant verification", rec.name)) {
             let located = locate_verify(error, &rec.loc, &rec.name).context(rec.name.clone());
@@ -5815,8 +6003,10 @@ pub(super) fn verify_module(
             stopped = try_push_verify_diag(located, all_errors, &mut diagnostics);
             continue;
         }
+        let hits_before = cache.counters().hits;
+        let misses_before = cache.counters().misses;
         let mut record_ok = true;
-        for error in run_solver(&vc.smt, z3, all_errors, strict_proofs) {
+        for error in run_solver(&vc.smt, z3, all_errors, strict_proofs, cache) {
             let located = locate_verify(error, &rec.loc, &rec.name).context(rec.name.clone());
             if try_push_verify_diag(located, all_errors, &mut diagnostics) {
                 stopped = true;
@@ -5826,7 +6016,10 @@ pub(super) fn verify_module(
             record_ok = false;
         }
         if record_ok {
-            collect_proven(&vc, proof_solver, &mut proven);
+            collect_proven(&vc, proof_solver, cache, &mut proven);
+            if symbol_reused(cache, hits_before, misses_before) {
+                reused.push(rec.name.clone());
+            }
             lines.push(format!("{}: verified record invariant", rec.name));
         }
     }
@@ -5834,6 +6027,9 @@ pub(super) fn verify_module(
     for f in &module.funs {
         if stopped {
             break;
+        }
+        if !selected(&f.name) {
+            continue;
         }
         if let Err(error) = budget::phase(format!("{}: SMT verification", f.name)) {
             let located = locate_verify(error, &f.loc, &f.name).context(f.name.clone());
@@ -5865,8 +6061,10 @@ pub(super) fn verify_module(
             stopped = try_push_verify_diag(located, all_errors, &mut diagnostics);
             continue;
         }
+        let hits_before = cache.counters().hits;
+        let misses_before = cache.counters().misses;
         let mut verified = true;
-        for error in run_solver(&vc.smt, z3, all_errors, strict_proofs) {
+        for error in run_solver(&vc.smt, z3, all_errors, strict_proofs, cache) {
             let located = locate_verify(error, &f.loc, &f.name).context(f.name.clone());
             if try_push_verify_diag(located, all_errors, &mut diagnostics) {
                 stopped = true;
@@ -5876,7 +6074,10 @@ pub(super) fn verify_module(
             verified = false;
         }
         if verified && !stopped {
-            collect_proven(&vc, proof_solver, &mut proven);
+            collect_proven(&vc, proof_solver, cache, &mut proven);
+            if symbol_reused(cache, hits_before, misses_before) {
+                reused.push(f.name.clone());
+            }
             if let Some(body) = f.body.as_ref() {
                 lines.push(format!("{}: verified {body}", f.name));
             } else {
@@ -5893,6 +6094,9 @@ pub(super) fn verify_module(
     for p in &module.procs {
         if stopped {
             break;
+        }
+        if !selected(&p.name) {
+            continue;
         }
         if p.external {
             lines.push(format!("{}: external effect proc", p.name));
@@ -5927,8 +6131,10 @@ pub(super) fn verify_module(
             stopped = try_push_verify_diag(located, all_errors, &mut diagnostics);
             continue;
         }
+        let hits_before = cache.counters().hits;
+        let misses_before = cache.counters().misses;
         let mut verified = true;
-        for error in run_solver(&vc.smt, z3, all_errors, strict_proofs) {
+        for error in run_solver(&vc.smt, z3, all_errors, strict_proofs, cache) {
             let located = locate_verify(error, &p.loc, &p.name).context(p.name.clone());
             if try_push_verify_diag(located, all_errors, &mut diagnostics) {
                 stopped = true;
@@ -5938,14 +6144,22 @@ pub(super) fn verify_module(
             verified = false;
         }
         if verified && !stopped {
-            collect_proven(&vc, proof_solver, &mut proven);
+            collect_proven(&vc, proof_solver, cache, &mut proven);
+            if symbol_reused(cache, hits_before, misses_before) {
+                reused.push(p.name.clone());
+            }
             lines.push(format!("{}: verified proc", p.name));
         }
     }
     if !diagnostics.is_empty() {
         return Err(diagnostics);
     }
-    Ok((module, lines, proven))
+    Ok(VerifiedModule {
+        module,
+        lines,
+        proven,
+        reused,
+    })
 }
 
 fn try_push_verify_diag(

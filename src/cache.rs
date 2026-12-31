@@ -385,6 +385,197 @@ fn field_string(map: &BTreeMap<String, Json>, name: &str) -> CacheResult<String>
         .map(str::to_string)
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CacheCounters {
+    pub hits: u64,
+    pub misses: u64,
+    pub writes: u64,
+    pub reused_refuted: u64,
+    pub verified_hits: u64,
+}
+
+pub struct CacheSession {
+    config: CacheConfig,
+    store: Option<CacheStore>,
+    verify: bool,
+    solver: Option<SolverId>,
+    counters: CacheCounters,
+}
+
+impl CacheSession {
+    pub fn new(config: CacheConfig, verify: bool) -> Self {
+        let store = config.enabled().then(|| CacheStore::new(&config.dir));
+        Self {
+            config,
+            store,
+            verify,
+            solver: None,
+            counters: CacheCounters::default(),
+        }
+    }
+
+    pub fn config(&self) -> &CacheConfig {
+        &self.config
+    }
+
+    pub fn enabled(&self) -> bool {
+        self.config.enabled()
+    }
+
+    pub fn reads(&self) -> bool {
+        self.config.reads()
+    }
+
+    pub fn writes(&self) -> bool {
+        self.config.writes()
+    }
+
+    pub fn verify_hits(&self) -> bool {
+        self.verify
+    }
+
+    pub fn counters(&self) -> &CacheCounters {
+        &self.counters
+    }
+
+    pub fn solver(&mut self, z3: &str) -> CacheResult<SolverId> {
+        if self.solver.is_none() {
+            let bytes = fs::read(z3)
+                .map_err(|e| CacheError::new(format!("cannot read solver binary {z3}: {e}")))?;
+            let binary_sha256 = sha256_hex(&bytes);
+            let meta_path = self
+                .config
+                .dir
+                .join("solvers")
+                .join(format!("{binary_sha256}.version"));
+            let version = match fs::read_to_string(&meta_path)
+                .ok()
+                .map(|text| text.trim().to_string())
+                .filter(|version| !version.is_empty())
+            {
+                Some(version) => version,
+                None => {
+                    let version = probe_solver_version(z3)?;
+                    let _ = write_small_atomic(&meta_path, &format!("{version}\n"));
+                    version
+                }
+            };
+            self.solver = Some(SolverId::new("z3", &version, &binary_sha256, "ALL", &[]));
+        }
+        Ok(self
+            .solver
+            .clone()
+            .expect("solver identity initialized above"))
+    }
+
+    pub fn lookup(&self, fp: &Fingerprint) -> Option<CacheEntry> {
+        self.store.as_ref()?.lookup(fp)
+    }
+
+    pub fn put(&self, entry: &CacheEntry) -> CacheResult<()> {
+        self.store
+            .as_ref()
+            .ok_or_else(|| CacheError::new("proof cache is disabled"))?
+            .put(entry)
+    }
+
+    /// Negative memo for optional proof queries: a completed `sat` answer means
+    /// this guard is not provable, so caching it never claims a proof and only
+    /// avoids repeating the same optional solver call.
+    pub fn proof_sat_lookup(&self, fp: &Fingerprint) -> bool {
+        self.config.reads() && self.store.as_ref().is_some_and(|store| store.proof_sat(fp))
+    }
+
+    pub fn put_proof_sat(&self, fp: &Fingerprint) {
+        if let Some(store) = &self.store {
+            let _ = store.put_proof_sat(fp);
+        }
+    }
+
+    pub fn record_hit(&mut self) {
+        self.counters.hits = self.counters.hits.saturating_add(1);
+    }
+
+    pub fn record_miss(&mut self) {
+        self.counters.misses = self.counters.misses.saturating_add(1);
+    }
+
+    pub fn record_write(&mut self) {
+        self.counters.writes = self.counters.writes.saturating_add(1);
+    }
+
+    pub fn record_verified_hit(&mut self) {
+        self.counters.verified_hits = self.counters.verified_hits.saturating_add(1);
+    }
+}
+
+fn probe_solver_version(path: &str) -> CacheResult<String> {
+    let output = std::process::Command::new(path)
+        .arg("--version")
+        .output()
+        .map_err(|e| CacheError::new(format!("cannot run solver {path} --version: {e}")))?;
+    if !output.status.success() {
+        return Err(CacheError::new(format!(
+            "solver {path} --version failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let line = stdout.lines().next().unwrap_or("").trim();
+    let version = line
+        .strip_prefix("Z3 version ")
+        .unwrap_or(line)
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .to_string();
+    if version.is_empty() {
+        return Err(CacheError::new(format!(
+            "solver {path} --version produced no version"
+        )));
+    }
+    Ok(version)
+}
+
+fn write_small_atomic(path: &Path, data: &str) -> CacheResult<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| CacheError::new("metadata path has no parent directory"))?;
+    fs::create_dir_all(parent)?;
+    let tmp = parent.join(format!(
+        ".{}.{}.{}.tmp",
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("meta"),
+        std::process::id(),
+        NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+    ));
+    let written = (|| -> io::Result<()> {
+        let mut file = fs::File::create(&tmp)?;
+        file.write_all(data.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        #[cfg(windows)]
+        if path.exists() {
+            fs::remove_file(path)?;
+        }
+        fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    if written.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    written.map_err(CacheError::from)
+}
+
+pub fn identify_solver(path: &str) -> CacheResult<SolverId> {
+    let bytes = fs::read(path)
+        .map_err(|e| CacheError::new(format!("cannot read solver binary {path}: {e}")))?;
+    let binary_sha256 = sha256_hex(&bytes);
+    let version = probe_solver_version(path)?;
+    Ok(SolverId::new("z3", &version, &binary_sha256, "ALL", &[]))
+}
+
 pub struct CacheStore {
     dir: PathBuf,
 }
@@ -403,13 +594,25 @@ impl CacheStore {
         self.dir.join(prefix).join(format!("{key}.json"))
     }
 
+    fn touch(&self, key: &str) {
+        let path = self.entry_path(key);
+        if let Ok(file) = fs::OpenOptions::new().write(true).open(path) {
+            let _ = file.set_modified(SystemTime::now());
+        }
+    }
+
     pub fn load(&self, key: &str) -> Option<CacheEntry> {
         if !valid_key(key) {
             return None;
         }
         let text = fs::read_to_string(self.entry_path(key)).ok()?;
         let entry = CacheEntry::from_json(&text).ok()?;
-        (entry.key == key && entry.is_valid()).then_some(entry)
+        if entry.key == key && entry.is_valid() {
+            self.touch(key);
+            Some(entry)
+        } else {
+            None
+        }
     }
 
     pub fn lookup(&self, fp: &Fingerprint) -> Option<CacheEntry> {
@@ -418,6 +621,29 @@ impl CacheStore {
             && entry.encoding == fp.encoding
             && entry.solver == fp.solver)
             .then_some(entry)
+    }
+
+    fn proof_sat_path(&self, key: &str) -> PathBuf {
+        self.dir.join("proof-sat").join(format!("{key}.sat"))
+    }
+
+    pub fn proof_sat(&self, fp: &Fingerprint) -> bool {
+        if !valid_key(&fp.key) {
+            return false;
+        }
+        fs::read_to_string(self.proof_sat_path(&fp.key))
+            .ok()
+            .is_some_and(|text| text.trim() == fp.vc_digest)
+    }
+
+    pub fn put_proof_sat(&self, fp: &Fingerprint) -> CacheResult<()> {
+        if !valid_key(&fp.key) {
+            return Err(CacheError::new("invalid cache key"));
+        }
+        write_small_atomic(
+            &self.proof_sat_path(&fp.key),
+            &format!("{}\n", fp.vc_digest),
+        )
     }
 
     pub fn put(&self, entry: &CacheEntry) -> CacheResult<()> {
@@ -456,6 +682,372 @@ impl CacheStore {
         }
         written.map_err(CacheError::from)
     }
+}
+
+// ---------------------------------------------------------------------------
+// Incremental check baseline (`--changed`)
+// ---------------------------------------------------------------------------
+
+pub const BASELINE_SCHEMA: &str = "axiom.check-baseline.v1";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SymbolHashes {
+    pub contract: String,
+    pub body: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Baseline {
+    pub schema: String,
+    pub snapshot: String,
+    pub symbols: BTreeMap<String, SymbolHashes>,
+}
+
+impl Baseline {
+    pub fn new(snapshot: impl Into<String>) -> Self {
+        Self {
+            schema: BASELINE_SCHEMA.to_string(),
+            snapshot: snapshot.into(),
+            symbols: BTreeMap::new(),
+        }
+    }
+
+    pub fn to_json(&self) -> String {
+        let symbols = self
+            .symbols
+            .iter()
+            .map(|(name, hashes)| {
+                (
+                    name.clone(),
+                    Json::object([
+                        ("contract", Json::String(hashes.contract.clone())),
+                        ("body", Json::String(hashes.body.clone())),
+                    ]),
+                )
+            })
+            .collect();
+        Json::object([
+            ("schema", Json::String(self.schema.clone())),
+            ("snapshot", Json::String(self.snapshot.clone())),
+            ("symbols", Json::Object(symbols)),
+        ])
+        .to_json()
+    }
+
+    pub fn from_json(text: &str) -> CacheResult<Self> {
+        let value = Json::parse(text)?;
+        let map = value.as_object()?;
+        let schema = field_string(map, "schema")?;
+        if schema != BASELINE_SCHEMA {
+            return Err(CacheError::new("unsupported baseline schema"));
+        }
+        let snapshot = field_string(map, "snapshot")?;
+        let symbol_values = map
+            .get("symbols")
+            .ok_or_else(|| CacheError::new("baseline.symbols missing"))?
+            .as_object()?;
+        let mut symbols = BTreeMap::new();
+        for (name, value) in symbol_values {
+            let fields = value.as_object()?;
+            symbols.insert(
+                name.clone(),
+                SymbolHashes {
+                    contract: field_string(fields, "contract")?,
+                    body: field_string(fields, "body")?,
+                },
+            );
+        }
+        Ok(Self {
+            schema,
+            snapshot,
+            symbols,
+        })
+    }
+}
+
+pub fn baseline_key(root_path: &str) -> String {
+    let path = Path::new(root_path);
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|dir| dir.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    let canonical = fs::canonicalize(&absolute).unwrap_or(absolute);
+    sha256_hex(canonical.to_string_lossy().as_bytes())
+}
+
+pub fn baseline_path(dir: &Path, root_path: &str) -> PathBuf {
+    dir.join("baselines")
+        .join(format!("{}.json", baseline_key(root_path)))
+}
+
+pub fn load_baseline(dir: &Path, root_path: &str) -> Option<Baseline> {
+    let path = baseline_path(dir, root_path);
+    let text = fs::read_to_string(path).ok()?;
+    Baseline::from_json(&text).ok()
+}
+
+pub fn save_baseline(dir: &Path, root_path: &str, baseline: &Baseline) -> CacheResult<()> {
+    if baseline.schema != BASELINE_SCHEMA || baseline.snapshot.is_empty() {
+        return Err(CacheError::new("refusing to store invalid baseline"));
+    }
+    let path = baseline_path(dir, root_path);
+    let parent = path
+        .parent()
+        .ok_or_else(|| CacheError::new("baseline has no parent directory"))?;
+    fs::create_dir_all(parent)?;
+    let tmp = parent.join(format!(
+        ".baseline.{}.{}.tmp",
+        std::process::id(),
+        NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+    ));
+    let data = baseline.to_json();
+    let written = (|| -> io::Result<()> {
+        let mut file = fs::File::create(&tmp)?;
+        file.write_all(data.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        #[cfg(windows)]
+        if path.exists() {
+            fs::remove_file(&path)?;
+        }
+        fs::rename(&tmp, &path)?;
+        Ok(())
+    })();
+    if written.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    written.map_err(CacheError::from)
+}
+
+// ---------------------------------------------------------------------------
+// Cache observability: inventory, LRU pruning and clearing (V5)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CacheInventory {
+    pub entries: u64,
+    pub invalid_entries: u64,
+    pub baselines: u64,
+    pub metadata: u64,
+    pub temp_files: u64,
+    pub bytes: u64,
+}
+
+impl CacheInventory {
+    pub fn json(&self) -> String {
+        format!(
+            "{{\"entries\":{},\"invalid_entries\":{},\"baselines\":{},\"metadata\":{},\"temp_files\":{},\"bytes\":{}}}",
+            self.entries,
+            self.invalid_entries,
+            self.baselines,
+            self.metadata,
+            self.temp_files,
+            self.bytes
+        )
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CacheMutation {
+    pub removed: u64,
+    pub freed_bytes: u64,
+    pub remaining_files: u64,
+    pub remaining_bytes: u64,
+}
+
+impl CacheMutation {
+    pub fn json(&self) -> String {
+        format!(
+            "{{\"removed\":{},\"freed_bytes\":{},\"remaining_files\":{},\"remaining_bytes\":{}}}",
+            self.removed, self.freed_bytes, self.remaining_files, self.remaining_bytes
+        )
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ManagedFile {
+    path: PathBuf,
+    size: u64,
+    modified: Option<SystemTime>,
+    kind: ManagedKind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ManagedKind {
+    Entry,
+    Baseline,
+    Metadata,
+    Temp,
+}
+
+fn managed_files(dir: &Path) -> Vec<ManagedFile> {
+    let mut out = Vec::new();
+    let Ok(read) = fs::read_dir(dir) else {
+        return out;
+    };
+    for entry in read.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let Some(dir_name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        let is_shard = dir_name.len() == 2
+            && dir_name
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+        let is_baselines = dir_name == "baselines";
+        let is_solvers = dir_name == "solvers";
+        let is_proof_sat = dir_name == "proof-sat";
+        if !is_shard && !is_baselines && !is_solvers && !is_proof_sat {
+            continue;
+        }
+        let Ok(files) = fs::read_dir(&path) else {
+            continue;
+        };
+        for file in files.flatten() {
+            let file_path = file.path();
+            if !file_path.is_file() {
+                continue;
+            }
+            let Some(name) = file_path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let kind = if name.starts_with('.') && name.ends_with(".tmp") {
+                ManagedKind::Temp
+            } else if is_shard {
+                if let Some(key) = name.strip_suffix(".json")
+                    && valid_key(key)
+                    && key.starts_with(dir_name)
+                {
+                    ManagedKind::Entry
+                } else {
+                    continue;
+                }
+            } else if is_baselines && name.ends_with(".json") {
+                ManagedKind::Baseline
+            } else if is_solvers || (is_proof_sat && name.ends_with(".sat")) {
+                ManagedKind::Metadata
+            } else {
+                continue;
+            };
+            let meta = match file.metadata() {
+                Ok(meta) => meta,
+                Err(_) => continue,
+            };
+            out.push(ManagedFile {
+                path: file_path,
+                size: meta.len(),
+                modified: meta.modified().ok(),
+                kind,
+            });
+        }
+    }
+    out.sort_by(|a, b| a.path.cmp(&b.path));
+    out
+}
+
+fn entry_valid_without_touch(path: &Path, key: &str) -> bool {
+    let Ok(text) = fs::read_to_string(path) else {
+        return false;
+    };
+    let Ok(entry) = CacheEntry::from_json(&text) else {
+        return false;
+    };
+    entry.key == key && entry.is_valid()
+}
+
+pub fn inventory(dir: &Path) -> CacheInventory {
+    let mut inventory = CacheInventory::default();
+    for file in managed_files(dir) {
+        inventory.bytes = inventory.bytes.saturating_add(file.size);
+        match file.kind {
+            ManagedKind::Entry => {
+                let key = file
+                    .path
+                    .file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .unwrap_or("");
+                if entry_valid_without_touch(&file.path, key) {
+                    inventory.entries += 1;
+                } else {
+                    inventory.invalid_entries += 1;
+                }
+            }
+            ManagedKind::Baseline => inventory.baselines += 1,
+            ManagedKind::Metadata => inventory.metadata += 1,
+            ManagedKind::Temp => inventory.temp_files += 1,
+        }
+    }
+    inventory
+}
+
+fn cleanup_empty_dirs(dir: &Path) {
+    let Ok(read) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in read.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let managed = name == "baselines"
+            || name == "solvers"
+            || name == "proof-sat"
+            || (name.len() == 2 && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+        if managed
+            && fs::read_dir(&path)
+                .map(|mut it| it.next().is_none())
+                .unwrap_or(false)
+        {
+            let _ = fs::remove_dir(&path);
+        }
+    }
+}
+
+pub fn prune_cache(dir: &Path, max_bytes: u64) -> CacheMutation {
+    let mut files = managed_files(dir);
+    let mut total: u64 = files.iter().map(|file| file.size).sum();
+    files.sort_by(|a, b| {
+        a.modified
+            .cmp(&b.modified)
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    let mut mutation = CacheMutation::default();
+    let mut idx = 0;
+    while total > max_bytes && idx < files.len() {
+        let file = &files[idx];
+        if fs::remove_file(&file.path).is_ok() {
+            total = total.saturating_sub(file.size);
+            mutation.removed += 1;
+            mutation.freed_bytes = mutation.freed_bytes.saturating_add(file.size);
+            files.remove(idx);
+        } else {
+            idx += 1;
+        }
+    }
+    mutation.remaining_files = files.len() as u64;
+    mutation.remaining_bytes = total;
+    cleanup_empty_dirs(dir);
+    mutation
+}
+
+pub fn clear_cache(dir: &Path) -> CacheMutation {
+    let files = managed_files(dir);
+    let mut mutation = CacheMutation::default();
+    for file in &files {
+        if fs::remove_file(&file.path).is_ok() {
+            mutation.removed += 1;
+            mutation.freed_bytes = mutation.freed_bytes.saturating_add(file.size);
+        }
+    }
+    cleanup_empty_dirs(dir);
+    mutation
 }
 
 // ---------------------------------------------------------------------------

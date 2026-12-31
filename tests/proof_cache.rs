@@ -1,6 +1,7 @@
 use axiom::cache::{
-    CacheConfig, CacheEntry, CacheMode, CacheStore, ENCODING_VERSION, Json, SCHEMA, SolverId,
-    Verdict, canonicalize_query, fingerprint, sha256_hex,
+    Baseline, CacheConfig, CacheEntry, CacheMode, CacheSession, CacheStore, ENCODING_VERSION, Json,
+    SCHEMA, SolverId, SymbolHashes, Verdict, canonicalize_query, clear_cache, fingerprint,
+    inventory, load_baseline, prune_cache, sha256_hex,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -436,5 +437,613 @@ fn cli_accepts_cache_flags() {
         out.status.success(),
         "{}",
         String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn field<'a>(value: &'a Json, key: &str) -> &'a Json {
+    value
+        .as_object()
+        .unwrap_or_else(|_| panic!("expected object for {key}"))
+        .get(key)
+        .unwrap_or_else(|| panic!("missing JSON field {key}"))
+}
+
+fn num_value(value: &Json) -> u64 {
+    match value {
+        Json::Number(text) => text.parse().expect("numeric JSON value"),
+        other => panic!("expected number, got {other:?}"),
+    }
+}
+
+fn bool_value(value: &Json) -> bool {
+    match value {
+        Json::Bool(flag) => *flag,
+        other => panic!("expected bool, got {other:?}"),
+    }
+}
+
+fn str_value(value: &Json) -> String {
+    match value {
+        Json::String(text) => text.clone(),
+        other => panic!("expected string, got {other:?}"),
+    }
+}
+
+fn cache_num(doc: &Json, key: &str) -> u64 {
+    num_value(field(field(doc, "cache"), key))
+}
+
+fn selection_strings(doc: &Json, key: &str) -> Vec<String> {
+    field(field(doc, "selection"), key)
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(str_value)
+        .collect()
+}
+
+fn axiom_json(args: &[&str]) -> (std::process::Output, Json) {
+    let out = Command::new(env!("CARGO_BIN_EXE_axiom"))
+        .args(args)
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let doc = Json::parse(&text).unwrap_or_else(|error| {
+        panic!(
+            "bad JSON ({error}): {text}\nstderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        )
+    });
+    (out, doc)
+}
+
+fn cache_check_args<'a>(
+    temp: &'a Temp,
+    source: &'a Path,
+    z3: &'a str,
+    cache: &'a str,
+    extra: &[&'a str],
+) -> Vec<String> {
+    let mut args = vec![
+        "check".to_string(),
+        source.to_string_lossy().into_owned(),
+        "--z3".to_string(),
+        z3.to_string(),
+        "--cache".to_string(),
+        cache.to_string(),
+        "--format=json".to_string(),
+        "--stats".to_string(),
+    ];
+    args.extend(extra.iter().map(|s| (*s).to_string()));
+    let _ = temp;
+    args
+}
+
+const CACHE_SOURCE: &str = "\
+fn leaf(x: Integer) -> Integer
+    ensure result == x
+    body x
+
+fn mid(x: Integer) -> Integer
+    ensure result == x
+    body leaf(x)
+
+entry fn main(x: Integer) -> Integer
+    ensure result == x
+    body mid(x)
+";
+
+#[test]
+fn cli_cache_reuses_unsat_proofs_and_artifacts_match() {
+    let Some(z3) = z3() else { return };
+    let temp = Temp::new();
+    let source = temp.path().join("cache_main.ax");
+    fs::write(&source, CACHE_SOURCE).unwrap();
+    let source_text = source.to_string_lossy().into_owned();
+    let cache = temp.path().join("cache");
+    let cache_text = cache.to_string_lossy().into_owned();
+    let args = cache_check_args(&temp, &source, &z3, &cache_text, &[]);
+    let args_ref: Vec<&str> = args.iter().map(String::as_str).collect();
+
+    let (out, cold) = axiom_json(&args_ref);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(bool_value(field(field(&cold, "cache"), "enabled")));
+    let cold_misses = cache_num(&cold, "misses");
+    let total = cold_misses + cache_num(&cold, "hits");
+    assert!(cold_misses > 0);
+    assert_eq!(cache_num(&cold, "writes"), cold_misses);
+
+    let (out, warm) = axiom_json(&args_ref);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(cache_num(&warm, "hits"), total);
+    assert_eq!(cache_num(&warm, "misses"), 0);
+    assert_eq!(cache_num(&warm, "writes"), 0);
+
+    let mut verified_args = args_ref.clone();
+    verified_args.push("--verify-cache");
+    let (out, verified) = axiom_json(&verified_args);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(cache_num(&verified, "hits"), total);
+    assert_eq!(cache_num(&verified, "misses"), 0);
+    assert_eq!(cache_num(&verified, "verified_hits"), total);
+
+    let mut refresh_args = args_ref.clone();
+    refresh_args.push("--refresh");
+    let (out, refreshed) = axiom_json(&refresh_args);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(cache_num(&refreshed, "hits"), 0);
+    assert_eq!(cache_num(&refreshed, "misses"), total);
+    assert_eq!(cache_num(&refreshed, "writes"), total);
+
+    let fresh_cache = temp.path().join("disabled-cache");
+    let fresh_text = fresh_cache.to_string_lossy().into_owned();
+    let mut off_args = args.clone();
+    off_args.retain(|arg| arg != &cache_text && arg != "--cache");
+    off_args.push("--cache".into());
+    off_args.push(fresh_text.clone());
+    off_args.push("--no-cache".into());
+    let off_refs: Vec<&str> = off_args.iter().map(String::as_str).collect();
+    let (out, disabled) = axiom_json(&off_refs);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!bool_value(field(field(&disabled, "cache"), "enabled")));
+    assert_eq!(cache_num(&disabled, "hits"), 0);
+    assert_eq!(cache_num(&disabled, "misses"), 0);
+    assert_eq!(cache_num(&disabled, "writes"), 0);
+    assert!(
+        !fresh_cache.exists(),
+        "--no-cache must not create the cache directory"
+    );
+
+    let exe1 = temp.path().join("cold.exe");
+    let exe2 = temp.path().join("warm.exe");
+    let exe3 = temp.path().join("nocache.exe");
+    let compile_args = |out: &Path, cache_flag: Option<&str>| {
+        let mut args = vec![
+            "compile".to_string(),
+            source_text.clone(),
+            "--z3".to_string(),
+            z3.clone(),
+            "--out".to_string(),
+            out.to_string_lossy().into_owned(),
+        ];
+        if let Some(dir) = cache_flag {
+            args.push("--cache".into());
+            args.push(dir.to_string());
+        }
+        args
+    };
+    let compile = temp.path().join("compile-cache");
+    let compile_text = compile.to_string_lossy().into_owned();
+    for (out, flags) in [
+        (&exe1, Some(compile_text.as_str())),
+        (&exe2, Some(compile_text.as_str())),
+        (&exe3, None),
+    ] {
+        let args = compile_args(out, flags);
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let result = Command::new(env!("CARGO_BIN_EXE_axiom"))
+            .args(&refs)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+    let bytes1 = fs::read(&exe1).unwrap();
+    assert_eq!(bytes1, fs::read(&exe2).unwrap());
+    assert_eq!(bytes1, fs::read(&exe3).unwrap());
+}
+
+#[test]
+fn body_edit_misses_only_its_own_obligations() {
+    let Some(z3) = z3() else { return };
+    let temp = Temp::new();
+    let source = temp.path().join("body_edit.ax");
+    fs::write(&source, CACHE_SOURCE).unwrap();
+    let cache = temp.path().join("cache");
+    let cache_text = cache.to_string_lossy().into_owned();
+    let args = cache_check_args(&temp, &source, &z3, &cache_text, &[]);
+    let args_ref: Vec<&str> = args.iter().map(String::as_str).collect();
+    let (out, cold) = axiom_json(&args_ref);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let cold_misses = cache_num(&cold, "misses");
+
+    let edited = CACHE_SOURCE.replacen("    body x\n", "    body x + 0\n", 1);
+    fs::write(&source, edited).unwrap();
+    let (out, after) = axiom_json(&args_ref);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let misses = cache_num(&after, "misses");
+    assert!(misses > 0, "edited leaf must miss: {after:?}");
+    assert!(cold_misses > 0);
+    assert!(
+        cache_num(&after, "hits") > 0,
+        "other functions must stay cached: {after:?}"
+    );
+}
+
+#[test]
+fn changed_check_selects_edits_and_warns_without_baseline() {
+    let Some(z3) = z3() else { return };
+    let temp = Temp::new();
+    let source = temp.path().join("changed.ax");
+    fs::write(&source, CACHE_SOURCE).unwrap();
+    let cache = temp.path().join("cache");
+    let cache_text = cache.to_string_lossy().into_owned();
+    let args = cache_check_args(&temp, &source, &z3, &cache_text, &["--changed"]);
+    let args_ref: Vec<&str> = args.iter().map(String::as_str).collect();
+
+    let (out, first) = axiom_json(&args_ref);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let warning = str_value(field(field(&first, "selection"), "warning"));
+    assert!(warning.contains("no baseline"), "{warning}");
+    let baseline_first = field(field(&first, "selection"), "baseline");
+    assert!(matches!(baseline_first, Json::Null));
+    assert_eq!(
+        selection_strings(&first, "selected"),
+        vec!["leaf".to_string(), "mid".to_string(), "main".to_string()]
+    );
+
+    let (out, noop) = axiom_json(&args_ref);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(selection_strings(&noop, "selected").is_empty());
+    assert_eq!(cache_num(&noop, "misses"), 0);
+    let baseline = str_value(field(field(&noop, "selection"), "baseline"));
+    assert_eq!(baseline.len(), 64);
+
+    let edited_body = CACHE_SOURCE.replacen("    body x\n", "    body x + 0\n", 1);
+    fs::write(&source, &edited_body).unwrap();
+    let (out, body_changed) = axiom_json(&args_ref);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        selection_strings(&body_changed, "selected"),
+        vec!["leaf".to_string()]
+    );
+    assert_eq!(
+        str_value(field(field(&body_changed, "selection"), "baseline")),
+        baseline
+    );
+    assert!(cache_num(&body_changed, "misses") > 0);
+
+    let edited_contract = edited_body.replacen(
+        "    ensure result == x\n",
+        "    ensure result == x\n    ensure result >= x\n",
+        1,
+    );
+    fs::write(&source, edited_contract).unwrap();
+    let (out, contract_changed) = axiom_json(&args_ref);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        selection_strings(&contract_changed, "selected"),
+        vec!["leaf".to_string(), "mid".to_string()]
+    );
+    assert!(cache_num(&contract_changed, "misses") > 0);
+}
+
+#[test]
+fn targeted_check_and_unknown_symbol_exit_codes() {
+    let Some(z3) = z3() else { return };
+    let temp = Temp::new();
+    let source = temp.path().join("targets.ax");
+    fs::write(&source, CACHE_SOURCE).unwrap();
+    let cache = temp.path().join("cache");
+    let cache_text = cache.to_string_lossy().into_owned();
+    let source_text = source.to_string_lossy().into_owned();
+    let args = [
+        "check",
+        &source_text,
+        "leaf",
+        "--z3",
+        &z3,
+        "--cache",
+        &cache_text,
+        "--format=json",
+    ];
+    let (out, targeted) = axiom_json(&args);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        selection_strings(&targeted, "selected"),
+        vec!["leaf".to_string()]
+    );
+    assert!(!bool_value(field(
+        field(&targeted, "selection"),
+        "changed_only"
+    )));
+    // leaf's VC is the same whether checked alone or as part of the full module.
+    let full_args = [
+        "check",
+        &source_text,
+        "--z3",
+        &z3,
+        "--cache",
+        &cache_text,
+        "--format=json",
+        "--stats",
+    ];
+    let (out, full) = axiom_json(&full_args);
+    assert!(out.status.success());
+    assert!(cache_num(&full, "hits") > 0);
+
+    let unknown_args = [
+        "check",
+        &source_text,
+        "does_not_exist",
+        "--z3",
+        &z3,
+        "--cache",
+        &cache_text,
+        "--format=json",
+    ];
+    let (out, rejected) = axiom_json(&unknown_args);
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(str_value(field(&rejected, "status")), "rejected");
+    let diagnostic = &field(&rejected, "diagnostics").as_array().unwrap()[0];
+    assert_eq!(str_value(field(diagnostic, "code")), "AX5201");
+    assert_eq!(str_value(field(diagnostic, "kind")), "InvalidInput");
+    assert_eq!(str_value(field(diagnostic, "file")), source_text);
+
+    let text_out = Command::new(env!("CARGO_BIN_EXE_axiom"))
+        .args(["check", &source_text, "does_not_exist", "--z3", &z3])
+        .output()
+        .unwrap();
+    assert_eq!(text_out.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&text_out.stderr).contains("unknown symbol"),
+        "{}",
+        String::from_utf8_lossy(&text_out.stderr)
+    );
+}
+
+#[test]
+fn cache_admin_inventory_lru_prune_clear_and_damage() {
+    use std::time::{Duration, SystemTime};
+    let Some(z3) = z3() else { return };
+    let temp = Temp::new();
+    let store = CacheStore::new(temp.path().join("lru"));
+    let mut entries = Vec::new();
+    for seed in 0..3 {
+        let query = format!("(assert (>= x {seed}))\n(check-sat)\n");
+        let fp = fingerprint(
+            &format!("(declare-const x Int)\n{query}"),
+            ENCODING_VERSION,
+            &solver(),
+        )
+        .unwrap();
+        let entry = CacheEntry::new(&fp, Verdict::Unsat, None, true);
+        store.put(&entry).unwrap();
+        entries.push(entry);
+    }
+    let now = SystemTime::now();
+    for (index, entry) in entries.iter().enumerate() {
+        let path = store.entry_path(&entry.key);
+        let stamp = now - Duration::from_secs((3 - index) as u64 * 60);
+        let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_modified(stamp).unwrap();
+    }
+    let sizes: Vec<u64> = entries
+        .iter()
+        .map(|entry| fs::metadata(store.entry_path(&entry.key)).unwrap().len())
+        .collect();
+    let max_bytes = sizes[1] + sizes[2] + 1;
+    let mutation = prune_cache(store.dir(), max_bytes);
+    assert_eq!(mutation.removed, 1);
+    assert_eq!(mutation.freed_bytes, sizes[0]);
+    assert!(!store.entry_path(&entries[0].key).exists());
+    assert!(store.entry_path(&entries[1].key).exists());
+    assert!(store.entry_path(&entries[2].key).exists());
+    let inv = inventory(store.dir());
+    assert_eq!(inv.entries, 2);
+    assert_eq!(inv.invalid_entries, 0);
+    let cleared = clear_cache(store.dir());
+    assert_eq!(cleared.removed, 2);
+    assert_eq!(inventory(store.dir()).entries, 0);
+
+    let source = temp.path().join("admin.ax");
+    fs::write(&source, CACHE_SOURCE).unwrap();
+    let cache = temp.path().join("cli-cache");
+    let cache_text = cache.to_string_lossy().into_owned();
+    let source_text = source.to_string_lossy().into_owned();
+    let check_args = [
+        "check",
+        &source_text,
+        "--z3",
+        &z3,
+        "--cache",
+        &cache_text,
+        "--format=json",
+        "--stats",
+    ];
+    let (out, first) = axiom_json(&check_args);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(cache_num(&first, "misses") > 0);
+    let stats_args = ["cache", "stats", "--cache", &cache_text, "--format=json"];
+    let (out, stats) = axiom_json(&stats_args);
+    assert!(out.status.success());
+    assert!(num_value(field(&stats, "entries")) > 0);
+    assert_eq!(num_value(field(&stats, "baselines")), 1);
+
+    let entry_files: Vec<PathBuf> = files_in(&cache)
+        .into_iter()
+        .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+        .filter(|path| !path.to_string_lossy().contains("baselines"))
+        .collect();
+    assert!(!entry_files.is_empty());
+    fs::write(&entry_files[0], "{truncated").unwrap();
+    let (out, after_damage) = axiom_json(&check_args);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(cache_num(&after_damage, "misses") > 0);
+
+    let exe_before = temp.path().join("before.exe");
+    let exe_after = temp.path().join("after.exe");
+    for out_path in [&exe_before, &exe_after] {
+        let out_text = out_path.to_string_lossy().into_owned();
+        let result = Command::new(env!("CARGO_BIN_EXE_axiom"))
+            .args([
+                "compile",
+                &source_text,
+                "--z3",
+                &z3,
+                "--cache",
+                &cache_text,
+                "--out",
+                &out_text,
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let clear_args = ["cache", "clear", "--cache", &cache_text];
+        let clear = Command::new(env!("CARGO_BIN_EXE_axiom"))
+            .args(clear_args)
+            .output()
+            .unwrap();
+        assert!(clear.status.success());
+    }
+    assert_eq!(
+        fs::read(&exe_before).unwrap(),
+        fs::read(&exe_after).unwrap()
+    );
+    let (_, after_clear) = axiom_json(&stats_args);
+    assert_eq!(num_value(field(&after_clear, "entries")), 0);
+}
+
+#[test]
+fn warm_run_with_proof_queries_is_fully_cached() {
+    let Some(z3) = z3() else { return };
+    let temp = Temp::new();
+    let cache = temp.path().join("cache");
+    let cache_text = cache.to_string_lossy().into_owned();
+    let args = [
+        "check",
+        "examples/binary_search.ax",
+        "--z3",
+        &z3,
+        "--cache",
+        &cache_text,
+        "--format=json",
+        "--stats",
+    ];
+    let (out, cold) = axiom_json(&args);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let total = cache_num(&cold, "misses") + cache_num(&cold, "hits");
+    let (out, warm) = axiom_json(&args);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(cache_num(&warm, "misses"), 0, "{warm:?}");
+    assert_eq!(cache_num(&warm, "writes"), 0, "{warm:?}");
+    assert_eq!(cache_num(&warm, "hits"), total, "{warm:?}");
+}
+
+#[test]
+fn solver_metadata_avoids_reinvoking_binary_on_warm_runs() {
+    let temp = Temp::new();
+    // A non-executable file would fail `--version` if the warm path tried to spawn it.
+    let binary = temp.path().join("fake-z3.bin");
+    let bytes = b"not a real executable";
+    fs::write(&binary, bytes).unwrap();
+    let sha = sha256_hex(bytes);
+    let dir = temp.path().join("cache");
+    fs::create_dir_all(dir.join("solvers")).unwrap();
+    fs::write(
+        dir.join("solvers").join(format!("{sha}.version")),
+        "4.13.0\n",
+    )
+    .unwrap();
+    let config = CacheConfig {
+        mode: CacheMode::ReadWrite,
+        dir: dir.clone(),
+    };
+    let mut session = CacheSession::new(config, false);
+    let id = session.solver(binary.to_str().unwrap()).unwrap();
+    assert_eq!(id.version, "4.13.0");
+    assert_eq!(id.binary_sha256, sha);
+    assert!(inventory(&dir).metadata >= 1);
+}
+
+#[test]
+fn baseline_roundtrip_is_atomic_and_preserves_hashes() {
+    let temp = Temp::new();
+    let mut baseline = Baseline::new("snap");
+    baseline.symbols.insert(
+        "f".into(),
+        SymbolHashes {
+            contract: "c".into(),
+            body: "b".into(),
+        },
+    );
+    axiom::cache::save_baseline(temp.path(), "root.ax", &baseline).unwrap();
+    let loaded = load_baseline(temp.path(), "root.ax").unwrap();
+    assert_eq!(loaded, baseline);
+    assert!(
+        files_in(temp.path())
+            .iter()
+            .all(|path| !path.to_string_lossy().contains(".tmp"))
     );
 }

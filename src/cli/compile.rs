@@ -58,7 +58,7 @@ pub(super) fn run(args: &[String], options: &Options) -> R<()> {
                 .write_all(&captured.stdout)
                 .map_err(|e| e.to_string())?;
             std::io::stdout().flush().map_err(|e| e.to_string())?;
-            std::process::exit(1);
+            std::process::exit(captured.code.unwrap_or(1));
         }
         if options.all_errors && !options.format.is_json() && !captured.stderr.is_empty() {
             std::process::exit(1);
@@ -75,8 +75,9 @@ pub(super) fn run(args: &[String], options: &Options) -> R<()> {
     }
     let mut expected_hash = None;
     let mut meta_stats = None;
+    let mut meta_cache = None;
     if let Some(meta_path) = &meta_path {
-        let (marker, stats) = match read_meta(&meta_path.to_string_lossy()) {
+        let (marker, stats, cache) = match read_meta(&meta_path.to_string_lossy()) {
             Ok(value) => value,
             Err(error) => {
                 let _ = std::fs::remove_file(&artifact);
@@ -86,6 +87,7 @@ pub(super) fn run(args: &[String], options: &Options) -> R<()> {
         };
         expected_hash = Some(marker);
         meta_stats = Some(stats);
+        meta_cache = Some(cache);
     } else {
         let stdout = String::from_utf8_lossy(&captured.stdout);
         for line in stdout.lines() {
@@ -136,7 +138,8 @@ pub(super) fn run(args: &[String], options: &Options) -> R<()> {
         };
         let report = elision.report();
         let extras = outcome::ReportExtras {
-            cache: None,
+            cache: options.stats.then_some(meta_cache.as_ref()).flatten(),
+            selection: None,
             elision: options.stats.then_some(&report),
         };
         let document = outcome::document_with("ok", &[], budget_json.as_deref(), &extras);

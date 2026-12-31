@@ -3194,6 +3194,8 @@ pub(super) fn compile(
         link.arg("--edition=2024")
             .arg("--crate-name")
             .arg("axiom_program")
+            .arg("--remap-path-prefix")
+            .arg(format!("{}=axiom-build", dir.display()))
             .arg("-C")
             .arg("opt-level=2")
             .arg("-C")
@@ -3206,6 +3208,12 @@ pub(super) fn compile(
             .arg(out)
             .arg("-C")
             .arg(format!("link-arg={}", object_path.display()));
+        if cfg!(target_os = "windows") {
+            // Reproducible PE: deterministic timestamp and debug directory data,
+            // so cache hits and misses produce byte-identical executables.
+            link.arg("-C").arg("link-arg=/Brepro");
+            link.arg("-C").arg("link-arg=/DEBUG:NONE");
+        }
         if cfg!(target_os = "linux") {
             // Cranelift emits absolute relocations for runtime symbols; link a
             // non-PIE executable on ELF targets instead of the default PIE.

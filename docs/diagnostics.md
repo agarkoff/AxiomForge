@@ -85,8 +85,9 @@ axiom check|compile FILE [--z3 PATH] [--out PATH] [бюджет...]
 Правила формата:
 
 - Контракт ответа — `code`, `kind`, `severity`, `span`, `file`, `module`, `symbol`, `obligation`, `counterexample`, `context`, `budget`; `message` предназначен для человека и может меняться без смены версии схемы.
-- Аддитивные объекты верхнего уровня; при отсутствии применимости поле опускается, а не пишется как `null`. При наличии следуют в фиксированном порядке после `budget`: `cache`, затем `elision`.
-  - `cache` — счётчики кэша доказательств (`docs/incremental-verification.md`, V2): `enabled` (bool), `hits`, `misses`, `writes`, `reused_refuted`, `verified_hits` (неотрицательные целые числа).
+- Аддитивные объекты верхнего уровня; при отсутствии применимости поле опускается, а не пишется как `null`. При наличии следуют в фиксированном порядке после `budget`: `cache`, `selection`, затем `elision`.
+  - `cache` — счётчики кэша доказательств (`docs/incremental-verification.md`, V2), присутствует при `--stats`: `enabled` (bool), `hits`, `misses`, `writes`, `reused_refuted`, `verified_hits` (неотрицательные целые числа).
+  - `selection` — отбор целей при `axiom check FILE SYM...` и `--changed` (`docs/incremental-verification.md`, V3): `changed_only` (bool), `baseline` (строка SHA-256 предыдущего успешного снимка или `null`), `selected` (упорядоченный список выбранных символов), `reused` (упорядоченный список символов, все обязательства которых взяты из кэша), `warning` (строка предупреждения, например об отсутствии базового снимка, или `null`).
   - `elision` — статистика устранения доказанных проверок (`docs/check-elision.md`, S1–S4): `mode` (`"guards"` | `"release"`), `guards_total`, `guards_elided`, `by_kind` (объект «имя вида проверки» → число, ключи в детерминированном лексикографическом порядке), `proofs_digest` (строка).
 - Аддитивные поля не меняют существующие поля и коды; сериализация при их отсутствии побайтово совпадает с прежней.
 - Точные целые в `counterexample` и `budget` передаются десятичными строками, чтобы не терять разрядность при разборе JSON стандартными парсерами.
@@ -125,4 +126,4 @@ axiom check|compile FILE [--z3 PATH] [--out PATH] [бюджет...]
 | D5. Совместимость с `compile` и артефактом | **Реализован** | `compile --format=json` выдаёт `status: "ok"` после успешной проверки; `compile --format=json --all-errors` при любом нарушении не создаёт `.exe` и печатает все диагностики; успешный JSON-режим не меняет байты `AXIOM_VERIFIED_V3` (сверка `check --emit-verified` в text/json). Покрыто `compile_json_all_errors_blocks_output_and_keeps_artifact_bytes` |
 | Контракт аддитивных полей (`cache`, `elision`) | **Реализован** | `CacheReport`, `ElisionReport`/`ElisionMode`, `ReportExtras`, `outcome::document_with`; при отсутствии полей байты документа прежние, `by_kind` сортируется, юнит-тесты в `src/outcome.rs`; наполнение — в срезах V2 и E |
 
-Срезы D1–D5 плана диагностики закрыты. Следующие шаги вне этого плана: наполнение `cache` в `V2` и `elision` в E, затем `T1`/`P2`.
+Срезы D1–D5 плана диагностики закрыты. Поле `cache` наполняется в V2 и выводится при `--stats`; `selection` добавляется при `axiom check FILE SYM...`/`--changed` (V3). Следующие шаги вне этого плана: `T1`/`P2` и `V4`.

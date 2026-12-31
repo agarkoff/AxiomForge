@@ -174,6 +174,7 @@ fn reader(
 pub struct Captured {
     pub success: bool,
     pub status: String,
+    pub code: Option<i32>,
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
 }
@@ -253,6 +254,7 @@ pub fn supervise_capture(args: &[String], limits: &Limits) -> R<Captured> {
     Ok(Captured {
         success: status.success(),
         status: status.to_string(),
+        code: status.code(),
         stdout: out,
         stderr: err,
     })

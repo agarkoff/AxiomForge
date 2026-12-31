@@ -37,11 +37,14 @@ pub(super) struct Options {
     pub(super) no_cache: bool,
     pub(super) refresh: bool,
     pub(super) strict_proofs: bool,
+    pub(super) verify_cache: bool,
+    pub(super) changed: bool,
+    pub(super) targets: Vec<String>,
 }
 
 impl Options {
     pub(super) fn parse(args: &[String]) -> R<Self> {
-        let usage = "axiom check|compile FILE [--z3 PATH] [--out PATH] [--release] [--strict-proofs] [--time-ms N] [--memory-mb N] [--candidates N] [--steps N] [--nodes N] [--stats] [--format=text|json] [--all-errors] [--cache DIR] [--no-cache] [--refresh]";
+        let usage = "axiom check|compile FILE [SYM...] [--z3 PATH] [--out PATH] [--release] [--strict-proofs] [--time-ms N] [--memory-mb N] [--candidates N] [--steps N] [--nodes N] [--stats] [--format=text|json] [--all-errors] [--changed] [--cache DIR] [--no-cache] [--refresh] [--verify-cache]";
         let mut a = args.iter();
         let command = match a.next().ok_or(usage)?.as_str() {
             "check" => Command::Check,
@@ -64,6 +67,9 @@ impl Options {
             no_cache: false,
             refresh: false,
             strict_proofs: false,
+            verify_cache: false,
+            changed: false,
+            targets: Vec::new(),
         };
         while let Some(k) = a.next() {
             match k.as_str() {
@@ -75,6 +81,8 @@ impl Options {
                 "--no-cache" => o.no_cache = true,
                 "--refresh" => o.refresh = true,
                 "--strict-proofs" => o.strict_proofs = true,
+                "--verify-cache" => o.verify_cache = true,
+                "--changed" => o.changed = true,
                 "--z3" => o.z3 = Some(a.next().ok_or(usage)?.clone()),
                 "--out" => o.out = Some(a.next().ok_or(usage)?.clone()),
                 "--emit-verified" => o.emit_verified = Some(a.next().ok_or(usage)?.clone()),
@@ -103,8 +111,12 @@ impl Options {
                         _ => o.limits.nodes = n,
                     }
                 }
+                target if !target.starts_with("--") => o.targets.push(target.to_string()),
                 _ => return Err(usage.into()),
             }
+        }
+        if o.command == Command::Compile && !o.targets.is_empty() {
+            return Err("symbol targets are only supported for check".into());
         }
         if o.command == Command::Compile && o.out.is_none() {
             return Err("compile requires --out PATH".into());

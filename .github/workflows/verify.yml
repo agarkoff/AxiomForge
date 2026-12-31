@@ -38,3 +38,25 @@ jobs:
           "AXIOM_Z3=$solver" >> $env:GITHUB_ENV
       - name: Verify
         run: cargo test --locked -- --include-ignored
+      - name: Cold vs warm proof cache
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = (Resolve-Path 'target\debug\axiom.exe').Path
+          $cache = Join-Path $env:RUNNER_TEMP 'axiom-proof-cache-ci'
+          if (Test-Path $cache) { Remove-Item -Recurse -Force $cache }
+          $cold = Join-Path $env:RUNNER_TEMP 'axiom-cold.exe'
+          $warm = Join-Path $env:RUNNER_TEMP 'axiom-warm.exe'
+          $nocache = Join-Path $env:RUNNER_TEMP 'axiom-nocache.exe'
+          & $exe compile examples/binary_search.ax --z3 $env:AXIOM_Z3 --cache $cache --refresh --out $cold
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $exe compile examples/binary_search.ax --z3 $env:AXIOM_Z3 --cache $cache --verify-cache --out $warm
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $exe compile examples/binary_search.ax --z3 $env:AXIOM_Z3 --no-cache --out $nocache
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $hashes = @($cold, $warm, $nocache) | ForEach-Object { (Get-FileHash -Algorithm SHA256 $_).Hash }
+          if (($hashes | Select-Object -Unique).Count -ne 1) {
+            throw "cold/warm/no-cache executables differ: $($hashes -join ', ')"
+          }
+          & $exe cache stats --cache $cache --format=json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

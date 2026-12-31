@@ -1,5 +1,6 @@
 //! Command-line entry point, shared option parsing and error reporting.
 mod artifact;
+mod cache_cmd;
 mod check;
 mod compile;
 mod options;
@@ -20,9 +21,13 @@ pub(crate) fn main(args: Vec<String>) -> i32 {
     {
         return inspect::main(args);
     }
+    if args.first().is_some_and(|command| command == "cache") {
+        return cache_cmd::main(args);
+    }
     let json_mode = args_format_json(&args);
     let want_stats = args.iter().any(|a| a == "--stats");
     if let Err(m) = run(args) {
+        let code = m.exit_code();
         if json_mode {
             let budget = if want_stats {
                 let mut stats = budget::stats();
@@ -38,7 +43,7 @@ pub(crate) fn main(args: Vec<String>) -> i32 {
         } else {
             eprintln!("error: {m}");
         }
-        return 1;
+        return code;
     }
     0
 }

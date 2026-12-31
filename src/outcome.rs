@@ -97,6 +97,7 @@ pub enum Kind {
     Unknown,
     Budget,
     Internal,
+    UnknownSymbol,
 }
 
 impl Kind {
@@ -112,11 +113,12 @@ impl Kind {
             Self::NotApplicable => "AX4104",
             Self::InvalidInput => "AX5001",
             Self::Internal => "AX5000",
+            Self::UnknownSymbol => "AX5201",
         }
     }
     pub fn name(&self) -> &'static str {
         match self {
-            Self::InvalidInput => "InvalidInput",
+            Self::InvalidInput | Self::UnknownSymbol => "InvalidInput",
             Self::Lex | Self::Syntax => "Syntax",
             Self::Type => "Type",
             Self::Module => "Module",
@@ -156,6 +158,12 @@ impl Diagnostic {
             message: message.into().into_boxed_str(),
             context: None,
             details: None,
+        }
+    }
+    pub fn exit_code(&self) -> i32 {
+        match self.kind {
+            Kind::UnknownSymbol => 2,
+            _ => 1,
         }
     }
     pub fn context(mut self, s: impl Into<String>) -> Self {
@@ -439,11 +447,52 @@ impl ElisionReport {
     }
 }
 
+/// Additive `selection` object for targeted checks and `--changed`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SelectionReport {
+    pub changed_only: bool,
+    pub baseline: Option<String>,
+    pub selected: Vec<String>,
+    pub reused: Vec<String>,
+    pub warning: Option<String>,
+}
+
+impl SelectionReport {
+    pub fn json(&self) -> String {
+        let list = |items: &[String]| {
+            items
+                .iter()
+                .map(|item| json_string(item))
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        let baseline = self
+            .baseline
+            .as_deref()
+            .map(json_string)
+            .unwrap_or_else(|| "null".to_string());
+        let warning = self
+            .warning
+            .as_deref()
+            .map(json_string)
+            .unwrap_or_else(|| "null".to_string());
+        format!(
+            "{{\"changed_only\":{},\"baseline\":{},\"selected\":[{}],\"reused\":[{}],\"warning\":{}}}",
+            self.changed_only,
+            baseline,
+            list(&self.selected),
+            list(&self.reused),
+            warning
+        )
+    }
+}
+
 /// Optional additive top-level objects of an `axiom.diagnostics.v1` document.
 /// Omitted fields leave the existing schema bytes unchanged.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ReportExtras<'a> {
     pub cache: Option<&'a CacheReport>,
+    pub selection: Option<&'a SelectionReport>,
     pub elision: Option<&'a ElisionReport>,
 }
 
@@ -474,6 +523,10 @@ pub fn document_with(
     if let Some(cache) = extras.cache {
         out.push_str(",\"cache\":");
         out.push_str(&cache.json());
+    }
+    if let Some(selection) = extras.selection {
+        out.push_str(",\"selection\":");
+        out.push_str(&selection.json());
     }
     if let Some(elision) = extras.elision {
         out.push_str(",\"elision\":");
@@ -588,6 +641,7 @@ mod tests {
         };
         let extras = ReportExtras {
             cache: Some(&cache),
+            selection: None,
             elision: Some(&elision),
         };
         assert_eq!(
@@ -596,6 +650,7 @@ mod tests {
         );
         let only_elision = ReportExtras {
             cache: None,
+            selection: None,
             elision: Some(&elision),
         };
         assert_eq!(

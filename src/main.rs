@@ -6,6 +6,7 @@ use outcome::{Diagnostic, Kind, Position, Span};
 type R<T> = Result<T, Diagnostic>;
 type Env = Map<String, N>;
 mod budget;
+mod incremental;
 mod inspect;
 mod modules;
 mod proofs;

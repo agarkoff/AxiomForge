@@ -1,30 +1,74 @@
-use super::artifact::{ARTIFACT_MARKER, sha256_hex, write_meta};
+use super::artifact::{ARTIFACT_MARKER, cache_report as make_cache_report, sha256_hex, write_meta};
 use super::options::{Command, Options};
 use super::write_stdout_json;
 use crate::R;
 use crate::budget;
 use crate::imp;
+use crate::incremental;
 use crate::modules;
 use crate::outcome::{self, Diagnostic, Kind};
 use crate::proofs::ProofSet;
 
-fn run_normal(options: &Options) -> R<(Vec<String>, Option<String>)> {
+fn run_normal(
+    options: &Options,
+    cache: &mut axiom::cache::CacheSession,
+    selection_report: &mut Option<outcome::SelectionReport>,
+) -> R<(Vec<String>, Option<String>)> {
     let source_limit = options.limits.source_bytes;
+    let cache_config = options.cache_config();
     let loaded = modules::load_program(&options.path, source_limit)
         .map_err(|error| modules::annotate_root_error(error, &options.path))?;
     let linked = modules::link_program(&loaded)
         .map_err(|error| modules::annotate_program_error(error, &loaded))?;
-    let metas = linked.modules;
-    let (verified_module, lines, proven) = imp::verify_module(
+    let metas = linked.modules.clone();
+    let snapshot = modules::snapshot_sha256(&loaded);
+    let analysis = incremental::analyze(&linked.module);
+    let baseline_dir = cache_config.enabled().then_some(cache_config.dir.as_path());
+    let plan = incremental::plan(&incremental::PlanInput {
+        loaded: &loaded,
+        linked: &linked,
+        analysis: &analysis,
+        root_path: &options.path,
+        cache_dir: baseline_dir,
+        targets: &options.targets,
+        changed: options.changed,
+    })?;
+    let is_compile = options.command == Command::Compile || options.emit_verified.is_some();
+    if options.changed || !options.targets.is_empty() {
+        *selection_report = Some(outcome::SelectionReport {
+            changed_only: plan.changed_only,
+            baseline: plan.baseline_before.clone(),
+            selected: plan.selected_order.clone(),
+            reused: Vec::new(),
+            warning: plan.warning.clone(),
+        });
+    }
+    let filter = if is_compile {
+        None
+    } else {
+        plan.filter.clone()
+    };
+    let verified = imp::verify_module(
         linked.module,
         options.z3.as_deref(),
         false,
         options.strict_proofs,
+        cache,
+        filter.as_ref(),
     )
     .map_err(|mut errors| {
         let error = errors.remove(0);
         modules::annotate_diagnostic(error, &metas)
     })?;
+    let imp::VerifiedModule {
+        module: verified_module,
+        lines,
+        proven,
+        reused,
+    } = verified;
+    if let Some(report) = selection_report.as_mut() {
+        report.reused = reused;
+    }
     let marker = if let Some(path) = &options.emit_verified {
         let mut bodies = String::new();
         for f in &verified_module.funs {
@@ -38,10 +82,27 @@ fn run_normal(options: &Options) -> R<(Vec<String>, Option<String>)> {
     } else {
         None
     };
+    let baseline_plan = if is_compile {
+        incremental::full_plan(&analysis)
+    } else {
+        plan
+    };
+    incremental::record_baseline(
+        baseline_dir,
+        &options.path,
+        &analysis,
+        &snapshot,
+        &baseline_plan,
+    );
     Ok((lines, marker))
 }
 
-fn run_all_errors(options: &Options) -> Result<(Vec<String>, Option<String>), Vec<Diagnostic>> {
+fn run_all_errors(
+    options: &Options,
+    cache: &mut axiom::cache::CacheSession,
+    selection_report: &mut Option<outcome::SelectionReport>,
+) -> Result<(Vec<String>, Option<String>), Vec<Diagnostic>> {
+    let cache_config = options.cache_config();
     let loaded = modules::load_program_all(&options.path, options.limits.source_bytes);
     let mut errors = loaded.errors;
     let mut file_order: Vec<String> = loaded
@@ -55,7 +116,7 @@ fn run_all_errors(options: &Options) -> Result<(Vec<String>, Option<String>), Ve
         let (linked, link_errors) = modules::link_program_all(&loaded.program);
         errors.extend(link_errors);
         if let Some(linked) = linked {
-            let metas = linked.modules;
+            let metas = linked.modules.clone();
             for error in &metas {
                 if !file_order.contains(&error.file) {
                     file_order.push(error.file.clone());
@@ -67,13 +128,58 @@ fn run_all_errors(options: &Options) -> Result<(Vec<String>, Option<String>), Ve
                 .collect::<Vec<_>>();
             errors.extend(type_errors);
             if errors.is_empty() {
+                let snapshot = modules::snapshot_sha256(&loaded.program);
+                let analysis = incremental::analyze(&linked.module);
+                let baseline_dir = cache_config.enabled().then_some(cache_config.dir.as_path());
+                let plan = match incremental::plan(&incremental::PlanInput {
+                    loaded: &loaded.program,
+                    linked: &linked,
+                    analysis: &analysis,
+                    root_path: &options.path,
+                    cache_dir: baseline_dir,
+                    targets: &options.targets,
+                    changed: options.changed,
+                }) {
+                    Ok(plan) => plan,
+                    Err(error) => {
+                        errors.push(modules::annotate_diagnostic(error, &metas));
+                        return Err(sort_diagnostics(errors, &file_order));
+                    }
+                };
+                let is_compile =
+                    options.command == Command::Compile || options.emit_verified.is_some();
+                if options.changed || !options.targets.is_empty() {
+                    *selection_report = Some(outcome::SelectionReport {
+                        changed_only: plan.changed_only,
+                        baseline: plan.baseline_before.clone(),
+                        selected: plan.selected_order.clone(),
+                        reused: Vec::new(),
+                        warning: plan.warning.clone(),
+                    });
+                }
+                let filter = if is_compile {
+                    None
+                } else {
+                    plan.filter.clone()
+                };
                 match imp::verify_module(
                     linked.module,
                     options.z3.as_deref(),
                     true,
                     options.strict_proofs,
+                    cache,
+                    filter.as_ref(),
                 ) {
-                    Ok((verified_module, lines, proven)) => {
+                    Ok(verified) => {
+                        let imp::VerifiedModule {
+                            module: verified_module,
+                            lines,
+                            proven,
+                            reused,
+                        } = verified;
+                        if let Some(report) = selection_report.as_mut() {
+                            report.reused = reused;
+                        }
                         let marker = match &options.emit_verified {
                             Some(path) => {
                                 let mut bodies = String::new();
@@ -108,6 +214,18 @@ fn run_all_errors(options: &Options) -> Result<(Vec<String>, Option<String>), Ve
                             }
                             None => None,
                         };
+                        let baseline_plan = if is_compile {
+                            incremental::full_plan(&analysis)
+                        } else {
+                            plan
+                        };
+                        incremental::record_baseline(
+                            baseline_dir,
+                            &options.path,
+                            &analysis,
+                            &snapshot,
+                            &baseline_plan,
+                        );
                         result = Some((lines, marker));
                     }
                     Err(smt_errors) => {
@@ -174,13 +292,16 @@ fn run_inner(mut options: Options) -> R<()> {
             .parse::<u64>()
             .map_err(|_| "missing resource supervisor")?,
     );
-    let _cache = options.cache_config();
+    let cache_config = options.cache_config();
+    let mut cache = axiom::cache::CacheSession::new(cache_config, options.verify_cache);
     let _scope = budget::Scope::new(options.limits.clone());
+    let mut selection_report: Option<outcome::SelectionReport> = None;
     let result = if options.all_errors {
-        run_all_errors(&options)
+        run_all_errors(&options, &mut cache, &mut selection_report)
     } else {
-        run_normal(&options).map_err(|error| vec![error])
+        run_normal(&options, &mut cache, &mut selection_report).map_err(|error| vec![error])
     };
+    let cache_report = make_cache_report(cache.enabled(), cache.counters());
     if options.format.is_json() {
         let stats = budget::stats();
         let budget_json = if options.stats {
@@ -191,18 +312,31 @@ fn run_inner(mut options: Options) -> R<()> {
         match result {
             Ok((_lines, marker)) => {
                 if let Some(meta) = &options.meta {
-                    write_meta(meta, marker.as_deref(), &stats)?;
+                    write_meta(meta, marker.as_deref(), &stats, &cache_report)?;
                 }
                 if options.emit_verified.is_none() || options.command == Command::Check {
-                    let document = outcome::document("ok", &[], budget_json.as_deref());
+                    let extras = outcome::ReportExtras {
+                        cache: options.stats.then_some(&cache_report),
+                        selection: selection_report.as_ref(),
+                        elision: None,
+                    };
+                    let document =
+                        outcome::document_with("ok", &[], budget_json.as_deref(), &extras);
                     write_stdout_json(&document);
                 }
                 return Ok(());
             }
             Err(errors) => {
-                let document = outcome::document("rejected", &errors, budget_json.as_deref());
+                let code = errors.first().map(Diagnostic::exit_code).unwrap_or(1);
+                let extras = outcome::ReportExtras {
+                    cache: options.stats.then_some(&cache_report),
+                    selection: selection_report.as_ref(),
+                    elision: None,
+                };
+                let document =
+                    outcome::document_with("rejected", &errors, budget_json.as_deref(), &extras);
                 write_stdout_json(&document);
-                std::process::exit(1);
+                std::process::exit(code);
             }
         }
     }
@@ -212,6 +346,21 @@ fn run_inner(mut options: Options) -> R<()> {
             "stats: candidates={} steps={} nodes={} calls={} elapsed_ms={}",
             s.candidates, s.steps, s.nodes, s.calls, s.elapsed_ms
         );
+        eprintln!(
+            "cache: enabled={} hits={} misses={} writes={} reused_refuted={} verified_hits={}",
+            cache_report.enabled,
+            cache_report.hits,
+            cache_report.misses,
+            cache_report.writes,
+            cache_report.reused_refuted,
+            cache_report.verified_hits
+        );
+    }
+    if let Some(warning) = selection_report
+        .as_ref()
+        .and_then(|report| report.warning.as_deref())
+    {
+        eprintln!("warning: {warning}");
     }
     if options.all_errors {
         match result {
