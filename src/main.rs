@@ -6,6 +6,7 @@ use outcome::{Diagnostic, Kind, Position, Span};
 type R<T> = Result<T, Diagnostic>;
 type Env = Map<String, N>;
 mod budget;
+mod guide;
 mod inspect;
 mod modules;
 mod proofs;
@@ -383,11 +384,7 @@ impl Parser {
     }
     fn name(&mut self) -> R<String> {
         let s = self.pop()?;
-        if !ident(&s)
-            || "fn proc type entry extern Array Integer Bool Text String Slice Option Result true false if then else not and or in result require requires ensure ensures var let while invariant decreases assert return reads modifies effects forall exists old length call break continue record enum match import as const"
-                .split_whitespace()
-                .any(|w| w == s)
-        {
+        if !ident(&s) || registry::is_reserved_word(&s) {
             return Err(format!("invalid name {s}").into());
         }
         Ok(s)
