@@ -732,13 +732,10 @@ fn postgres_env<'a>(url: &'a str, namespace: &'a str) -> Vec<(&'static str, &'a 
 }
 
 #[test]
+#[ignore = "requires PostgreSQL: set AXIOM_TEST_POSTGRES_URL"]
 fn postgres_backend_shared_by_replicas_is_durable_and_delivers_outbox() {
-    let Some(z3) = z3() else {
-        return;
-    };
-    let Some(url) = postgres_url() else {
-        return;
-    };
+    let z3 = z3().expect("set AXIOM_Z3 to the solver executable");
+    let url = postgres_url().expect("set AXIOM_TEST_POSTGRES_URL to a PostgreSQL URL");
     let temp = Temp::new();
     let exe = compile_deposit_service(&temp, &z3);
     let namespace = unique_namespace();
@@ -940,13 +937,11 @@ service Counter {
 }
 
 #[test]
+#[ignore = "requires Kafka: set AXIOM_TEST_KAFKA_BOOTSTRAP"]
 fn kafka_publisher_consumer_projection_and_duplicate_delivery() {
-    let Some(z3) = z3() else {
-        return;
-    };
-    let Some(bootstrap) = kafka_bootstrap() else {
-        return;
-    };
+    let z3 = z3().expect("set AXIOM_Z3 to the solver executable");
+    let bootstrap =
+        kafka_bootstrap().expect("set AXIOM_TEST_KAFKA_BOOTSTRAP to a Kafka bootstrap address");
     let temp = Temp::new();
     let exe = compile_service(&temp, "kafka_counter", kafka_test_service_source(), &z3);
     let topic = format!(
@@ -1081,16 +1076,12 @@ fn kafka_publisher_consumer_projection_and_duplicate_delivery() {
 }
 
 #[test]
+#[ignore = "requires PostgreSQL and Kafka: set AXIOM_TEST_POSTGRES_URL and AXIOM_TEST_KAFKA_BOOTSTRAP"]
 fn projection_service_matches_aggregate_through_postgres_and_kafka() {
-    let Some(z3) = z3() else {
-        return;
-    };
-    let Some(url) = postgres_url() else {
-        return;
-    };
-    let Some(bootstrap) = kafka_bootstrap() else {
-        return;
-    };
+    let z3 = z3().expect("set AXIOM_Z3 to the solver executable");
+    let url = postgres_url().expect("set AXIOM_TEST_POSTGRES_URL to a PostgreSQL URL");
+    let bootstrap =
+        kafka_bootstrap().expect("set AXIOM_TEST_KAFKA_BOOTSTRAP to a Kafka bootstrap address");
     let temp = Temp::new();
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let source = fs::read_to_string(root.join("prototype/deposits/service.ax")).unwrap();
@@ -1516,13 +1507,10 @@ fn service_support_library_contains_no_deposit_domain_logic() {
 }
 
 #[test]
+#[ignore = "requires PostgreSQL: set AXIOM_TEST_POSTGRES_URL"]
 fn postgres_backend_consumer_role_is_idempotent_and_keeps_state() {
-    let Some(z3) = z3() else {
-        return;
-    };
-    let Some(url) = postgres_url() else {
-        return;
-    };
+    let z3 = z3().expect("set AXIOM_Z3 to the solver executable");
+    let url = postgres_url().expect("set AXIOM_TEST_POSTGRES_URL to a PostgreSQL URL");
     let temp = Temp::new();
     let exe = compile_deposit_service(&temp, &z3);
     let namespace = unique_namespace();

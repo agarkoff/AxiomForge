@@ -39,7 +39,12 @@ jobs:
           $solver = (Resolve-Path .tools/bin/z3.exe).Path
           "AXIOM_Z3=$solver" >> $env:GITHUB_ENV
       - name: Verify
-        run: cargo test --locked -- --include-ignored
+        run: >-
+          cargo test --locked --
+          --include-ignored
+          --skip postgres_backend
+          --skip kafka_publisher
+          --skip projection_service
       - name: Cold vs warm proof cache
         shell: pwsh
         run: |
@@ -62,3 +67,38 @@ jobs:
           }
           & $exe cache stats --cache $cache --format=json
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  integration-storage:
+    name: Linux / PostgreSQL + Kafka
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install pinned Rust toolchain
+        run: |
+          rustup toolchain install 1.98.1 --profile minimal
+          if [ "$?" -ne 0 ]; then exit 1; fi
+          rustc --version
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.12'
+      - name: Install Z3
+        run: |
+          python -m pip install --disable-pip-version-check --only-binary=:all: --target .tools z3-solver==5.5.0.0
+          solver="$(find "$PWD/.tools" -type f \( -name z3 -o -name z3.exe \) | head -n 1)"
+          test -n "$solver"
+          chmod +x "$solver"
+          echo "AXIOM_Z3=$solver" >> "$GITHUB_ENV"
+      - name: Start PostgreSQL and Kafka
+        run: docker compose -f prototype/deposits/docker-compose.yml up -d --wait postgres kafka
+      - name: Storage integration tests
+        env:
+          AXIOM_TEST_POSTGRES_URL: postgresql://deposit:deposit@127.0.0.1:25432/deposits
+          AXIOM_TEST_KAFKA_BOOTSTRAP: 127.0.0.1:29092
+        run: cargo test --locked --test stage6b1 -- --ignored --test-threads=1
+      - name: Stop services
+        if: always()
+        run: docker compose -f prototype/deposits/docker-compose.yml down -v

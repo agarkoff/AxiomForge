@@ -159,6 +159,21 @@ docker compose -f prototype\deposits\docker-compose.yml --profile tools run --rm
 Успешный прогон печатает `ALL CHECKS PASSED`. Старый `platform-rs` остаётся в
 репозитории как эталон и в новый образ не входит; `schema.sql` нужен только ему.
 
+Интеграционные тесты PostgreSQL/Kafka/проекции из `tests/stage6b1.rs` помечены
+`#[ignore]`; для них поднимаются только хранилища и задаются адреса:
+
+```powershell
+docker compose -f prototype\deposits\docker-compose.yml up -d --wait postgres kafka
+$env:AXIOM_TEST_POSTGRES_URL = "postgresql://deposit:deposit@127.0.0.1:25432/deposits"
+$env:AXIOM_TEST_KAFKA_BOOTSTRAP = "127.0.0.1:29092"
+$env:AXIOM_Z3 = "$PWD\.tools\bin\z3.exe"
+cargo test --locked --test stage6b1 -- --ignored --test-threads=1
+```
+
+То же выполняет CI-джоба `Linux / PostgreSQL + Kafka` в
+`.github/workflows/verify.yml`; обычный `cargo test` эти тесты не запускает и
+показывает их как `ignored`.
+
 ## Что делает платформа
 
 Платформенный рантайм — нативный Rust-бинарник `deposit-platform`
