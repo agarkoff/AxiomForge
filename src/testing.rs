@@ -2695,6 +2695,112 @@ fn verify_input(
     }
 }
 
+const SEMANTIC_CONFIRM_STEP_LIMIT: usize = 1_000_000;
+
+fn scalar_input_values(f: &Fun, inputs: &Map<String, N>) -> Option<Vec<Val>> {
+    if inputs.len() != f.args.len() {
+        return None;
+    }
+    let mut values = Vec::with_capacity(f.args.len());
+    for (name, ty) in &f.args {
+        let n = inputs.get(name)?;
+        match ty {
+            Ty::Int(lo, hi) => {
+                if lo.as_ref().is_some_and(|bound| n < bound)
+                    || hi.as_ref().is_some_and(|bound| n > bound)
+                {
+                    return None;
+                }
+                values.push(Val::Int(n.clone()));
+            }
+            Ty::Bool => values.push(Val::Bool(n != &N::from(0))),
+            _ => return None,
+        }
+    }
+    Some(values)
+}
+
+/// T1 semantic recheck of a concrete SMT model for a pure function's
+/// postcondition. Returns the typed cache witness only after two independent
+/// evaluator passes refute the same obligation.
+pub(super) fn confirm_postcondition_counterexample(
+    module: &Module,
+    symbol: &str,
+    smt_inputs: &Map<String, N>,
+) -> Option<Json> {
+    let f = find_fn(module, symbol)?;
+    let values = scalar_input_values(f, smt_inputs)?;
+    let outcome = verify_input(
+        module,
+        SEMANTIC_CONFIRM_STEP_LIMIT,
+        f,
+        &values,
+        "Postcondition",
+    )
+    .ok()?;
+    if outcome.verdict != "refuted" {
+        return None;
+    }
+    Some(Json::object([
+        ("inputs", inputs_to_json(f, &values)),
+        ("outputs", outputs_to_json(&outcome.outputs)),
+    ]))
+}
+
+fn witness_input_env(module: &Module, symbol: &str, witness: &Json) -> Option<Map<String, N>> {
+    let f = find_fn(module, symbol)?;
+    let Json::Object(fields) = witness else {
+        return None;
+    };
+    let Json::Object(inputs) = fields.get("inputs")? else {
+        return None;
+    };
+    if inputs.len() != f.args.len() {
+        return None;
+    }
+    let mut env = Map::new();
+    for (name, ty) in &f.args {
+        let Json::String(text) = inputs.get(name)? else {
+            return None;
+        };
+        let n = match ty {
+            Ty::Int(lo, hi) => {
+                let n: N = text.parse().ok()?;
+                if lo.as_ref().is_some_and(|bound| &n < bound)
+                    || hi.as_ref().is_some_and(|bound| &n > bound)
+                {
+                    return None;
+                }
+                n
+            }
+            Ty::Bool => match text.as_str() {
+                "true" | "1" => N::from(1),
+                "false" | "0" => N::from(0),
+                _ => return None,
+            },
+            _ => return None,
+        };
+        env.insert(name.clone(), n);
+    }
+    Some(env)
+}
+
+/// Validates a cached `sat` witness against the current module and returns the
+/// concrete inputs for the diagnostic. A structurally or semantically invalid
+/// witness is never reused as a refutation.
+pub(super) fn confirm_cached_postcondition(
+    module: &Module,
+    symbol: &str,
+    witness: &Json,
+) -> Option<Map<String, N>> {
+    let inputs = witness_input_env(module, symbol, witness)?;
+    let canonical = confirm_postcondition_counterexample(module, symbol, &inputs)?;
+    if canonical != *witness {
+        return None;
+    }
+    Some(inputs)
+}
+
 fn enum_variant_index(module: &Module, name: &str, variant: &str) -> u64 {
     match name {
         "Option" => u64::from(variant == "Some"),
