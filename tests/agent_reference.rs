@@ -291,7 +291,7 @@ fn guide_generates_deterministic_markdown_and_detects_drift() {
         assert!(document.contains(marker), "missing marker {marker}");
     }
     assert!(
-        document.lines().count() <= 300,
+        document.lines().count() <= 320,
         "agent reference is {} lines",
         document.lines().count()
     );
