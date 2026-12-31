@@ -27,6 +27,7 @@ enum Ty {
     Result(Box<Ty>, Box<Ty>),
     List(Box<Ty>),
     Map(Box<Ty>, Box<Ty>),
+    Set(Box<Ty>),
 }
 impl Ty {
     fn boolean(&self) -> bool {
@@ -562,6 +563,15 @@ impl Parser {
                     return Err("Map key must be Bool, Integer or Text".into());
                 }
                 Ok(Ty::Map(Box::new(key), Box::new(value)))
+            }
+            "Set" => {
+                self.need("<")?;
+                let inner = self.ty()?;
+                self.need(">")?;
+                if !matches!(inner, Ty::Bool | Ty::Int(..) | Ty::Text) {
+                    return Err("Set element must be Bool, Integer or Text".into());
+                }
+                Ok(Ty::Set(Box::new(inner)))
             }
             _ => self
                 .types
@@ -1665,6 +1675,7 @@ fn encode_ty(ty: &Ty) -> String {
         Ty::Result(ok, err) => format!("Result({},{})", encode_ty(ok), encode_ty(err)),
         Ty::List(inner) => format!("List({})", encode_ty(inner)),
         Ty::Map(key, value) => format!("Map({},{})", encode_ty(key), encode_ty(value)),
+        Ty::Set(inner) => format!("Set({})", encode_ty(inner)),
     }
 }
 fn decode_ty(text: &str) -> R<Ty> {
@@ -1678,7 +1689,13 @@ fn decode_ty(text: &str) -> R<Ty> {
             *pos += 4;
             return Ok(Ty::Text);
         }
-        for (prefix, kind) in [("Array(", 0u8), ("Slice(", 1), ("Option(", 2), ("List(", 3)] {
+        for (prefix, kind) in [
+            ("Array(", 0u8),
+            ("Slice(", 1),
+            ("Option(", 2),
+            ("List(", 3),
+            ("Set(", 4),
+        ] {
             if rest.starts_with(prefix) {
                 *pos += prefix.len();
                 let inner = parse(input, pos)?;
@@ -1691,7 +1708,8 @@ fn decode_ty(text: &str) -> R<Ty> {
                     0 => Ty::Array(inner),
                     1 => Ty::Slice(inner),
                     2 => Ty::Option(inner),
-                    _ => Ty::List(inner),
+                    3 => Ty::List(inner),
+                    _ => Ty::Set(inner),
                 });
             }
         }

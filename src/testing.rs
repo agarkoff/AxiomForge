@@ -2,7 +2,7 @@
 use super::*;
 use axiom::cache::Json;
 use std::cell::RefCell;
-use std::collections::{BTreeMap as Map, VecDeque};
+use std::collections::{BTreeMap as Map, BTreeSet, VecDeque};
 use std::io::{BufRead, Write};
 use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -259,6 +259,7 @@ enum Val {
     Record(String, Map<String, Val>),
     List(Vec<Val>),
     Map(Map<MapKey, Val>),
+    Set(BTreeSet<MapKey>),
     Array(Rc<RefCell<Vec<Val>>>),
     Slice(Vec<Val>),
     Handle(usize),
@@ -274,6 +275,7 @@ impl PartialEq for Val {
             (Self::Record(a, b), Self::Record(c, d)) => a == c && b == d,
             (Self::List(a), Self::List(b)) => a == b,
             (Self::Map(a), Self::Map(b)) => a == b,
+            (Self::Set(a), Self::Set(b)) => a == b,
             (Self::Array(a), Self::Array(b)) => *a.borrow() == *b.borrow(),
             (Self::Slice(a), Self::Slice(b)) => a == b,
             (Self::Handle(a), Self::Handle(b)) => a == b,
@@ -961,6 +963,32 @@ impl Eval {
             B::MapSize => match &args[0] {
                 Val::Map(m) => Ok(Val::Int(N::from(m.len()))),
                 _ => Err(Fault::Internal("map_size expects Map".into())),
+            },
+            B::SetEmpty => Ok(Val::Set(BTreeSet::new())),
+            B::SetInsert => {
+                let Val::Set(mut s) = args[0].clone() else {
+                    return Err(Fault::Internal("set_insert expects Set".into()));
+                };
+                s.insert(map_key(&args[1])?);
+                Ok(Val::Set(s))
+            }
+            B::SetRemove => {
+                let Val::Set(mut s) = args[0].clone() else {
+                    return Err(Fault::Internal("set_remove expects Set".into()));
+                };
+                s.remove(&map_key(&args[1])?);
+                Ok(Val::Set(s))
+            }
+            B::SetContains => {
+                let Val::Set(s) = &args[0] else {
+                    return Err(Fault::Internal("set_contains expects Set".into()));
+                };
+                let key = map_key(&args[1])?;
+                Ok(Val::Bool(s.contains(&key)))
+            }
+            B::SetSize => match &args[0] {
+                Val::Set(s) => Ok(Val::Int(N::from(s.len()))),
+                _ => Err(Fault::Internal("set_size expects Set".into())),
             },
             B::JsonParse => {
                 let text = args[0].as_text()?;
@@ -1825,6 +1853,14 @@ fn map_key(value: &Val) -> Result<MapKey, Fault> {
     }
 }
 
+fn val_from_map_key(key: &MapKey) -> Val {
+    match key {
+        MapKey::Bool(b) => Val::Bool(*b),
+        MapKey::Int(n) => Val::Int(n.clone()),
+        MapKey::Text(s) => Val::Text(s.clone()),
+    }
+}
+
 fn int_i64(value: &Val) -> Result<i64, Fault> {
     value
         .as_int()?
@@ -1988,6 +2024,25 @@ fn decode_json_typed(
                 )),
             },
         },
+        Ty::Set(inner) => {
+            let items: Vec<Val> = match json {
+                Some(("Array", [Val::List(items)])) => items.clone(),
+                _ => match value {
+                    Val::Set(s) => s.iter().map(val_from_map_key).collect(),
+                    _ => {
+                        return Err(Fault::Internal(
+                            "external effect expects a set array".into(),
+                        ));
+                    }
+                },
+            };
+            let mut s = BTreeSet::new();
+            for item in &items {
+                let decoded = decode_json_typed(item, inner, records)?;
+                s.insert(map_key(&decoded)?);
+            }
+            Ok(Val::Set(s))
+        }
     }
 }
 
@@ -2055,6 +2110,13 @@ fn val_to_text(value: &Val) -> String {
         Val::Array(items) => {
             let parts: Vec<String> = items.borrow().iter().map(val_to_text).collect();
             format!("[{}]", parts.join(", "))
+        }
+        Val::Set(set) => {
+            let parts: Vec<String> = set
+                .iter()
+                .map(|k| val_to_text(&val_from_map_key(k)))
+                .collect();
+            format!("{{{}}}", parts.join(", "))
         }
         Val::Handle(id) => format!("<provider:{id}>"),
     }
@@ -2316,6 +2378,15 @@ impl InputGen {
                 }
                 Ok(Val::Map(map))
             }
+            Ty::Set(inner) => {
+                let len = self.next_below(4) as usize;
+                let mut set = BTreeSet::new();
+                for _ in 0..len {
+                    let k = self.gen_value(inner, eval, module)?;
+                    set.insert(map_key(&k)?);
+                }
+                Ok(Val::Set(set))
+            }
         }
     }
 }
@@ -2363,6 +2434,18 @@ fn val_to_generic_json(value: &Val) -> Json {
                         MapKey::Text(s) => Json::String(s.clone()),
                     };
                     Json::Array(vec![key, val_to_generic_json(v)])
+                })
+                .collect(),
+        ),
+        Val::Set(set) => Json::Array(
+            set.iter()
+                .map(|k| {
+                    let key = match k {
+                        MapKey::Bool(b) => Json::String(b.to_string()),
+                        MapKey::Int(n) => Json::String(n.to_string()),
+                        MapKey::Text(s) => Json::String(s.clone()),
+                    };
+                    key
                 })
                 .collect(),
         ),
@@ -2507,6 +2590,17 @@ fn json_to_typed_input(
                 Ok(Val::Map(map))
             }
             _ => Err("Map input must be a JSON array of pairs".into()),
+        },
+        Ty::Set(inner) => match json {
+            Json::Array(items) => {
+                let mut set = BTreeSet::new();
+                for item in items {
+                    let value = json_to_typed_input(inner, item, records)?;
+                    set.insert(map_key(&value).map_err(|e| e.message())?);
+                }
+                Ok(Val::Set(set))
+            }
+            _ => Err("Set input must be a JSON array".into()),
         },
     }
 }
@@ -2903,6 +2997,18 @@ fn metric_value(module: &Module, ty: &Ty, value: &Val) -> (N, N, N) {
             }
             (p, s, t)
         }
+        (Ty::Set(inner), Val::Set(set)) => {
+            let mut p = zero.clone();
+            let mut s = N::from(set.len());
+            let mut t = zero.clone();
+            for key in set {
+                let (ip, is, it) = metric_value(module, inner, &val_from_map_key(key));
+                p += ip;
+                s += is;
+                t += it;
+            }
+            (p, s, t)
+        }
         _ => (zero.clone(), zero.clone(), zero),
     }
 }
@@ -3044,6 +3150,26 @@ fn candidate_values(ty: &Ty, value: &Val, eval: &mut Eval) -> Vec<Val> {
                 }
             }
         }
+        (Ty::Set(inner), Val::Set(set)) => {
+            if !set.is_empty() {
+                out.push(Val::Set(BTreeSet::new()));
+                for key in set {
+                    let mut trial = set.clone();
+                    trial.remove(key);
+                    if trial != *set {
+                        out.push(Val::Set(trial));
+                    }
+                    for c in candidate_values(inner, &val_from_map_key(key), eval) {
+                        if let Ok(ckey) = map_key(&c) {
+                            let mut trial = set.clone();
+                            trial.remove(key);
+                            trial.insert(ckey);
+                            out.push(Val::Set(trial));
+                        }
+                    }
+                }
+            }
+        }
         _ => {}
     }
     out
@@ -3092,6 +3218,7 @@ fn default_value(ty: &Ty) -> Val {
         Ty::Record(name) => Val::Record(name.clone(), Map::new()),
         Ty::List(_) | Ty::Slice(_) | Ty::Array(_) => Val::List(vec![]),
         Ty::Map(_, _) => Val::Map(Map::new()),
+        Ty::Set(_) => Val::Set(BTreeSet::new()),
     }
 }
 
@@ -4897,5 +5024,6 @@ fn boundary_value(ty: &Ty, eval: &mut Eval) -> Option<Val> {
         Ty::Slice(_) => Some(Val::Slice(vec![])),
         Ty::Array(_) => Some(Val::Array(Rc::new(RefCell::new(vec![])))),
         Ty::Map(_, _) => Some(Val::Map(Map::new())),
+        Ty::Set(_) => Some(Val::Set(BTreeSet::new())),
     }
 }

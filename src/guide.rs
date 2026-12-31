@@ -89,7 +89,7 @@ fn section_syntax() -> String {
     out.push_str("| `x := expr;` — присваивание; `==` — сравнение | `=` для сравнения или присваивания | `:=` меняет только `var`. |\n");
     out.push_str("| `if c then a else b` — выражение | тернарный `c ? a : b` | `if` возвращает значение. |\n");
     out.push_str("| `match x { Some(v) => ..., None => ... }` | неполный `switch`, `?:` на `Option` | `match` исчерпывающий. |\n");
-    out.push_str("| `Integer`, `Integer[lo..hi]`, `Bool`, `Text`, `Array<T>`, `List<T>`, `Map<K,V>` | `i32`, `u64`, `String`, `Vec<T>` | Целые точные; домены с включёнными границами. |\n");
+    out.push_str("| `Integer`, `Integer[lo..hi]`, `Bool`, `Text`, `Array<T>`, `List<T>`, `Map<K,V>`, `Set<T>` | `i32`, `u64`, `String`, `Vec<T>`, `HashSet<T>` | Целые точные; домены с включёнными границами. |\n");
     out.push_str("| `proc p(...) effects console { ... }` и вызов `call p(...)` | неявный вывод ввода-вывода | Эффект объявляется в сигнатуре. |\n");
     out.push_str("| `import name as alias`, обращение `alias.f(...)` | глобальные имена без импорта | Импорт только квалифицированно. |\n");
     out.push_str("| `// комментарий` | `/* ... */` | Строчные комментарии. |\n\n");
@@ -207,6 +207,7 @@ fn builtin_group(b: &Builtin) -> &'static str {
         BuiltinKind::Function => match b.name {
             "list_empty" | "list_singleton" | "list_prepend" | "list_append" => "Списки",
             "map_empty" | "map_put" | "map_get" | "map_contains" | "map_size" => "Отображения",
+            "set_empty" | "set_insert" | "set_remove" | "set_contains" | "set_size" => "Множества",
             "json_parse" | "json_encode" => "JSON",
             "int_to_text" | "parse_int" | "parse_bool" => "Разбор и преобразование",
             _ => "Текст и срезы",
@@ -270,8 +271,8 @@ fn section_builtins() -> String {
 fn section_limits() -> String {
     String::from(
         "## 7. Подводные камни и границы доверия\n\n\
-- `json_parse`/`json_encode`, операции `Text`/`List`/`Map` и часть арифметики коллекций аксиоматизированы в SMT, а не доказаны из нативной реализации; конкретное поведение обеспечивает рантайм и тесты.\n\
-- JSON-числа в текущем срезе только целые; равенство и сравнение `List`/`Map`/`Json` не поддерживаются (используйте явные операции и `match`); ключи `Map` — только `Bool`/`Integer`/`Text`; вложенные шаблоны `match` не поддерживаются.\n\
+- `json_parse`/`json_encode`, операции `Text`/`List`/`Map`/`Set` и часть арифметики коллекций аксиоматизированы в SMT, а не доказаны из нативной реализации; конкретное поведение обеспечивает рантайм и тесты.\n\
+- JSON-числа в текущем срезе только целые; равенство и сравнение `List`/`Map`/`Set`/`Json` не поддерживаются (используйте явные операции и `match`); ключи `Map` и элементы `Set` — только `Bool`/`Integer`/`Text`; вложенные шаблоны `match` не поддерживаются.\n\
 - `Text` и срезы: `length` и индексы считаются в символах Unicode; срез массива `slice` — неизменяемый снимок. Равенство `Array`/`Slice` не поддерживается.\n\
 - `parse_int`, `parse_bool`, `json_parse` и файловые/консольные операции — доверенная часть рантайма; ошибка ввода-вывода завершает программу кодом 4, ошибка разбора возвращает `Result::Err`.\n\
 - Монотонность `now_ms()` проверяется рантайм-тестами, а не отдельным SMT-доказательством; `random_bounded` воспроизводим через `AXIOM_RANDOM_SEED`.\n\
@@ -322,7 +323,7 @@ fn section_search_checklist() -> String {
 1. `axiom guide builtins` или `axiom map --sig 'Text.*'` — точные сигнатуры встроенных функций (офлайн, без Z3).\n\
 2. `axiom show --docs SYM` — описание, ограничения и срез символа; `axiom map PATH --outline` — объявления проекта.\n\
 3. `axiom search <kw>` (офлайн-поиск по встроенным/std/проекту) появится в срезе G5; до него используйте `axiom map --sig`/`--kind`.\n\n\
-В стандартной библиотеке уже есть `Text`/`List`/`Map`/`Option`/`Result`/JSON/файлы/консоль/часы/случайность/планировщик; переписывать их в проекте не нужно.\n",
+В стандартной библиотеке уже есть `Text`/`List`/`Map`/`Set`/`Option`/`Result`/JSON/файлы/консоль/часы/случайность/планировщик; переписывать их в проекте не нужно.\n",
     )
 }
 

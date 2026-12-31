@@ -1337,6 +1337,63 @@ pub extern "C" fn axiom_map_size(map: u64) -> u64 {
     encode_count((arr.len / 2) as usize)
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_set_empty() -> u64 {
+    make_array(vec![])
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_set_insert(set: u64, key: u64, kind: u64) -> u64 {
+    let arr = array_ref(set);
+    let len = arr.len as usize;
+    let mut values = Vec::with_capacity(len + 1);
+    let mut present = false;
+    for i in 0..len {
+        let candidate = unsafe { *arr.data.add(i) };
+        if map_key_eq(kind, candidate, key) {
+            present = true;
+        }
+        values.push(candidate);
+    }
+    if !present {
+        values.push(key);
+    }
+    make_array(values)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_set_remove(set: u64, key: u64, kind: u64) -> u64 {
+    let arr = array_ref(set);
+    let len = arr.len as usize;
+    let mut values = Vec::with_capacity(len);
+    for i in 0..len {
+        let candidate = unsafe { *arr.data.add(i) };
+        if !map_key_eq(kind, candidate, key) {
+            values.push(candidate);
+        }
+    }
+    make_array(values)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_set_contains(set: u64, key: u64, kind: u64) -> u64 {
+    let arr = array_ref(set);
+    let len = arr.len as usize;
+    for i in 0..len {
+        let candidate = unsafe { *arr.data.add(i) };
+        if map_key_eq(kind, candidate, key) {
+            return 1;
+        }
+    }
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_set_size(set: u64) -> u64 {
+    let arr = array_ref(set);
+    encode_count(arr.len as usize)
+}
+
 fn json_leaf(tag: u64, payload: u64) -> u64 {
     let ptr = alloc_raw_words(2);
     unsafe {
@@ -1829,6 +1886,16 @@ fn deep_copy(desc_id: u32, value: u64) -> u64 {
             }
             alloc_array_values(values)
         }
+        10 => {
+            let arr = array_ref(value);
+            let len = arr.len as usize;
+            let mut values = Vec::with_capacity(len);
+            for i in 0..len {
+                let elem = unsafe { *arr.data.add(i) };
+                values.push(deep_copy(d.a, elem));
+            }
+            alloc_array_values(values)
+        }
         _ => fault("invalid type descriptor kind"),
     }
 }
@@ -2271,6 +2338,16 @@ fn value_to_json(desc_id: u32, value: u64) -> JVal {
             }
             JVal::Arr(items)
         }
+        10 => {
+            let arr = array_ref(value);
+            let len = arr.len as usize;
+            let mut items = Vec::with_capacity(len);
+            for i in 0..len {
+                let elem = unsafe { *arr.data.add(i) };
+                items.push(value_to_json(d.a, elem));
+            }
+            JVal::Arr(items)
+        }
         4 => {
             if value == 0 {
                 fault("invalid record value");
@@ -2389,6 +2466,16 @@ fn json_to_value(desc_id: u32, value: &JVal) -> u64 {
                 alloc_array_values(values)
             }
             _ => fault("external effect expected Map array"),
+        },
+        10 => match value {
+            JVal::Arr(items) => {
+                let mut values = Vec::with_capacity(items.len());
+                for item in items {
+                    values.push(json_to_value(d.a, item));
+                }
+                alloc_array_values(values)
+            }
+            _ => fault("external effect expected Set array"),
         },
         4 => match value {
             JVal::Obj(fields) => {

@@ -52,6 +52,7 @@ fn visit_type(ty: &Ty, known: &BTreeSet<String>, out: &mut BTreeSet<String>) {
             visit_type(key, known, out);
             visit_type(value, known, out);
         }
+        Ty::Set(inner) => visit_type(inner, known, out),
         Ty::Record(name) | Ty::Enum(name) => {
             if known.contains(name) {
                 out.insert(name.clone());
