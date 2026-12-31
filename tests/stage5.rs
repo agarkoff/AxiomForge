@@ -437,24 +437,6 @@ entry proc test_case(x: Integer) -> Integer
             "type mismatch for field balance in Account",
         ),
         (
-            "record_equality",
-            "    let a: Account = Account { balance: x, owner: x };
-    let b: Account = Account { balance: x, owner: x };
-    let same: Bool = a == b;
-    return x;
-",
-            "equality expects matching scalar types",
-        ),
-        (
-            "enum_equality",
-            "    let a: Operation = Operation::Deposit(x);
-    let b: Operation = Operation::Deposit(x);
-    let same: Bool = a != b;
-    return x;
-",
-            "equality expects matching scalar types",
-        ),
-        (
             "duplicate_arm",
             "    let op: Operation = Operation::Deposit(x);
     let r: Integer = match op {

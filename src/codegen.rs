@@ -87,6 +87,8 @@ struct Runtime {
     loop_exit_begin: FuncId,
     loop_exit_commit: FuncId,
     deep_copy: FuncId,
+    deep_eq: FuncId,
+    deep_cmp: FuncId,
     array_relocate: FuncId,
     return_escape: FuncId,
     ext_call: FuncId,
@@ -180,6 +182,8 @@ fn declare_runtime(module: &mut ObjectModule) -> R<Runtime> {
         "axiom_return_escape",
         "axiom_map_get",
         "axiom_map_contains",
+        "axiom_deep_eq",
+        "axiom_deep_cmp",
     ];
     let quad = ["axiom_map_put", "axiom_scheduler_schedule"];
     let zeroarg = [
@@ -325,6 +329,8 @@ fn declare_runtime(module: &mut ObjectModule) -> R<Runtime> {
         loop_exit_begin: ids["axiom_loop_exit_begin"],
         loop_exit_commit: ids["axiom_loop_exit_commit"],
         deep_copy: ids["axiom_deep_copy"],
+        deep_eq: ids["axiom_deep_eq"],
+        deep_cmp: ids["axiom_deep_cmp"],
         array_relocate: ids["axiom_array_relocate"],
         return_escape: ids["axiom_return_escape"],
         ext_call,
@@ -614,13 +620,6 @@ impl DescTable {
         self.defs[id as usize] = def;
         Ok(id)
     }
-    fn id(&self, ty: &Ty) -> R<u32> {
-        let key = format!("{ty:?}");
-        self.by_key
-            .get(&key)
-            .copied()
-            .ok_or_else(|| format!("codegen: missing type descriptor for {key}").into())
-    }
     fn source(&self) -> String {
         let mut out = String::from("const AXIOM_DESCS: &[AxiomDesc] = &[\n");
         for def in &self.defs {
@@ -668,7 +667,19 @@ struct Layout {
     enum_variants: Map<String, Vec<(String, Vec<Ty>)>>,
     proc_modifies: Map<String, Vec<usize>>,
     extern_procs: Map<String, (Vec<Ty>, Option<Ty>)>,
-    descs: DescTable,
+    module: Module,
+    descs: RefCell<DescTable>,
+}
+
+impl Layout {
+    fn desc_id(&self, ty: &Ty) -> R<u32> {
+        let mut descs = self.descs.borrow_mut();
+        descs.intern(ty, &self.module)
+    }
+
+    fn desc_source(&self) -> String {
+        self.descs.borrow().source()
+    }
 }
 
 fn build_layout(module: &Module) -> R<Layout> {
@@ -710,7 +721,8 @@ fn build_layout(module: &Module) -> R<Layout> {
         enum_variants,
         proc_modifies,
         extern_procs,
-        descs,
+        module: module.clone(),
+        descs: RefCell::new(descs),
     })
 }
 
@@ -1643,7 +1655,10 @@ impl Cg<'_> {
                 Ok(b.block_params(done)[0])
             }
             "==" | "!=" => {
-                let lty = self.expr_type(&x.1[0], types)?;
+                let lty = match self.expr_type(&x.1[0], types) {
+                    Ok(ty) => ty,
+                    Err(_) => self.expr_type(&x.1[1], types)?,
+                };
                 let a = self.emit(b, &x.1[0], vals, types)?;
                 let c = self.emit(b, &x.1[1], vals, types)?;
                 if lty == Ty::Bool {
@@ -1664,12 +1679,23 @@ impl Cg<'_> {
                 } else if matches!(lty, Ty::Int(..)) {
                     Ok(self.emit_short_cmp(b, op, a, c, node_id))
                 } else {
-                    let id = if op == "==" { self.rt.eq } else { self.rt.ne };
-                    Ok(self.call_rt(b, id, &[a, c]))
+                    let desc = self.layout.desc_id(&lty)? as i64;
+                    let desc_val = b.ins().iconst(I64, desc);
+                    let eq = self.call_rt(b, self.rt.deep_eq, &[desc_val, a, c]);
+                    if op == "==" {
+                        Ok(eq)
+                    } else {
+                        let zero = b.ins().iconst(I64, 0);
+                        let flag = b.ins().icmp(IntCC::Equal, eq, zero);
+                        Ok(b.ins().uextend(I64, flag))
+                    }
                 }
             }
             "<" | "<=" | ">" | ">=" => {
-                let lty = self.expr_type(&x.1[0], types)?;
+                let lty = match self.expr_type(&x.1[0], types) {
+                    Ok(ty) => ty,
+                    Err(_) => self.expr_type(&x.1[1], types)?,
+                };
                 let a = self.emit(b, &x.1[0], vals, types)?;
                 let c = self.emit(b, &x.1[1], vals, types)?;
                 if lty == Ty::Text {
@@ -1684,13 +1710,18 @@ impl Cg<'_> {
                 if matches!(lty, Ty::Int(..)) {
                     return Ok(self.emit_short_cmp(b, op, a, c, node_id));
                 }
-                let id = match op {
-                    "<" => self.rt.lt,
-                    "<=" => self.rt.le,
-                    ">" => self.rt.gt,
-                    _ => self.rt.ge,
+                let desc = self.layout.desc_id(&lty)? as i64;
+                let desc_val = b.ins().iconst(I64, desc);
+                let ord = self.call_rt(b, self.rt.deep_cmp, &[desc_val, a, c]);
+                let zero = b.ins().iconst(I64, 0);
+                let cc = match op {
+                    "<" => IntCC::SignedLessThan,
+                    "<=" => IntCC::SignedLessThanOrEqual,
+                    ">" => IntCC::SignedGreaterThan,
+                    _ => IntCC::SignedGreaterThanOrEqual,
                 };
-                Ok(self.call_rt(b, id, &[a, c]))
+                let flag = b.ins().icmp(cc, ord, zero);
+                Ok(b.ins().uextend(I64, flag))
             }
             "+" | "-" | "*" | "/" | "%" => {
                 let lty = self.expr_type(&x.1[0], types)?;
@@ -1988,7 +2019,7 @@ fn emit_copy_cycle(
             continue;
         };
         let old = b.use_var(*var);
-        let desc = cg.layout.descs.id(ty)?;
+        let desc = cg.layout.desc_id(ty)?;
         let desc_val = b.ins().iconst(I64, desc as i64);
         let copy = cg.call_rt(b, cg.rt.deep_copy, &[desc_val, old]);
         b.def_var(*var, copy);
@@ -1998,7 +2029,7 @@ fn emit_copy_cycle(
             continue;
         };
         let ptr = b.use_var(*var);
-        let desc = cg.layout.descs.id(elem_ty)?;
+        let desc = cg.layout.desc_id(elem_ty)?;
         let desc_val = b.ins().iconst(I64, desc as i64);
         let _ = cg.call_rt(b, cg.rt.array_relocate, &[ptr, desc_val]);
     }
@@ -2256,10 +2287,10 @@ fn emit_proc_stmts(
                     }
                     let mut desc_ids = vec![];
                     for ty in &arg_types {
-                        desc_ids.push(cg.layout.descs.id(ty)? as i64);
+                        desc_ids.push(cg.layout.desc_id(ty)? as i64);
                     }
                     let res_desc = match &out_ty {
-                        Some(ty) => cg.layout.descs.id(ty)? as i64,
+                        Some(ty) => cg.layout.desc_id(ty)? as i64,
                         None => 0,
                     };
                     let lit_id =
@@ -2400,7 +2431,7 @@ fn define_proc_function(
             vars.insert(name.clone(), var);
             types.insert(name.clone(), ty.clone());
         }
-        let ret_desc = p.out.as_ref().map(|ty| layout.descs.id(ty)).transpose()?;
+        let ret_desc = p.out.as_ref().map(|ty| layout.desc_id(ty)).transpose()?;
         let terminated = {
             let mut cg = Cg {
                 module,
@@ -2822,7 +2853,7 @@ struct ServiceMeta {
     effects_field: usize,
 }
 
-fn service_meta(module: &Module, service: &ServiceDecl, descs: &DescTable) -> R<ServiceMeta> {
+fn service_meta(module: &Module, service: &ServiceDecl, layout: &Layout) -> R<ServiceMeta> {
     let handler = if let Some(f) = module.funs.iter().find(|f| f.name == service.handler) {
         EntryTarget::Fun(f)
     } else if let Some(p) = module.procs.iter().find(|p| p.name == service.handler) {
@@ -2867,12 +2898,12 @@ fn service_meta(module: &Module, service: &ServiceDecl, descs: &DescTable) -> R<
     Ok(ServiceMeta {
         name: service.name.clone(),
         handler: service.handler.clone(),
-        key_desc: descs.id(&service.key)?,
-        state_desc: descs.id(state_ty)?,
-        event_desc: descs.id(event_ty)?,
-        transition_desc: descs.id(out)?,
-        effects_desc: descs.id(&transition.fields[effects_field].1)?,
-        effect_desc: descs.id(effect_ty)?,
+        key_desc: layout.desc_id(&service.key)?,
+        state_desc: layout.desc_id(state_ty)?,
+        event_desc: layout.desc_id(event_ty)?,
+        transition_desc: layout.desc_id(out)?,
+        effects_desc: layout.desc_id(&transition.fields[effects_field].1)?,
+        effect_desc: layout.desc_id(effect_ty)?,
         state_field,
         effects_field,
     })
@@ -2963,7 +2994,7 @@ fn emit_object(
         None
     };
     let service_info = match service {
-        Some(service) => Some(service_meta(module_src, service, &layout.descs)?),
+        Some(service) => Some(service_meta(module_src, service, &layout)?),
         None => None,
     };
     for f in &module_src.funs {
@@ -3081,7 +3112,7 @@ fn emit_object(
             .unwrap_or_default(),
         result_kind: entry.map(|e| result_kind(e.out())).unwrap_or(2),
         text_literals,
-        desc_source: layout.descs.source(),
+        desc_source: layout.desc_source(),
         service: service_info,
     };
     let product = module.finish();
