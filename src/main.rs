@@ -13,7 +13,7 @@ mod modules;
 mod proofs;
 mod registry;
 pub(crate) use cli::{args_format_json, sha256_hex, write_stdout_json};
-use registry::{builtin_enums_map, builtin_json_enum, builtin_records, builtin_records_map};
+use registry::{builtin_enums_map, builtin_records, builtin_records_map};
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Ty {
     Bool,
@@ -341,7 +341,7 @@ fn find_enum_decl(module: &Module, name: &str) -> Option<EnumDecl> {
         .iter()
         .find(|e| e.name == name)
         .cloned()
-        .or_else(|| (name == "Json").then(builtin_json_enum))
+        .or_else(|| registry::find_builtin_enum(name))
 }
 
 fn find_record_decl(module: &Module, name: &str) -> Option<RecordDecl> {
@@ -481,6 +481,7 @@ impl Parser {
                 | "std.test.FixedClock"
                 | "std.test.SeededRandom"
                 | "std.test.MemoryScheduler"
+                | "std.test.Network"
                 | "std.test.ScriptedHost" => Ok(Ty::Record(name)),
                 "std.test.HostResponse" => Ok(Ty::Record("HostResponse".into())),
                 "std.test.HostCall" => Ok(Ty::Record("HostCall".into())),
@@ -2063,6 +2064,7 @@ fn parse_module_mode(src: &str, recover: bool) -> R<(Module, Vec<Diagnostic>)> {
     let mut types: Map<String, Ty> = Map::new();
     types.insert("Json".into(), Ty::Enum("Json".into()));
     types.insert("HostOutcome".into(), Ty::Enum("HostOutcome".into()));
+    types.insert("NetworkError".into(), Ty::Enum("NetworkError".into()));
     for record in builtin_records() {
         types.insert(record.name.clone(), Ty::Record(record.name));
     }

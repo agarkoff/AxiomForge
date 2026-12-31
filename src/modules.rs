@@ -839,8 +839,11 @@ fn resolve_named(
     if name == "Json" {
         return Ok(Ty::Enum("Json".into()));
     }
-    if name == "HttpRequest" || name == "HttpResponse" {
+    if matches!(name, "HttpRequest" | "HttpResponse" | "NetworkRequest") {
         return Ok(Ty::Record(name.into()));
+    }
+    if name == "NetworkError" {
+        return Ok(Ty::Enum(name.into()));
     }
     if let Some(ty) = crate::testing::resolve_builtin_type(name) {
         return Ok(ty);

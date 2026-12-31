@@ -1139,6 +1139,191 @@ pub extern "C" fn axiom_scheduler_take(handle: u64, event_id: u64) -> u64 {
         None => axiom_make_none(0),
     }
 }
+#[derive(Clone)]
+struct NetworkResponseCache {
+    status: i64,
+    headers: Vec<(String, String)>,
+    body: String,
+}
+struct NetworkRuntimeState {
+    requests_sent: usize,
+    cache: BTreeMap<String, NetworkResponseCache>,
+}
+thread_local! {
+    static NETWORK_STATE: RefCell<NetworkRuntimeState> = RefCell::new(NetworkRuntimeState {
+        requests_sent: 0,
+        cache: BTreeMap::new(),
+    });
+}
+fn env_usize(name: &str, default: usize) -> usize {
+    std::env::var(name)
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .unwrap_or(default)
+}
+fn network_request_parts(req: u64) -> (String, String, Vec<(String, String)>, String, u64, String) {
+    if req == 0 {
+        fault("invalid NetworkRequest value");
+    }
+    let fields = req as *const u64;
+    let method = text_ref(unsafe { *fields.add(0) }).to_string();
+    let url = text_ref(unsafe { *fields.add(1) }).to_string();
+    let headers_value = unsafe { *fields.add(2) };
+    let body = text_ref(unsafe { *fields.add(3) }).to_string();
+    let timeout_word = unsafe { *fields.add(4) };
+    let key = text_ref(unsafe { *fields.add(5) }).to_string();
+    if method.is_empty() || url.is_empty() {
+        fault("NetworkRequest invariant violated: method and url must be non-empty");
+    }
+    if !is_small(timeout_word) {
+        fault("NetworkRequest invariant violated: timeout_ms must be a positive small integer");
+    }
+    let timeout_ms = decode_small(timeout_word);
+    if timeout_ms <= 0 {
+        fault("NetworkRequest invariant violated: timeout_ms must be positive");
+    }
+    let headers_array = array_ref(headers_value);
+    if headers_array.len % 2 != 0 {
+        fault("corrupt headers map");
+    }
+    let mut headers = Vec::with_capacity((headers_array.len / 2) as usize);
+    for pair in 0..(headers_array.len / 2) as usize {
+        let name = text_ref(unsafe { *headers_array.data.add(pair * 2) }).to_string();
+        let value = text_ref(unsafe { *headers_array.data.add(pair * 2 + 1) }).to_string();
+        headers.push((name, value));
+    }
+    (method, url, headers, body, timeout_ms as u64, key)
+}
+fn network_attempt(
+    method: &str,
+    url: &str,
+    headers: &[(String, String)],
+    body: &str,
+    timeout_ms: u64,
+) -> Result<NetworkResponseCache, netclient::NetError> {
+    let max_requests = env_usize("AXIOM_NETWORK_MAX_REQUESTS", 100_000);
+    let allowed = NETWORK_STATE.with(|cell| {
+        let mut state = cell.borrow_mut();
+        if state.requests_sent >= max_requests {
+            false
+        } else {
+            state.requests_sent += 1;
+            true
+        }
+    });
+    if !allowed {
+        return Err(netclient::NetError::LimitExceeded);
+    }
+    let limits = netclient::env_limits();
+    let response = netclient::request(method, url, headers, body, timeout_ms, &limits)?;
+    Ok(NetworkResponseCache {
+        status: response.status,
+        headers: response.headers,
+        body: response.body,
+    })
+}
+fn network_cached(key: &str) -> Option<NetworkResponseCache> {
+    if key.is_empty() {
+        return None;
+    }
+    NETWORK_STATE.with(|cell| cell.borrow().cache.get(key).cloned())
+}
+fn network_store(key: &str, response: &NetworkResponseCache) {
+    if key.is_empty() {
+        return;
+    }
+    NETWORK_STATE.with(|cell| {
+        cell.borrow_mut().cache.insert(key.to_string(), response.clone());
+    });
+}
+fn network_headers_value(headers: &[(String, String)]) -> u64 {
+    let mut words = Vec::with_capacity(headers.len() * 2);
+    for (name, value) in headers {
+        words.push(make_text(name.clone()));
+        words.push(make_text(value.clone()));
+    }
+    make_array(words)
+}
+fn network_ok_value(response: &NetworkResponseCache) -> u64 {
+    let record = alloc_raw_words(3);
+    unsafe {
+        *record.add(0) = encode_small(response.status);
+        *record.add(1) = network_headers_value(&response.headers);
+        *record.add(2) = make_text(response.body.clone());
+    }
+    make_tagged(0, record as u64)
+}
+fn network_err_value(error: &netclient::NetError) -> u64 {
+    let (tag, payload) = match error {
+        netclient::NetError::Timeout => (0u64, None),
+        netclient::NetError::Unavailable => (1u64, None),
+        netclient::NetError::Protocol(message) => (2u64, Some(message.clone())),
+        netclient::NetError::LimitExceeded => (3u64, None),
+    };
+    let enum_ptr = match payload {
+        Some(message) => {
+            let ptr = alloc_raw_words(2);
+            unsafe {
+                *ptr.add(0) = tag;
+                *ptr.add(1) = make_text(message);
+            }
+            ptr
+        }
+        None => {
+            let ptr = alloc_raw_words(1);
+            unsafe {
+                *ptr.add(0) = tag;
+            }
+            ptr
+        }
+    };
+    make_tagged(1, enum_ptr as u64)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_network_request(req: u64) -> u64 {
+    let (method, url, headers, body, timeout_ms, key) = network_request_parts(req);
+    if let Some(cached) = network_cached(&key) {
+        return network_ok_value(&cached);
+    }
+    match network_attempt(&method, &url, &headers, &body, timeout_ms) {
+        Ok(response) => {
+            network_store(&key, &response);
+            network_ok_value(&response)
+        }
+        Err(error) => network_err_value(&error),
+    }
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_network_retry(req: u64, max_attempts: u64) -> u64 {
+    let (method, url, headers, body, timeout_ms, key) = network_request_parts(req);
+    if !is_small(max_attempts) {
+        fault("network_retry max_attempts must be a positive small integer");
+    }
+    let limit = decode_small(max_attempts);
+    if limit < 1 {
+        fault("network_retry precondition violated: max_attempts must be positive");
+    }
+    if key.is_empty() {
+        fault("network_retry precondition violated: idempotency_key must be non-empty");
+    }
+    if let Some(cached) = network_cached(&key) {
+        return network_ok_value(&cached);
+    }
+    let mut last_error = netclient::NetError::Unavailable;
+    for _attempt in 0..limit {
+        match network_attempt(&method, &url, &headers, &body, timeout_ms) {
+            Ok(response) => {
+                network_store(&key, &response);
+                return network_ok_value(&response);
+            }
+            Err(error @ (netclient::NetError::Timeout | netclient::NetError::Unavailable)) => {
+                last_error = error;
+            }
+            Err(error) => return network_err_value(&error),
+        }
+    }
+    network_err_value(&last_error)
+}
 #[unsafe(no_mangle)]
 pub extern "C" fn axiom_array_slice(ptr: u64, lo: u64, hi: u64) -> u64 {
     let arr = array_ref(ptr);

@@ -275,9 +275,10 @@ fn section_limits() -> String {
 - `Text` и срезы: `length` и индексы считаются в символах Unicode; срез массива `slice` — неизменяемый снимок. Равенство `Array`/`Slice` не поддерживается.\n\
 - `parse_int`, `parse_bool`, `json_parse` и файловые/консольные операции — доверенная часть рантайма; ошибка ввода-вывода завершает программу кодом 4, ошибка разбора возвращает `Result::Err`.\n\
 - Монотонность `now_ms()` проверяется рантайм-тестами, а не отдельным SMT-доказательством; `random_bounded` воспроизводим через `AXIOM_RANDOM_SEED`.\n\
+- `network_request`/`network_retry` — HTTP/1.1 без TLS: частичный отказ приходит типизированным `Err(NetworkError)` (`Timeout`/`Unavailable`/`Protocol`/`LimitExceeded`); `network_retry` повторяет только `Timeout`/`Unavailable` до `max_attempts` раз и требует непустой `idempotency_key`; успешный ответ кэшируется по ключу (повтор возвращает тот же `Ok` без новой попытки); лимиты — `timeout_ms`, `AXIOM_NETWORK_MAX_RESPONSE_BYTES`, `AXIOM_NETWORK_MAX_HEADERS`, `AXIOM_NETWORK_MAX_REQUESTS`. В SMT идемпотентность моделируется ghost-кэшем Ok-ответов по ключу; конкретный транспорт и лимиты — доверенная часть рантайма и провайдера `std.test.Network`.\n\
 - Сертификаты Z3 пока не проверяются; ответы решателя входят в доверенную базу. `--no-synth` — совместимый синоним явного режима; автоматического синтеза тел нет.\n\
 - Не используйте недоказанные допущения: отказ SMT, тайм-аут и `unknown` блокируют сборку и не считаются доказательством. `compile --release` (срез E/S1) снимает только заранее доказанные проверки границ массивов; по умолчанию проверки остаются.\n\
-- Планируемые срезы не являются доступным синтаксисом: `test`/`provide`, `axiom test`, `axiom search`, `view T`, `await`/каналы и др. появятся в следующих срезах; в справочнике описано только то, что реально есть в компиляторе.\n\n",
+- Планируемые срезы не являются доступным синтаксисом: `axiom search`, `view T`, `await`/каналы/`select`, `spawn` и пользовательские провайдеры эффектов появятся в следующих срезах; в справочнике описано только то, что реально есть в компиляторе.\n\n",
     )
 }
 
@@ -311,7 +312,7 @@ fn section_examples() -> String {
     out.push_str("    call println(text);\n");
     out.push_str("}\n");
     out.push_str("```\n\n");
-    out.push_str("Больше примеров: `examples/stream_commands.ax`, `examples/protocol_data.ax`, `examples/bank_events.ax`, `examples/modules/main.ax`.\n\n");
+    out.push_str("Больше примеров: `examples/stream_commands.ax`, `examples/protocol_data.ax`, `examples/bank_events.ax`, `examples/network_client.ax`, `examples/modules/main.ax`.\n\n");
     out
 }
 

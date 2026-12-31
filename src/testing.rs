@@ -7,6 +7,11 @@ use std::io::{BufRead, Write};
 use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[allow(dead_code)]
+mod netclient {
+    include!("network_client.rs");
+}
+
 pub(super) fn resolve_builtin_type(name: &str) -> Option<Ty> {
     match name {
         "std.test.CaptureConsole"
@@ -14,6 +19,7 @@ pub(super) fn resolve_builtin_type(name: &str) -> Option<Ty> {
         | "std.test.FixedClock"
         | "std.test.SeededRandom"
         | "std.test.MemoryScheduler"
+        | "std.test.Network"
         | "std.test.ScriptedHost" => Some(Ty::Record(name.into())),
         "HostResponse" | "HostCall" | "std.test.HostResponse" | "std.test.HostCall" => Some(
             Ty::Record(name.strip_prefix("std.test.").unwrap_or(name).into()),
@@ -30,6 +36,7 @@ pub(super) fn provider_type_for_effect(effect: &str) -> Option<Ty> {
         "clock" => "std.test.FixedClock",
         "random" => "std.test.SeededRandom",
         "scheduler" => "std.test.MemoryScheduler",
+        "network" => "std.test.Network",
         "store" | "events" | "http" => "std.test.ScriptedHost",
         _ => return None,
     };
@@ -50,6 +57,9 @@ const OBSERVATIONS: &[&str] = &[
     "clock_sleeps",
     "random_draws",
     "scheduler_events",
+    "network_attempts",
+    "network_remaining",
+    "network_idempotent_hits",
     "host_calls",
     "host_remaining",
 ];
@@ -60,6 +70,7 @@ const CONSTRUCTORS: &[&str] = &[
     "std.test.FixedClock.new",
     "std.test.SeededRandom.new",
     "std.test.MemoryScheduler.new",
+    "std.test.Network.new",
     "std.test.ScriptedHost.new",
 ];
 
@@ -116,11 +127,17 @@ pub(super) fn builtin_arg_types(name: &str) -> Option<Vec<Ty>> {
     let clock = provider_ty("std.test.FixedClock");
     let random = provider_ty("std.test.SeededRandom");
     let scheduler = provider_ty("std.test.MemoryScheduler");
+    let network = provider_ty("std.test.Network");
     let host = provider_ty("std.test.ScriptedHost");
+    let network_script = Ty::List(Box::new(Ty::Result(
+        Box::new(Ty::Record("HttpResponse".into())),
+        Box::new(Ty::Enum("NetworkError".into())),
+    )));
     Some(match name {
         "std.test.CaptureConsole.new" => vec![list_text],
         "std.test.MemFs.new" | "std.test.MemoryScheduler.new" => vec![],
         "std.test.FixedClock.new" | "std.test.SeededRandom.new" => vec![int],
+        "std.test.Network.new" => vec![network_script],
         "std.test.ScriptedHost.new" => {
             vec![Ty::List(Box::new(provider_ty("HostResponse")))]
         }
@@ -132,6 +149,7 @@ pub(super) fn builtin_arg_types(name: &str) -> Option<Vec<Ty>> {
         "clock_now" | "clock_sleeps" => vec![clock],
         "random_draws" => vec![random],
         "scheduler_events" => vec![scheduler],
+        "network_attempts" | "network_remaining" | "network_idempotent_hits" => vec![network],
         "host_calls" | "host_remaining" => vec![host],
         _ => return None,
     })
@@ -148,11 +166,20 @@ pub(super) fn builtin_result_type(name: &str, args: &[Ty]) -> R<Option<Ty>> {
     let clock = provider_ty("std.test.FixedClock");
     let random = provider_ty("std.test.SeededRandom");
     let scheduler = provider_ty("std.test.MemoryScheduler");
+    let network = provider_ty("std.test.Network");
     let host = provider_ty("std.test.ScriptedHost");
+    let network_script = Ty::List(Box::new(Ty::Result(
+        Box::new(Ty::Record("HttpResponse".into())),
+        Box::new(Ty::Enum("NetworkError".into())),
+    )));
     let out = match name {
         "std.test.CaptureConsole.new" => {
             expect_args(name, args, &[list_text.clone()])?;
             console
+        }
+        "std.test.Network.new" => {
+            expect_args(name, args, &[network_script])?;
+            network.clone()
         }
         "std.test.MemFs.new" => {
             expect_args(name, args, &[])?;
@@ -225,6 +252,14 @@ pub(super) fn builtin_result_type(name: &str, args: &[Ty]) -> R<Option<Ty>> {
         "scheduler_events" => {
             expect_args(name, args, std::slice::from_ref(&scheduler))?;
             list_text
+        }
+        "network_attempts" => {
+            expect_args(name, args, std::slice::from_ref(&network))?;
+            list_text
+        }
+        "network_remaining" | "network_idempotent_hits" => {
+            expect_args(name, args, std::slice::from_ref(&network))?;
+            int
         }
         "host_calls" => {
             expect_args(name, args, std::slice::from_ref(&host))?;
@@ -371,6 +406,23 @@ struct SchedulerState {
     log: Vec<String>,
 }
 
+#[derive(Clone, Debug, Default)]
+struct NetworkState {
+    script: VecDeque<Val>,
+    attempts: Vec<String>,
+    idempotent_hits: i64,
+    cache: Map<String, Val>,
+}
+
+struct NetworkRequestData {
+    method: String,
+    url: String,
+    headers: Vec<(String, String)>,
+    body: String,
+    timeout_ms: u64,
+    idempotency_key: String,
+}
+
 #[derive(Clone, Debug)]
 enum Provider {
     Console {
@@ -393,6 +445,9 @@ enum Provider {
     Scheduler {
         state: SchedulerState,
     },
+    Network {
+        state: NetworkState,
+    },
     Host {
         responses: VecDeque<Response>,
         calls: Vec<HostCallVal>,
@@ -407,6 +462,7 @@ impl Provider {
             Self::Clock { .. } => "FixedClock",
             Self::Random { .. } => "SeededRandom",
             Self::Scheduler { .. } => "MemoryScheduler",
+            Self::Network { .. } => "Network",
             Self::Host { .. } => "ScriptedHost",
         }
     }
@@ -426,6 +482,269 @@ fn seed_u64(value: &N) -> u64 {
     r.to_str_radix(10).parse::<u64>().unwrap_or(0)
 }
 
+fn network_request_data(value: &Val) -> Result<NetworkRequestData, Fault> {
+    let Val::Record(name, fields) = value else {
+        return Err(Fault::Internal(
+            "network operation expects a NetworkRequest record".into(),
+        ));
+    };
+    if name != "NetworkRequest" {
+        return Err(Fault::Internal(
+            "network operation expects a NetworkRequest record".into(),
+        ));
+    }
+    let field_text = |field: &str| -> Result<String, Fault> {
+        fields
+            .get(field)
+            .ok_or_else(|| Fault::Internal(format!("NetworkRequest.{field} missing")))?
+            .as_text()
+            .map(str::to_string)
+    };
+    let method = field_text("method")?;
+    let url = field_text("url")?;
+    let body = field_text("body")?;
+    let idempotency_key = field_text("idempotency_key")?;
+    let timeout_ms = int_i64(
+        fields
+            .get("timeout_ms")
+            .ok_or_else(|| Fault::Internal("NetworkRequest.timeout_ms missing".into()))?,
+    )?;
+    let Val::Map(map) = fields
+        .get("headers")
+        .ok_or_else(|| Fault::Internal("NetworkRequest.headers missing".into()))?
+    else {
+        return Err(Fault::Internal(
+            "NetworkRequest.headers must be a Map".into(),
+        ));
+    };
+    let mut headers = Vec::new();
+    for (key, value) in map {
+        let MapKey::Text(key) = key else {
+            return Err(Fault::Internal(
+                "NetworkRequest.headers keys must be Text".into(),
+            ));
+        };
+        headers.push((key.clone(), value.as_text()?.to_string()));
+    }
+    if method.is_empty() || url.is_empty() || timeout_ms <= 0 {
+        return Err(Fault::Precondition(
+            "NetworkRequest invariant violated: method/url must be non-empty and timeout_ms > 0"
+                .into(),
+        ));
+    }
+    Ok(NetworkRequestData {
+        method,
+        url,
+        headers,
+        body,
+        timeout_ms: timeout_ms as u64,
+        idempotency_key,
+    })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NetworkScriptKind {
+    Ok,
+    Timeout,
+    Unavailable,
+    OtherError,
+}
+
+fn network_script_kind(entry: &Val) -> Result<NetworkScriptKind, Fault> {
+    let Val::Enum(name, variant, payload) = entry else {
+        return Err(Fault::Internal(
+            "Network script entry must be Result<HttpResponse, NetworkError>".into(),
+        ));
+    };
+    if name != "Result" {
+        return Err(Fault::Internal(
+            "Network script entry must be Result<HttpResponse, NetworkError>".into(),
+        ));
+    }
+    match variant.as_str() {
+        "Ok" => {
+            let Some(Val::Record(record_name, fields)) = payload.first() else {
+                return Err(Fault::Internal(
+                    "Network script Ok entry must contain HttpResponse".into(),
+                ));
+            };
+            if record_name != "HttpResponse" {
+                return Err(Fault::Internal(
+                    "Network script Ok entry must contain HttpResponse".into(),
+                ));
+            }
+            let status = fields
+                .get("status")
+                .ok_or_else(|| Fault::Internal("HttpResponse.status missing".into()))?;
+            let status = int_i64(status)?;
+            if !(100..=599).contains(&status) {
+                return Err(Fault::Precondition(
+                    "HttpResponse invariant violated: status must be in 100..599".into(),
+                ));
+            }
+            Ok(NetworkScriptKind::Ok)
+        }
+        "Err" => {
+            let Some(Val::Enum(enum_name, variant, payload)) = payload.first() else {
+                return Err(Fault::Internal(
+                    "Network script Err entry must contain NetworkError".into(),
+                ));
+            };
+            if enum_name != "NetworkError" {
+                return Err(Fault::Internal(
+                    "Network script Err entry must contain NetworkError".into(),
+                ));
+            }
+            match variant.as_str() {
+                "Timeout" => Ok(NetworkScriptKind::Timeout),
+                "Unavailable" => Ok(NetworkScriptKind::Unavailable),
+                "Protocol" | "LimitExceeded" => {
+                    if variant == "Protocol" && payload.len() != 1 {
+                        return Err(Fault::Internal(
+                            "NetworkError::Protocol expects one Text payload".into(),
+                        ));
+                    }
+                    Ok(NetworkScriptKind::OtherError)
+                }
+                other => Err(Fault::Internal(format!(
+                    "unknown NetworkError variant {other}"
+                ))),
+            }
+        }
+        _ => Err(Fault::Internal(
+            "Network script entry must be Result<HttpResponse, NetworkError>".into(),
+        )),
+    }
+}
+
+fn network_entry_label(entry: &Val) -> Result<String, Fault> {
+    let kind = network_script_kind(entry)?;
+    if kind == NetworkScriptKind::Ok
+        && let Val::Enum(_, _, payload) = entry
+        && let Some(Val::Record(_, fields)) = payload.first()
+        && let Some(status) = fields.get("status")
+    {
+        return Ok(format!("ok:{}", status.as_int()?));
+    }
+    let label = match kind {
+        NetworkScriptKind::Timeout => "timeout",
+        NetworkScriptKind::Unavailable => "unavailable",
+        NetworkScriptKind::Ok | NetworkScriptKind::OtherError => {
+            if let Val::Enum(_, _, payload) = entry
+                && let Some(Val::Enum(_, variant, _)) = payload.first()
+            {
+                match variant.as_str() {
+                    "Protocol" => "protocol",
+                    "LimitExceeded" => "limitexceeded",
+                    _ => "error",
+                }
+            } else {
+                "error"
+            }
+        }
+    };
+    Ok(format!("err:{label}"))
+}
+
+fn network_response_val(status: i64, headers: &[(String, String)], body: &str) -> Val {
+    let mut header_map = Map::new();
+    for (name, value) in headers {
+        header_map.insert(MapKey::Text(name.clone()), Val::Text(value.clone()));
+    }
+    let mut fields = Map::new();
+    fields.insert("status".into(), Val::Int(N::from(status)));
+    fields.insert("headers".into(), Val::Map(header_map));
+    fields.insert("body".into(), Val::Text(body.to_string()));
+    Val::Record("HttpResponse".into(), fields)
+}
+
+fn network_error_val(error: &netclient::NetError) -> Val {
+    let (variant, payload) = match error {
+        netclient::NetError::Timeout => ("Timeout", vec![]),
+        netclient::NetError::Unavailable => ("Unavailable", vec![]),
+        netclient::NetError::Protocol(message) => ("Protocol", vec![Val::Text(message.clone())]),
+        netclient::NetError::LimitExceeded => ("LimitExceeded", vec![]),
+    };
+    Val::err(Val::Enum("NetworkError".into(), variant.into(), payload))
+}
+
+fn env_usize(name: &str, default: usize) -> usize {
+    std::env::var(name)
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .unwrap_or(default)
+}
+
+fn real_network_request(
+    request: &NetworkRequestData,
+    attempts: i64,
+    state: &mut NetworkState,
+    requests_sent: &mut usize,
+) -> Result<Val, Fault> {
+    let key = request.idempotency_key.clone();
+    if !key.is_empty()
+        && let Some(cached) = state.cache.get(&key)
+    {
+        state.idempotent_hits += 1;
+        return Ok(cached.clone());
+    }
+    let limits = netclient::env_limits();
+    let max_requests = env_usize("AXIOM_NETWORK_MAX_REQUESTS", 100_000);
+    let mut last_error = netclient::NetError::Unavailable;
+    for attempt in 1..=attempts.max(1) {
+        if *requests_sent >= max_requests {
+            return Ok(network_error_val(&netclient::NetError::LimitExceeded));
+        }
+        *requests_sent += 1;
+        match netclient::request(
+            &request.method,
+            &request.url,
+            &request.headers,
+            &request.body,
+            request.timeout_ms,
+            &limits,
+        ) {
+            Ok(response) => {
+                state.attempts.push(format!(
+                    "{} {} -> ok:{}",
+                    request.method, request.url, response.status
+                ));
+                let value = Val::ok(network_response_val(
+                    response.status,
+                    &response.headers,
+                    &response.body,
+                ));
+                if !key.is_empty() {
+                    state.cache.insert(key.clone(), value.clone());
+                }
+                return Ok(value);
+            }
+            Err(error) => {
+                let label = match &error {
+                    netclient::NetError::Timeout => "err:timeout".to_string(),
+                    netclient::NetError::Unavailable => "err:unavailable".to_string(),
+                    netclient::NetError::Protocol(message) => {
+                        format!("err:protocol:{message}")
+                    }
+                    netclient::NetError::LimitExceeded => "err:limitexceeded".to_string(),
+                };
+                state
+                    .attempts
+                    .push(format!("{} {} -> {label}", request.method, request.url));
+                let retryable = matches!(
+                    error,
+                    netclient::NetError::Timeout | netclient::NetError::Unavailable
+                );
+                last_error = error;
+                if !retryable || attempt == attempts.max(1) {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(network_error_val(&last_error))
+}
+
 struct Eval {
     funs: Map<String, Fun>,
     procs: Map<String, Proc>,
@@ -440,6 +759,8 @@ struct Eval {
     assertions: usize,
     real_random: u64,
     real_scheduler: SchedulerState,
+    real_network: NetworkState,
+    real_network_requests: usize,
     real_console: String,
     json_mode: bool,
 }
@@ -476,6 +797,8 @@ impl Eval {
             assertions: 0,
             real_random: seed,
             real_scheduler: SchedulerState::default(),
+            real_network: NetworkState::default(),
+            real_network_requests: 0,
             real_console: String::new(),
             json_mode: false,
         }
@@ -1180,6 +1503,7 @@ impl Eval {
             | P::SchedulerCancel
             | P::SchedulerNextDue
             | P::SchedulerTake => "scheduler",
+            P::NetworkRequest | P::NetworkRetry => "network",
         };
         self.record_provider_use(effect);
         let bound = self.bound_provider(effect);
@@ -1453,6 +1777,90 @@ impl Eval {
                     None => Val::none(),
                 }))
             }
+            P::NetworkRequest | P::NetworkRetry => {
+                let request = network_request_data(&args[0])?;
+                let attempts = if id == P::NetworkRetry {
+                    let max_attempts = int_i64(&args[1])?;
+                    if max_attempts < 1 {
+                        return Err(Fault::Precondition(
+                            "network_retry requires max_attempts >= 1".into(),
+                        ));
+                    }
+                    if request.idempotency_key.is_empty() {
+                        return Err(Fault::Precondition(
+                            "network_retry requires a non-empty idempotency_key".into(),
+                        ));
+                    }
+                    max_attempts
+                } else {
+                    1
+                };
+                if let Some(pid) = bound {
+                    let key = request.idempotency_key.clone();
+                    if !key.is_empty() {
+                        let mut hit = None;
+                        {
+                            let Provider::Network { state } = self.provider_mut(pid)? else {
+                                return Err(Fault::Internal("network provider expected".into()));
+                            };
+                            if let Some(cached) = state.cache.get(&key).cloned() {
+                                state.idempotent_hits += 1;
+                                hit = Some(cached);
+                            }
+                        }
+                        if let Some(cached) = hit {
+                            return Ok(Some(cached));
+                        }
+                    }
+                    let mut last = None;
+                    for _attempt in 0..attempts {
+                        let entry = {
+                            let Provider::Network { state } = self.provider_mut(pid)? else {
+                                return Err(Fault::Internal("network provider expected".into()));
+                            };
+                            let Some(entry) = state.script.pop_front() else {
+                                return Err(Fault::Test(format!(
+                                    "std.test.Network script exhausted for {} {}",
+                                    request.method, request.url
+                                )));
+                            };
+                            let label = network_entry_label(&entry)?;
+                            state
+                                .attempts
+                                .push(format!("{} {} -> {label}", request.method, request.url));
+                            entry
+                        };
+                        let kind = network_script_kind(&entry)?;
+                        if kind == NetworkScriptKind::Ok {
+                            if !key.is_empty() {
+                                let Provider::Network { state } = self.provider_mut(pid)? else {
+                                    return Err(Fault::Internal(
+                                        "network provider expected".into(),
+                                    ));
+                                };
+                                state.cache.insert(key, entry.clone());
+                            }
+                            return Ok(Some(entry));
+                        }
+                        let retryable = matches!(
+                            kind,
+                            NetworkScriptKind::Timeout | NetworkScriptKind::Unavailable
+                        );
+                        last = Some(entry);
+                        if !retryable {
+                            break;
+                        }
+                    }
+                    return Ok(last);
+                }
+                let result = real_network_request(
+                    &request,
+                    attempts,
+                    &mut self.real_network,
+                    &mut self.real_network_requests,
+                )?;
+                Ok(Some(result))
+            }
         }
     }
 
@@ -1586,6 +1994,27 @@ impl Eval {
             "std.test.MemoryScheduler.new" => Ok(self.add_provider(Provider::Scheduler {
                 state: SchedulerState::default(),
             })),
+            "std.test.Network.new" => {
+                let Val::List(items) = &args[0] else {
+                    return Err(Fault::Internal(
+                        "Network.new expects List<Result<HttpResponse, NetworkError>>".into(),
+                    ));
+                };
+                let mut script = VecDeque::new();
+                for item in items {
+                    let _ = network_script_kind(item).map_err(|error| match error {
+                        Fault::Internal(message) => Fault::Test(message),
+                        other => other,
+                    })?;
+                    script.push_back(item.clone());
+                }
+                Ok(self.add_provider(Provider::Network {
+                    state: NetworkState {
+                        script,
+                        ..Default::default()
+                    },
+                }))
+            }
             "std.test.ScriptedHost.new" => {
                 let Val::List(items) = &args[0] else {
                     return Err(Fault::Internal(
@@ -1770,6 +2199,33 @@ impl Eval {
                 Ok(Val::List(
                     state.log.iter().map(|e| Val::Text(e.clone())).collect(),
                 ))
+            }
+            "network_attempts" => {
+                let id = args[0].as_handle()?;
+                let Provider::Network { state } = self.provider_mut(id)? else {
+                    return Err(Fault::Internal("network provider expected".into()));
+                };
+                Ok(Val::List(
+                    state
+                        .attempts
+                        .iter()
+                        .map(|entry| Val::Text(entry.clone()))
+                        .collect(),
+                ))
+            }
+            "network_remaining" => {
+                let id = args[0].as_handle()?;
+                let Provider::Network { state } = self.provider_mut(id)? else {
+                    return Err(Fault::Internal("network provider expected".into()));
+                };
+                Ok(Val::Int(N::from(state.script.len())))
+            }
+            "network_idempotent_hits" => {
+                let id = args[0].as_handle()?;
+                let Provider::Network { state } = self.provider_mut(id)? else {
+                    return Err(Fault::Internal("network provider expected".into()));
+                };
+                Ok(Val::Int(N::from(state.idempotent_hits)))
             }
             "host_calls" => {
                 let id = args[0].as_handle()?;
@@ -3899,6 +4355,9 @@ fn observed_json(eval: &Eval) -> Json {
     let mut clock_sleeps = Vec::new();
     let mut random_draws = Vec::new();
     let mut scheduler_events = Vec::new();
+    let mut network_attempts = Vec::new();
+    let mut network_remaining = 0usize;
+    let mut network_idempotent_hits = 0i64;
     for provider in &eval.providers {
         match provider {
             Provider::Console { output, .. } => console = output.clone(),
@@ -3921,6 +4380,15 @@ fn observed_json(eval: &Eval) -> Json {
             }
             Provider::Scheduler { state } => {
                 scheduler_events = state.log.iter().map(|v| Json::String(v.clone())).collect();
+            }
+            Provider::Network { state } => {
+                network_attempts = state
+                    .attempts
+                    .iter()
+                    .map(|v| Json::String(v.clone()))
+                    .collect();
+                network_remaining = state.script.len();
+                network_idempotent_hits = state.idempotent_hits;
             }
             Provider::Host { calls, responses } => {
                 host_remaining = responses.len();
@@ -3953,6 +4421,15 @@ fn observed_json(eval: &Eval) -> Json {
         ("clock_sleeps", Json::Array(clock_sleeps)),
         ("random_draws", Json::Array(random_draws)),
         ("scheduler_events", Json::Array(scheduler_events)),
+        ("network_attempts", Json::Array(network_attempts)),
+        (
+            "network_remaining",
+            Json::String(network_remaining.to_string()),
+        ),
+        (
+            "network_idempotent_hits",
+            Json::String(network_idempotent_hits.to_string()),
+        ),
     ])
 }
 

@@ -2255,10 +2255,17 @@ struct ArrVal {
     elem: Ty,
 }
 
+#[derive(Clone)]
+struct NetCache {
+    results: String,
+    present: String,
+}
+
 #[derive(Clone, Default)]
 struct State {
     vars: Map<String, SVal>,
     arrays: Map<String, ArrVal>,
+    net_cache: Option<NetCache>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -3991,6 +3998,67 @@ fn builtin_post_assumptions(name: &str, fresh: &str, arg_terms: &[String]) -> Ve
     }
 }
 
+fn network_key_term(request_term: &str) -> String {
+    format!("(f_NetworkRequest$idempotency_key {request_term})")
+}
+
+fn network_result_model(
+    vc: &mut Vc,
+    proc: registry::BuiltinProc,
+    arg_terms: &[String],
+    state: &mut State,
+    fresh: &str,
+    ty: &Ty,
+) -> R<(String, Vec<String>)> {
+    use registry::BuiltinProc as P;
+    let ok_ty = Ty::Record("HttpResponse".into());
+    let err_ty = Ty::Enum("NetworkError".into());
+    let sort = sort_of(ty)?;
+    let key = network_key_term(&arg_terms[0]);
+    let (results, present) = match &state.net_cache {
+        Some(cache) => (cache.results.clone(), cache.present.clone()),
+        None => {
+            let results = vc
+                .smt
+                .fresh_const("net_results", &format!("(Array String {sort})"));
+            let present = vc.smt.fresh_const("net_present", "(Array String Bool)");
+            state.net_cache = Some(NetCache {
+                results: results.clone(),
+                present: present.clone(),
+            });
+            (results, present)
+        }
+    };
+    let cached = format!("(select {results} {key})");
+    let present_term = format!("(select {present} {key})");
+    let cond = if proc == P::NetworkRetry {
+        present_term.clone()
+    } else {
+        format!("(and (> (str.len {key}) 0) {present_term})")
+    };
+    let term = format!("(ite {cond} {cached} {fresh})");
+    let ok_tag = res_tag("ok", &ok_ty, &err_ty);
+    let cached_is_ok = format!("((_ is {ok_tag}) {cached})");
+    let term_is_ok = format!("((_ is {ok_tag}) {term})");
+    let guard = if proc == P::NetworkRetry {
+        term_is_ok
+    } else {
+        format!("(and (> (str.len {key}) 0) {term_is_ok})")
+    };
+    let new_results = format!("(ite {guard} (store {results} {key} {term}) {results})");
+    let new_present = format!("(ite {guard} (store {present} {key} true) {present})");
+    state.net_cache = Some(NetCache {
+        results: new_results,
+        present: new_present,
+    });
+    let mut assumptions = vec![format!("(=> {present_term} {cached_is_ok})")];
+    let dom = vc.domain(ty, &term)?;
+    if dom != "true" {
+        assumptions.push(dom);
+    }
+    Ok((term, assumptions))
+}
+
 fn exec_builtin_call(
     vc: &mut Vc,
     base: &[String],
@@ -4085,6 +4153,21 @@ fn exec_builtin_call(
                 "precondition of scheduler_next_due: non-negative now",
             );
         }
+        Some(P::NetworkRetry) => {
+            let key = network_key_term(&arg_terms[0]);
+            check_goal(
+                vc,
+                &pre_ctx,
+                format!("(>= {} 1)", arg_terms[1]),
+                "precondition of network_retry: positive max_attempts",
+            );
+            check_goal(
+                vc,
+                &pre_ctx,
+                format!("(> (str.len {key}) 0)"),
+                "precondition of network_retry: non-empty idempotency_key",
+            );
+        }
         _ => {}
     }
     let mut result_state = path.state.clone();
@@ -4105,10 +4188,28 @@ fn exec_builtin_call(
                 assume.push(dom);
             }
             assume.extend(builtin_post_assumptions(name, &fresh, &arg_terms));
+            let mut bound_term = fresh;
+            if let Some(proc_id) = registry::builtin_proc_id(name)
+                && matches!(
+                    proc_id,
+                    registry::BuiltinProc::NetworkRequest | registry::BuiltinProc::NetworkRetry
+                )
+            {
+                let (term, extra) = network_result_model(
+                    vc,
+                    proc_id,
+                    &arg_terms,
+                    &mut result_state,
+                    &bound_term,
+                    ty,
+                )?;
+                assume.extend(extra);
+                bound_term = term;
+            }
             result_state.vars.insert(
                 var.clone(),
                 SVal {
-                    term: fresh,
+                    term: bound_term,
                     ty: ty.clone(),
                 },
             );
@@ -4135,10 +4236,28 @@ fn exec_builtin_call(
                 assume.push(dom);
             }
             assume.extend(builtin_post_assumptions(name, &fresh, &arg_terms));
+            let mut assigned_term = fresh;
+            if let Some(proc_id) = registry::builtin_proc_id(name)
+                && matches!(
+                    proc_id,
+                    registry::BuiltinProc::NetworkRequest | registry::BuiltinProc::NetworkRetry
+                )
+            {
+                let (term, extra) = network_result_model(
+                    vc,
+                    proc_id,
+                    &arg_terms,
+                    &mut result_state,
+                    &assigned_term,
+                    &target.ty,
+                )?;
+                assume.extend(extra);
+                assigned_term = term;
+            }
             result_state.vars.insert(
                 var.clone(),
                 SVal {
-                    term: fresh,
+                    term: assigned_term,
                     ty: target.ty,
                 },
             );
@@ -5656,6 +5775,7 @@ struct DataFeatures {
     map_ops: bool,
     split_join: bool,
     text_find: bool,
+    network: bool,
 }
 
 fn scan_feature_expr(x: &E, features: &mut DataFeatures) {
@@ -5764,7 +5884,15 @@ fn scan_feature_stmts(stmts: &[Stmt], features: &mut DataFeatures) {
             Stmt::Assert(expr, _, _) => scan_feature_expr(expr, features),
             Stmt::Return(Some(value)) => scan_feature_expr(value, features),
             Stmt::Block(body) => scan_feature_stmts(body, features),
-            Stmt::Call { args, mode, .. } => {
+            Stmt::Call { proc, args, mode } => {
+                if matches!(
+                    registry::builtin_proc_id(proc),
+                    Some(
+                        registry::BuiltinProc::NetworkRequest | registry::BuiltinProc::NetworkRetry
+                    )
+                ) {
+                    features.network = true;
+                }
                 for arg in args {
                     scan_feature_expr(arg, features);
                 }
@@ -5870,6 +5998,15 @@ fn datatype_declarations(
         roots.push(Ty::Result(
             Box::new(Ty::Enum("Json".into())),
             Box::new(Ty::Text),
+        ));
+    }
+    if features.network {
+        roots.push(Ty::Record("NetworkRequest".into()));
+        roots.push(Ty::Enum("NetworkError".into()));
+        roots.push(Ty::Record("HttpResponse".into()));
+        roots.push(Ty::Result(
+            Box::new(Ty::Record("HttpResponse".into())),
+            Box::new(Ty::Enum("NetworkError".into())),
         ));
     }
     for ty in &roots {

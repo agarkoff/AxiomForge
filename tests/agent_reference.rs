@@ -291,7 +291,7 @@ fn guide_generates_deterministic_markdown_and_detects_drift() {
         assert!(document.contains(marker), "missing marker {marker}");
     }
     assert!(
-        document.lines().count() <= 300,
+        document.lines().count() <= 320,
         "agent reference is {} lines",
         document.lines().count()
     );
@@ -413,7 +413,7 @@ fn document_signatures_match_registry_and_commands() {
         assert_success(&show, name);
         assert_eq!(stdout_text(&show), line, "show --sig mismatch for {name}");
     }
-    assert_eq!(builtin_lines, 39, "expected 24 functions + 15 procedures");
+    assert_eq!(builtin_lines, 41, "expected 24 functions + 17 procedures");
 
     let text_map = cli(&["map", "--sig", "Text.*"]);
     assert_success(&text_map, "map Text.*");

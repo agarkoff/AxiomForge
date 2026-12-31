@@ -18,6 +18,8 @@ pub(super) enum ParamTy {
     Text,
     OptionInt,
     OptionText,
+    NetworkRequest,
+    ResultHttpResponseNetworkError,
 }
 
 impl ParamTy {
@@ -28,6 +30,11 @@ impl ParamTy {
             Self::Text => Ty::Text,
             Self::OptionInt => Ty::Option(Box::new(Ty::Int(None, None))),
             Self::OptionText => Ty::Option(Box::new(Ty::Text)),
+            Self::NetworkRequest => Ty::Record("NetworkRequest".into()),
+            Self::ResultHttpResponseNetworkError => Ty::Result(
+                Box::new(Ty::Record("HttpResponse".into())),
+                Box::new(Ty::Enum("NetworkError".into())),
+            ),
         }
     }
 }
@@ -83,6 +90,8 @@ pub(super) enum BuiltinProc {
     SchedulerCancel,
     SchedulerNextDue,
     SchedulerTake,
+    NetworkRequest,
+    NetworkRetry,
 }
 
 #[derive(Debug)]
@@ -571,6 +580,38 @@ pub(super) const BUILTINS: &[Builtin] = &[
         "",
         "6a",
     ),
+    proc(
+        BuiltinProc::NetworkRequest,
+        "network_request",
+        "network_request(request: NetworkRequest) -> Result<HttpResponse, NetworkError>",
+        &[ParamTy::NetworkRequest],
+        Some(ParamTy::ResultHttpResponseNetworkError),
+        "network",
+        &[
+            "request.method/request.url непусты, request.timeout_ms > 0 (инвариант NetworkRequest)",
+            "Ok(response): 100 <= response.status <= 599",
+            "непустой idempotency_key: повтор после Ok возвращает тот же ответ без нового запроса",
+        ],
+        "Один HTTP-запрос с ограничением времени; частичный отказ возвращается как Err(NetworkError).",
+        "Транспорт — HTTP/1.1 без TLS; лимиты тела/заголовков — AXIOM_NETWORK_MAX_RESPONSE_BYTES/AXIOM_NETWORK_MAX_HEADERS, число попыток — AXIOM_NETWORK_MAX_REQUESTS.",
+        "6c",
+    ),
+    proc(
+        BuiltinProc::NetworkRetry,
+        "network_retry",
+        "network_retry(request: NetworkRequest, max_attempts: Integer) -> Result<HttpResponse, NetworkError>",
+        &[ParamTy::NetworkRequest, ParamTy::Int],
+        Some(ParamTy::ResultHttpResponseNetworkError),
+        "network",
+        &[
+            "max_attempts >= 1",
+            "length(request.idempotency_key) > 0",
+            "повтор только для Timeout/Unavailable, не более max_attempts попыток",
+        ],
+        "Ограниченный повтор идемпотентного запроса: тот же idempotency_key, не более max_attempts попыток.",
+        "Ok кэшируется по idempotency_key: повтор возвращает сохранённый ответ без новой попытки.",
+        "6c",
+    ),
 ];
 
 pub(super) struct EffectSpec {
@@ -645,10 +686,14 @@ pub(super) const EFFECTS: &[EffectSpec] = &[
     },
     EffectSpec {
         name: "network",
-        ops: &[],
-        contracts: &[],
-        docs: "Сетевой эффект планируется в срезе 6c.",
-        limits: "Встроенных операций в текущем срезе нет.",
+        ops: &["network_request", "network_retry"],
+        contracts: &[
+            "network_request(request): request — валидный NetworkRequest (непустые method/url, timeout_ms > 0)",
+            "network_retry(request, max_attempts): max_attempts >= 1, length(request.idempotency_key) > 0",
+            "Ok(response): 100 <= response.status <= 599",
+        ],
+        docs: "Типизированные сетевые запросы: ответ либо частичный отказ (Timeout/Unavailable/Protocol/LimitExceeded), ограниченные повторы и идемпотентность по ключу.",
+        limits: "HTTP/1.1 без TLS; лимиты времени задаёт timeout_ms, размер ответа/заголовков/число запросов — AXIOM_NETWORK_MAX_RESPONSE_BYTES/AXIOM_NETWORK_MAX_HEADERS/AXIOM_NETWORK_MAX_REQUESTS.",
         since: "6c",
     },
     EffectSpec {
@@ -841,6 +886,29 @@ pub(super) fn builtin_records() -> Vec<RecordDecl> {
             loc: Box::new(Loc::default()),
         },
         RecordDecl {
+            name: "NetworkRequest".into(),
+            fields: vec![
+                ("method".into(), Ty::Text),
+                ("url".into(), Ty::Text),
+                (
+                    "headers".into(),
+                    Ty::Map(Box::new(Ty::Text), Box::new(Ty::Text)),
+                ),
+                ("body".into(), Ty::Text),
+                ("timeout_ms".into(), Ty::Int(None, None)),
+                ("idempotency_key".into(), Ty::Text),
+            ],
+            invariants: vec![e(
+                "and",
+                vec![
+                    bin(">", e("@length", vec![leaf("method")]), leaf("0")),
+                    bin(">", e("@length", vec![leaf("url")]), leaf("0")),
+                    bin(">", leaf("timeout_ms"), leaf("0")),
+                ],
+            )],
+            loc: Box::new(Loc::default()),
+        },
+        RecordDecl {
             name: "HostResponse".into(),
             fields: vec![
                 ("op".into(), Ty::Text),
@@ -874,6 +942,31 @@ pub(super) fn builtin_host_outcome_enum() -> EnumDecl {
     }
 }
 
+pub(super) fn builtin_network_error_enum() -> EnumDecl {
+    EnumDecl {
+        name: "NetworkError".into(),
+        variants: vec![
+            ("Timeout".into(), vec![]),
+            ("Unavailable".into(), vec![]),
+            ("Protocol".into(), vec![Ty::Text]),
+            ("LimitExceeded".into(), vec![]),
+        ],
+        loc: Box::new(Loc::default()),
+    }
+}
+
+pub(super) fn builtin_enums() -> Vec<EnumDecl> {
+    vec![
+        builtin_json_enum(),
+        builtin_host_outcome_enum(),
+        builtin_network_error_enum(),
+    ]
+}
+
+pub(super) fn find_builtin_enum(name: &str) -> Option<EnumDecl> {
+    builtin_enums().into_iter().find(|e| e.name == name)
+}
+
 pub(super) fn builtin_records_map() -> Map<String, RecordDecl> {
     builtin_records()
         .into_iter()
@@ -890,6 +983,8 @@ pub(super) fn builtin_enums_map(module: &Module) -> Map<String, EnumDecl> {
     map.entry("Json".into()).or_insert_with(builtin_json_enum);
     map.entry("HostOutcome".into())
         .or_insert_with(builtin_host_outcome_enum);
+    map.entry("NetworkError".into())
+        .or_insert_with(builtin_network_error_enum);
     map
 }
 
@@ -1251,6 +1346,8 @@ mod tests {
             "scheduler_cancel",
             "scheduler_next_due",
             "scheduler_take",
+            "network_request",
+            "network_retry",
         ];
         for name in expected {
             assert!(names.contains(name), "missing builtin {name}");
@@ -1279,7 +1376,7 @@ mod tests {
             }
         }
         assert_eq!(fn_ids.len(), 24);
-        assert_eq!(proc_ids.len(), 15);
+        assert_eq!(proc_ids.len(), 17);
         assert_eq!(builtin_fn_id("length"), Some(BuiltinFn::Length));
         assert_eq!(builtin_proc_id("read_file"), Some(BuiltinProc::ReadFile));
         assert!(is_data_builtin_op("@split"));

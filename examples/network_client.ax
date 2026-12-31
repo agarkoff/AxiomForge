@@ -1,0 +1,128 @@
+// Typed network effect: HTTP request/response, partial failures, bounded
+// retries and idempotent replay. Run the in-memory scenarios with:
+//   axiom test examples/network_client.ax --format=json
+
+proc fetch_account(url: Text, key: Text) -> Result<HttpResponse, NetworkError>
+    effects network
+    require length(url) > 0 and length(key) > 0
+    ensure match result {
+        Ok(resp) => resp.status >= 100 and resp.status <= 599,
+        Err(_) => true
+    }
+{
+    let req: NetworkRequest = NetworkRequest {
+        method: "GET",
+        url: url,
+        headers: map_empty(),
+        body: "",
+        timeout_ms: 1500,
+        idempotency_key: key
+    };
+    let res: Result<HttpResponse, NetworkError> = call network_retry(req, 3);
+    return res;
+}
+
+proc fetch_once(url: Text, key: Text) -> Result<HttpResponse, NetworkError>
+    effects network
+    require length(url) > 0 and length(key) > 0
+    ensure match result {
+        Ok(resp) => resp.status >= 100 and resp.status <= 599,
+        Err(_) => true
+    }
+{
+    let req: NetworkRequest = NetworkRequest {
+        method: "GET",
+        url: url,
+        headers: map_empty(),
+        body: "",
+        timeout_ms: 100,
+        idempotency_key: key
+    };
+    let res: Result<HttpResponse, NetworkError> = call network_request(req);
+    return res;
+}
+
+test "timeout is retried and success is replayed by idempotency key" effects network {
+    let ok: Result<HttpResponse, NetworkError> = Ok(HttpResponse {
+        status: 200,
+        headers: map_empty(),
+        body: "balance=500"
+    });
+    let timeout: Result<HttpResponse, NetworkError> = Err(NetworkError::Timeout);
+    let script: List<Result<HttpResponse, NetworkError>> =
+        list_prepend(timeout, list_prepend(ok, list_empty()));
+    let net: std.test.Network = std.test.Network.new(script);
+    provide { network => net } {
+        let first: Result<HttpResponse, NetworkError> =
+            call fetch_account("http://bank.local/accounts/42", "account-42-read");
+        assert (match first { Ok(r) => r.status == 200 and r.body == "balance=500", Err(_) => false });
+        let replay: Result<HttpResponse, NetworkError> =
+            call fetch_account("http://bank.local/accounts/42", "account-42-read");
+        assert (match replay { Ok(r) => r.status == 200 and r.body == "balance=500", Err(_) => false });
+        assert length(network_attempts(net)) == 2;
+        assert network_idempotent_hits(net) == 1;
+        assert network_remaining(net) == 0;
+    }
+}
+
+test "protocol failure is typed and not retried" effects network {
+    let bad: Result<HttpResponse, NetworkError> =
+        Err(NetworkError::Protocol("malformed status line"));
+    let script: List<Result<HttpResponse, NetworkError>> = list_prepend(bad, list_empty());
+    let net: std.test.Network = std.test.Network.new(script);
+    provide { network => net } {
+        let res: Result<HttpResponse, NetworkError> =
+            call fetch_account("http://bank.local/accounts/42", "account-42-read");
+        assert (match res {
+            Err(e) => match e {
+                Protocol(message) => message == "malformed status line",
+                _ => false
+            },
+            Ok(_) => false
+        });
+        assert length(network_attempts(net)) == 1;
+        assert network_remaining(net) == 0;
+    }
+}
+
+test "retry budget is bounded by max_attempts" effects network {
+    let unavailable: Result<HttpResponse, NetworkError> = Err(NetworkError::Unavailable);
+    let script: List<Result<HttpResponse, NetworkError>> = list_prepend(
+        unavailable,
+        list_prepend(unavailable, list_prepend(unavailable, list_empty())));
+    let net: std.test.Network = std.test.Network.new(script);
+    provide { network => net } {
+        let res: Result<HttpResponse, NetworkError> =
+            call fetch_account("http://bank.local/accounts/42", "account-42-read");
+        assert (match res {
+            Err(e) => match e { Unavailable => true, _ => false },
+            Ok(_) => false
+        });
+        assert length(network_attempts(net)) == 3;
+        assert network_remaining(net) == 0;
+    }
+}
+
+test "failed request is not cached; next attempt consumes next scripted reply" effects network {
+    let timeout: Result<HttpResponse, NetworkError> = Err(NetworkError::Timeout);
+    let limited: Result<HttpResponse, NetworkError> = Err(NetworkError::LimitExceeded);
+    let script: List<Result<HttpResponse, NetworkError>> =
+        list_prepend(timeout, list_prepend(limited, list_empty()));
+    let net: std.test.Network = std.test.Network.new(script);
+    provide { network => net } {
+        let first: Result<HttpResponse, NetworkError> =
+            call fetch_once("http://bank.local/accounts/42", "op-once");
+        assert (match first {
+            Err(e) => match e { Timeout => true, _ => false },
+            Ok(_) => false
+        });
+        let second: Result<HttpResponse, NetworkError> =
+            call fetch_once("http://bank.local/accounts/42", "op-once");
+        assert (match second {
+            Err(e) => match e { LimitExceeded => true, _ => false },
+            Ok(_) => false
+        });
+        assert length(network_attempts(net)) == 2;
+        assert network_idempotent_hits(net) == 0;
+    }
+}

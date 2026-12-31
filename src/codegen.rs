@@ -77,6 +77,8 @@ struct Runtime {
     scheduler_cancel: FuncId,
     scheduler_next_due: FuncId,
     scheduler_take: FuncId,
+    network_request: FuncId,
+    network_retry: FuncId,
     make_some: FuncId,
     make_none: FuncId,
     make_ok: FuncId,
@@ -128,6 +130,7 @@ fn declare_runtime(module: &mut ObjectModule) -> R<Runtime> {
         "axiom_sleep_ms",
         "axiom_random_bounded",
         "axiom_scheduler_new",
+        "axiom_network_request",
         "axiom_make_some",
         "axiom_make_none",
         "axiom_make_ok",
@@ -162,6 +165,7 @@ fn declare_runtime(module: &mut ObjectModule) -> R<Runtime> {
         "axiom_deep_copy",
         "axiom_array_relocate",
         "axiom_scheduler_cancel",
+        "axiom_network_retry",
         "axiom_scheduler_next_due",
         "axiom_scheduler_take",
         "axiom_text_index_of",
@@ -315,6 +319,8 @@ fn declare_runtime(module: &mut ObjectModule) -> R<Runtime> {
         scheduler_cancel: ids["axiom_scheduler_cancel"],
         scheduler_next_due: ids["axiom_scheduler_next_due"],
         scheduler_take: ids["axiom_scheduler_take"],
+        network_request: ids["axiom_network_request"],
+        network_retry: ids["axiom_network_retry"],
         make_some: ids["axiom_make_some"],
         make_none: ids["axiom_make_none"],
         make_ok: ids["axiom_make_ok"],
@@ -680,8 +686,9 @@ fn build_layout(module: &Module) -> R<Layout> {
         record_fields.insert(rec.name.clone(), rec.fields.clone());
     }
     let mut enum_variants = Map::new();
-    let json = builtin_json_enum();
-    enum_variants.insert(json.name.clone(), json.variants);
+    for decl in crate::registry::builtin_enums() {
+        enum_variants.insert(decl.name.clone(), decl.variants);
+    }
     for decl in &module.enums {
         enum_variants.insert(decl.name.clone(), decl.variants.clone());
     }
@@ -2335,6 +2342,12 @@ fn emit_proc_stmts(
                         crate::registry::BuiltinProc::SchedulerTake => {
                             cg.call_rt(b, rt.scheduler_take, &[arg_vals[0], arg_vals[1]])
                         }
+                        crate::registry::BuiltinProc::NetworkRequest => {
+                            cg.call_rt(b, rt.network_request, &[arg_vals[0]])
+                        }
+                        crate::registry::BuiltinProc::NetworkRetry => {
+                            cg.call_rt(b, rt.network_retry, &[arg_vals[0], arg_vals[1]])
+                        }
                     }
                 } else {
                     let id = *cg
@@ -3155,7 +3168,7 @@ pub(super) fn compile(
             .join(", ");
         let source = if let Some(service) = &meta.service {
             format!(
-                "const SERVICE_NAME: &str = {:?};\nconst SERVICE_HANDLER: &str = {:?};\nconst KEY_DESC: u32 = {};\nconst STATE_DESC: u32 = {};\nconst EVENT_DESC: u32 = {};\nconst TRANSITION_DESC: u32 = {};\nconst EFFECTS_DESC: u32 = {};\nconst EFFECT_DESC: u32 = {};\nconst STATE_FIELD: usize = {};\nconst EFFECTS_FIELD: usize = {};\nconst TEXT_LITERALS: &[&str] = &[{literals}];\n{}\n{}\n{}\n{}\n{}",
+                "const SERVICE_NAME: &str = {:?};\nconst SERVICE_HANDLER: &str = {:?};\nconst KEY_DESC: u32 = {};\nconst STATE_DESC: u32 = {};\nconst EVENT_DESC: u32 = {};\nconst TRANSITION_DESC: u32 = {};\nconst EFFECTS_DESC: u32 = {};\nconst EFFECT_DESC: u32 = {};\nconst STATE_FIELD: usize = {};\nconst EFFECTS_FIELD: usize = {};\nconst TEXT_LITERALS: &[&str] = &[{literals}];\n{}\n{}\n{}\n{}\n{}\n{}",
                 service.name,
                 service.handler,
                 service.key_desc,
@@ -3167,6 +3180,10 @@ pub(super) fn compile(
                 service.state_field,
                 service.effects_field,
                 meta.desc_source,
+                format!(
+                    "#[allow(dead_code)]\nmod netclient {{\n{}\n}}\n",
+                    include_str!("network_client.rs")
+                ),
                 include_str!("runtime_main.rs"),
                 include_str!("service_pg.rs"),
                 include_str!("service_kafka.rs"),
@@ -3186,9 +3203,13 @@ pub(super) fn compile(
                 .collect::<Vec<_>>()
                 .join(", ");
             format!(
-                "const PARAM_KINDS: &[u8] = &[{kinds}];\nconst PARAM_BOUNDS: &[(&str, &str)] = &[{bounds}];\nconst RESULT_KIND: u8 = {};\nconst TEXT_LITERALS: &[&str] = &[{literals}];\n{}\n{}",
+                "const PARAM_KINDS: &[u8] = &[{kinds}];\nconst PARAM_BOUNDS: &[(&str, &str)] = &[{bounds}];\nconst RESULT_KIND: u8 = {};\nconst TEXT_LITERALS: &[&str] = &[{literals}];\n{}\n{}\n{}",
                 meta.result_kind,
                 meta.desc_source,
+                format!(
+                    "#[allow(dead_code)]\nmod netclient {{\n{}\n}}\n",
+                    include_str!("network_client.rs")
+                ),
                 include_str!("runtime_main.rs")
             )
         };

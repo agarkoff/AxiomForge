@@ -127,7 +127,7 @@ entry fn inc(x: Integer) -> Integer
 - `clock` (срез 6a): Монотонные часы и ожидание. Операции: `now_ms`, `sleep_ms`. Контракты: now_ms() >= 0; sleep_ms(ms): ms >= 0. Ограничения: Монотонность последовательных вызовов проверяется рантайм-тестами.
 - `random` (срез 6a): Ограниченное детерминированное псевдослучайное целое. Операции: `random_bounded`. Контракты: random_bounded(bound): bound > 0; 0 <= random_bounded(bound) < bound. Ограничения: Seed задаётся AXIOM_RANDOM_SEED.
 - `scheduler` (срез 6a): Детерминированный планировщик одноразовых таймеров с явным временем. Операции: `scheduler_new`, `scheduler_schedule`, `scheduler_cancel`, `scheduler_next_due`, `scheduler_take`. Контракты: scheduler_new() > 0; scheduler_schedule(handle, event_id, due_ms, payload): handle > 0, event_id > 0, due_ms >= 0; scheduler_cancel/take(handle, event_id): handle > 0, event_id > 0; scheduler_next_due(handle, now_ms): handle > 0, now_ms >= 0. Ограничения: Порядок событий — по (due_ms, event_id).
-- `network` (срез 6c): Сетевой эффект планируется в срезе 6c. Операции: —. Контракты: —. Ограничения: Встроенных операций в текущем срезе нет.
+- `network` (срез 6c): Типизированные сетевые запросы: ответ либо частичный отказ (Timeout/Unavailable/Protocol/LimitExceeded), ограниченные повторы и идемпотентность по ключу. Операции: `network_request`, `network_retry`. Контракты: network_request(request): request — валидный NetworkRequest (непустые method/url, timeout_ms > 0); network_retry(request, max_attempts): max_attempts >= 1, length(request.idempotency_key) > 0; Ok(response): 100 <= response.status <= 599. Ограничения: HTTP/1.1 без TLS; лимиты времени задаёт timeout_ms, размер ответа/заголовков/число запросов — AXIOM_NETWORK_MAX_RESPONSE_BYTES/AXIOM_NETWORK_MAX_HEADERS/AXIOM_NETWORK_MAX_REQUESTS.
 - `store` (срез 6a): Внешние операции хранилища через extern proc. Операции: —. Контракты: —. Ограничения: Интерфейс задаётся объявлением extern proc в программе; транспорт — AXIOM_EFFECT_HOST.
 - `events` (срез 6a): Внешние операции событий через extern proc. Операции: —. Контракты: —. Ограничения: Интерфейс задаётся объявлением extern proc в программе; транспорт — AXIOM_EFFECT_HOST.
 - `http` (срез 6a): Внешние HTTP-операции через extern proc. Операции: —. Контракты: —. Ограничения: Интерфейс задаётся объявлением extern proc в программе; транспорт — AXIOM_EFFECT_HOST.
@@ -198,6 +198,9 @@ entry fn inc(x: Integer) -> Integer
 - proc (scheduler) `scheduler_cancel(handle: Integer, event_id: Integer) -> Bool` [effects scheduler] — Снимает запланированное событие и сообщает, было ли оно запланировано. Срез: 6a. Контракты: `handle > 0`, `event_id > 0`.
 - proc (scheduler) `scheduler_next_due(handle: Integer, now_ms: Integer) -> Option<Integer>` [effects scheduler] — Возвращает минимальный по (due_ms, event_id) идентификатор среди созревших событий. Срез: 6a. Контракты: `handle > 0`, `now_ms >= 0`.
 - proc (scheduler) `scheduler_take(handle: Integer, event_id: Integer) -> Option<Text>` [effects scheduler] — Извлекает payload события; отсутствующее событие даёт None. Срез: 6a. Контракты: `handle > 0`, `event_id > 0`.
+### Прочее
+- proc `network_request(request: NetworkRequest) -> Result<HttpResponse, NetworkError>` [effects network] — Один HTTP-запрос с ограничением времени; частичный отказ возвращается как Err(NetworkError). Срез: 6c. Контракты: `request.method/request.url непусты, request.timeout_ms > 0 (инвариант NetworkRequest)`, `Ok(response): 100 <= response.status <= 599`, `непустой idempotency_key: повтор после Ok возвращает тот же ответ без нового запроса`. Ограничения: Транспорт — HTTP/1.1 без TLS; лимиты тела/заголовков — AXIOM_NETWORK_MAX_RESPONSE_BYTES/AXIOM_NETWORK_MAX_HEADERS, число попыток — AXIOM_NETWORK_MAX_REQUESTS.
+- proc `network_retry(request: NetworkRequest, max_attempts: Integer) -> Result<HttpResponse, NetworkError>` [effects network] — Ограниченный повтор идемпотентного запроса: тот же idempotency_key, не более max_attempts попыток. Срез: 6c. Контракты: `max_attempts >= 1`, `length(request.idempotency_key) > 0`, `повтор только для Timeout/Unavailable, не более max_attempts попыток`. Ограничения: Ok кэшируется по idempotency_key: повтор возвращает сохранённый ответ без новой попытки.
 
 ## 7. Подводные камни и границы доверия
 
@@ -206,9 +209,10 @@ entry fn inc(x: Integer) -> Integer
 - `Text` и срезы: `length` и индексы считаются в символах Unicode; срез массива `slice` — неизменяемый снимок. Равенство `Array`/`Slice` не поддерживается.
 - `parse_int`, `parse_bool`, `json_parse` и файловые/консольные операции — доверенная часть рантайма; ошибка ввода-вывода завершает программу кодом 4, ошибка разбора возвращает `Result::Err`.
 - Монотонность `now_ms()` проверяется рантайм-тестами, а не отдельным SMT-доказательством; `random_bounded` воспроизводим через `AXIOM_RANDOM_SEED`.
+- `network_request`/`network_retry` — HTTP/1.1 без TLS: частичный отказ приходит типизированным `Err(NetworkError)` (`Timeout`/`Unavailable`/`Protocol`/`LimitExceeded`); `network_retry` повторяет только `Timeout`/`Unavailable` до `max_attempts` раз и требует непустой `idempotency_key`; успешный ответ кэшируется по ключу (повтор возвращает тот же `Ok` без новой попытки); лимиты — `timeout_ms`, `AXIOM_NETWORK_MAX_RESPONSE_BYTES`, `AXIOM_NETWORK_MAX_HEADERS`, `AXIOM_NETWORK_MAX_REQUESTS`. В SMT идемпотентность моделируется ghost-кэшем Ok-ответов по ключу; конкретный транспорт и лимиты — доверенная часть рантайма и провайдера `std.test.Network`.
 - Сертификаты Z3 пока не проверяются; ответы решателя входят в доверенную базу. `--no-synth` — совместимый синоним явного режима; автоматического синтеза тел нет.
 - Не используйте недоказанные допущения: отказ SMT, тайм-аут и `unknown` блокируют сборку и не считаются доказательством. `compile --release` (срез E/S1) снимает только заранее доказанные проверки границ массивов; по умолчанию проверки остаются.
-- Планируемые срезы не являются доступным синтаксисом: `test`/`provide`, `axiom test`, `axiom search`, `view T`, `await`/каналы и др. появятся в следующих срезах; в справочнике описано только то, что реально есть в компиляторе.
+- Планируемые срезы не являются доступным синтаксисом: `axiom search`, `view T`, `await`/каналы/`select`, `spawn` и пользовательские провайдеры эффектов появятся в следующих срезах; в справочнике описано только то, что реально есть в компиляторе.
 
 ## 8. Примеры
 
@@ -287,7 +291,7 @@ proc announce(value: Option<Integer>)
 }
 ```
 
-Больше примеров: `examples/stream_commands.ax`, `examples/protocol_data.ax`, `examples/bank_events.ax`, `examples/modules/main.ax`.
+Больше примеров: `examples/stream_commands.ax`, `examples/protocol_data.ax`, `examples/bank_events.ax`, `examples/network_client.ax`, `examples/modules/main.ax`.
 
 ## 9. Сначала поиск существующего
 
