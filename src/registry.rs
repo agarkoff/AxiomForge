@@ -840,7 +840,38 @@ pub(super) fn builtin_records() -> Vec<RecordDecl> {
             )],
             loc: Box::new(Loc::default()),
         },
+        RecordDecl {
+            name: "HostResponse".into(),
+            fields: vec![
+                ("op".into(), Ty::Text),
+                ("outcome".into(), Ty::Enum("HostOutcome".into())),
+            ],
+            invariants: vec![],
+            loc: Box::new(Loc::default()),
+        },
+        RecordDecl {
+            name: "HostCall".into(),
+            fields: vec![
+                ("op".into(), Ty::Text),
+                ("args".into(), Ty::List(Box::new(Ty::Text))),
+                ("outcome".into(), Ty::Text),
+            ],
+            invariants: vec![],
+            loc: Box::new(Loc::default()),
+        },
     ]
+}
+
+pub(super) fn builtin_host_outcome_enum() -> EnumDecl {
+    EnumDecl {
+        name: "HostOutcome".into(),
+        variants: vec![
+            ("Ok".into(), vec![Ty::Enum("Json".into())]),
+            ("Err".into(), vec![Ty::Text]),
+            ("IoError".into(), vec![]),
+        ],
+        loc: Box::new(Loc::default()),
+    }
 }
 
 pub(super) fn builtin_records_map() -> Map<String, RecordDecl> {
@@ -857,6 +888,8 @@ pub(super) fn builtin_enums_map(module: &Module) -> Map<String, EnumDecl> {
         .map(|e| (e.name.clone(), e.clone()))
         .collect();
     map.entry("Json".into()).or_insert_with(builtin_json_enum);
+    map.entry("HostOutcome".into())
+        .or_insert_with(builtin_host_outcome_enum);
     map
 }
 
@@ -1067,6 +1100,14 @@ pub(super) const KEYWORDS: &[Keyword] = &[
     Keyword {
         name: "const",
         docs: "Именованная константа.",
+    },
+    Keyword {
+        name: "test",
+        docs: "Декларация теста с эффектами и блоком утверждений.",
+    },
+    Keyword {
+        name: "provide",
+        docs: "Привязка провайдеров эффектов внутри теста.",
     },
 ];
 

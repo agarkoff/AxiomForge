@@ -921,6 +921,25 @@ fn check_expr(
         }
         _ if op.starts_with('@') => {
             let name = &op[1..];
+            if crate::testing::is_test_builtin_name(name) {
+                let expected_args = crate::testing::builtin_arg_types(name);
+                let mut arg_types = Vec::with_capacity(x.1.len());
+                for i in 0..x.1.len() {
+                    let expected = expected_args.as_ref().and_then(|args| args.get(i));
+                    arg_types.push(check_expr(
+                        &x.1[i],
+                        env,
+                        ctx,
+                        bound,
+                        allow_old,
+                        allow_unbounded,
+                        expected,
+                    )?);
+                }
+                return crate::testing::builtin_result_type(name, &arg_types).and_then(|ty| {
+                    ty.ok_or_else(|| format!("internal: unknown test builtin {name}").into())
+                });
+            }
             let f = ctx
                 .funs
                 .get(name)
@@ -977,6 +996,7 @@ fn check_stmts(
     used_effects: &mut BTreeSet<String>,
     out: Option<&Ty>,
     loop_depth: usize,
+    test_effects: Option<&BTreeSet<String>>,
 ) -> R<()> {
     let env_of = |vars: &Map<String, (Ty, bool)>| -> Map<String, Ty> {
         vars.iter()
@@ -1081,8 +1101,62 @@ fn check_stmts(
                         used_effects,
                         out,
                         loop_depth,
+                        test_effects,
                     )?;
                 }
+            }
+            Stmt::Provide { bindings, body } => {
+                let declared =
+                    test_effects.ok_or("provide is only allowed inside test declarations")?;
+                let mut seen = BTreeSet::new();
+                let env = env_of(vars);
+                for (effect, provider) in bindings {
+                    if !registry::is_known_effect(effect) {
+                        return Err(format!("unknown effect {effect} in provide").into());
+                    }
+                    if !declared.contains(effect) {
+                        return Err(format!(
+                            "provide for effect {effect} which is not listed in test effects"
+                        )
+                        .into());
+                    }
+                    if !seen.insert(effect.clone()) {
+                        return Err(format!("duplicate provider for effect {effect}").into());
+                    }
+                    let expected = crate::testing::provider_type_for_effect(effect)
+                        .ok_or_else(|| format!("effect {effect} has no built-in provider"))?;
+                    let actual = check_expr(
+                        provider,
+                        &env,
+                        ctx,
+                        &Map::new(),
+                        false,
+                        false,
+                        Some(&expected),
+                    )?;
+                    if actual != expected {
+                        return Err(format!(
+                            "provider for effect {effect} has type {}, expected {}",
+                            registry::format_ty(&actual),
+                            registry::format_ty(&expected)
+                        )
+                        .into());
+                    }
+                }
+                let mut inner = vars.clone();
+                check_stmts(
+                    body,
+                    &mut inner,
+                    param_arrays,
+                    modifies,
+                    ctx,
+                    procs,
+                    used_arrays,
+                    used_effects,
+                    out,
+                    loop_depth,
+                    test_effects,
+                )?;
             }
             Stmt::While {
                 cond,
@@ -1126,9 +1200,10 @@ fn check_stmts(
                     used_effects,
                     out,
                     loop_depth + 1,
+                    test_effects,
                 )?;
             }
-            Stmt::Assert(cond, _) => {
+            Stmt::Assert(cond, _, _) => {
                 let env = env_of(vars);
                 if check_expr(cond, &env, ctx, &Map::new(), false, false, Some(&Ty::Bool))?
                     != Ty::Bool
@@ -1165,6 +1240,7 @@ fn check_stmts(
                     used_effects,
                     out,
                     loop_depth,
+                    test_effects,
                 )?;
             }
             Stmt::Break | Stmt::Continue => {
@@ -1665,6 +1741,49 @@ fn typecheck_module_collect(module: &Module, all_errors: bool) -> Vec<Diagnostic
             }
         }
     }
+    for test in &module.tests {
+        record!(
+            (|| -> R<()> {
+                let mut declared = BTreeSet::new();
+                for effect in &test.effects {
+                    if !registry::is_known_effect(effect) {
+                        return Err(format!("{}: unknown effect {effect}", test.name).into());
+                    }
+                    if !declared.insert(effect.clone()) {
+                        return Err(format!("{}: duplicate effect {effect}", test.name).into());
+                    }
+                }
+                let mut vars: Map<String, (Ty, bool)> = Map::new();
+                let mut used_arrays = BTreeSet::new();
+                let mut used_effects = BTreeSet::new();
+                check_stmts(
+                    &test.body,
+                    &mut vars,
+                    &[],
+                    &[],
+                    &ctx,
+                    &procs,
+                    &mut used_arrays,
+                    &mut used_effects,
+                    None,
+                    0,
+                    Some(&declared),
+                )?;
+                for effect in used_effects {
+                    if !declared.contains(&effect) {
+                        return Err(format!(
+                            "{}: effect {effect} is used but not declared in test; add effects {effect}",
+                            test.name
+                        )
+                        .into());
+                    }
+                }
+                Ok(())
+            })(),
+            &test.loc,
+            &test.name
+        );
+    }
     // Self-recursion is allowed only with a decreases measure; mutual
     // recursion cycles are rejected in this slice.
     fn collect_calls(stmts: &[Stmt], out: &mut BTreeSet<String>) {
@@ -1780,6 +1899,14 @@ pub(super) fn typecheck_module_errors(module: &Module) -> Vec<Diagnostic> {
     typecheck_module_collect(module, true)
 }
 
+pub(super) fn typecheck_module(module: &Module) -> R<()> {
+    let errors = typecheck_module_collect(module, false);
+    match errors.first().cloned() {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
+}
+
 fn typecheck_proc_body(
     p: &Proc,
     vars: &mut Map<String, (Ty, bool)>,
@@ -1800,6 +1927,7 @@ fn typecheck_proc_body(
         used_effects,
         p.out.as_ref(),
         0,
+        None,
     )
 }
 
@@ -2199,6 +2327,7 @@ struct SmtBuilder {
     extra_decls: BTreeSet<String>,
     decls: Map<String, String>,
     obligations: Vec<Check>,
+    input_bindings: Vec<(String, String)>,
     fresh: usize,
 }
 
@@ -3727,6 +3856,9 @@ fn make_initial_state(vc: &mut Vc, args: &[(String, Ty)]) -> R<(State, Vec<Strin
             | Ty::Map(..) => {
                 let sort = sort_of(ty)?;
                 let sym = vc.smt.fresh_const(&format!("s_{name}"), &sort);
+                if matches!(ty, Ty::Bool | Ty::Int(..)) {
+                    vc.smt.input_bindings.push((name.clone(), sym.clone()));
+                }
                 let dom = vc.domain(ty, &sym)?;
                 if dom != "true" {
                     assumptions.push(dom);
@@ -4531,7 +4663,10 @@ fn exec_stmts(
                         control: Control::Normal,
                     });
                 }
-                Stmt::Assert(cond, node) => {
+                Stmt::Provide { .. } => {
+                    return Err("provide is only allowed inside test declarations".into());
+                }
+                Stmt::Assert(cond, _, node) => {
                     let (t, d) = encode_to_smt(vc, cond, &path.state, None)?;
                     check_defined(vc, &ctx, d.clone(), "assert definedness");
                     let ctx2 = add_ctx(&ctx, std::slice::from_ref(&d));
@@ -4780,6 +4915,89 @@ fn verify_proc(vc: &mut Vc, proc: &Proc) -> R<()> {
     Ok(())
 }
 
+fn extract_smt_model(
+    z3: &str,
+    script: &str,
+    bindings: &[(String, String)],
+    ms: u64,
+    secs: u64,
+) -> Env {
+    if bindings.is_empty() {
+        return Env::new();
+    }
+    let Some(pos) = script.rfind("(check-sat)") else {
+        return Env::new();
+    };
+    let mut model_script = String::with_capacity(script.len() + 16);
+    model_script.push_str(&script[..pos]);
+    model_script.push_str("(check-sat)\n(get-model)\n");
+    let Ok(mut child) = Command::new(z3)
+        .args(["-in", "-smt2", &format!("-T:{secs}")])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    else {
+        return Env::new();
+    };
+    if child
+        .stdin
+        .take()
+        .is_none_or(|mut stdin| stdin.write_all(model_script.as_bytes()).is_err())
+    {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Env::new();
+    }
+    let started = std::time::Instant::now();
+    loop {
+        if child.try_wait().ok().flatten().is_some() {
+            break;
+        }
+        if started.elapsed() >= std::time::Duration::from_millis(ms.max(50)) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Env::new();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    let Ok(out) = child.wait_with_output() else {
+        return Env::new();
+    };
+    let model = String::from_utf8_lossy(&out.stdout);
+    let mut inputs = Env::new();
+    for (name, term) in bindings {
+        if let Some(value) = parse_smt_model_const(&model, term)
+            && let Ok(n) = value.parse::<N>()
+        {
+            inputs.insert(name.clone(), n);
+        }
+    }
+    inputs
+}
+
+fn parse_smt_model_const(model: &str, term: &str) -> Option<String> {
+    let needle = format!("(define-fun {term} () ");
+    let pos = model.find(&needle)?;
+    let rest = &model[pos + needle.len()..];
+    let mut parts = rest.split_whitespace();
+    let sort = parts.next()?;
+    let _ = sort;
+    let first = parts.next()?;
+    if first == "(-" {
+        let magnitude = parts.next()?.trim_end_matches(')');
+        return Some(format!("-{magnitude}"));
+    }
+    let digits = first.trim_end_matches(')');
+    if digits == "true" {
+        return Some("1".into());
+    }
+    if digits == "false" {
+        return Some("0".into());
+    }
+    Some(digits.to_string())
+}
+
 fn is_fatal_verification_diag(diagnostic: &Diagnostic) -> bool {
     matches!(
         diagnostic.kind,
@@ -4877,15 +5095,18 @@ fn solve_one_obligation(
     }
     match verdict {
         "unsat" => Ok(()),
-        "sat" => Err(Diagnostic::new(
-            Kind::Refuted(Box::new(Counterexample {
-                obligation: ob.obligation.clone(),
-                inputs: Env::new(),
-                outputs: vec![],
-            })),
-            format!("counterexample: {}", ob.label),
-        )
-        .with_obligation(ob.obligation.clone())),
+        "sat" => {
+            let inputs = extract_smt_model(z3, &script, &smt.input_bindings, ms, secs);
+            Err(Diagnostic::new(
+                Kind::Refuted(Box::new(Counterexample {
+                    obligation: ob.obligation.clone(),
+                    inputs,
+                    outputs: vec![],
+                })),
+                format!("counterexample: {}", ob.label),
+            )
+            .with_obligation(ob.obligation.clone()))
+        }
         "unknown" | "timeout" => Err(Diagnostic::new(
             Kind::Unknown,
             format!("solver returned unknown at {}", ob.label),
@@ -5371,7 +5592,7 @@ fn scan_feature_stmts(stmts: &[Stmt], features: &mut DataFeatures) {
                 }
                 scan_feature_stmts(body, features);
             }
-            Stmt::Assert(expr, _) => scan_feature_expr(expr, features),
+            Stmt::Assert(expr, _, _) => scan_feature_expr(expr, features),
             Stmt::Return(Some(value)) => scan_feature_expr(value, features),
             Stmt::Block(body) => scan_feature_stmts(body, features),
             Stmt::Call { args, mode, .. } => {
