@@ -243,11 +243,79 @@ pub(super) fn builtin_result_type(name: &str, args: &[Ty]) -> R<Option<Ty>> {
 // Values and concrete evaluator
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum MapKey {
-    Bool(bool),
-    Int(N),
-    Text(String),
+#[derive(Clone, Debug, Default)]
+struct OrderedMap {
+    entries: Vec<(Val, Val)>,
+}
+
+impl PartialEq for OrderedMap {
+    fn eq(&self, other: &Self) -> bool {
+        self.entries.len() == other.entries.len()
+            && self
+                .entries
+                .iter()
+                .all(|(key, value)| other.get(key) == Some(value))
+    }
+}
+
+struct OrderedMapIter<'a> {
+    inner: std::slice::Iter<'a, (Val, Val)>,
+}
+
+impl<'a> Iterator for OrderedMapIter<'a> {
+    type Item = (&'a Val, &'a Val);
+    fn next(&mut self) -> Option<Self::Item> {
+        self.inner.next().map(|(key, value)| (key, value))
+    }
+}
+
+impl OrderedMap {
+    fn new() -> Self {
+        Self { entries: Vec::new() }
+    }
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+    fn get(&self, key: &Val) -> Option<&Val> {
+        self.entries
+            .iter()
+            .find(|(candidate, _)| candidate == key)
+            .map(|(_, value)| value)
+    }
+    fn contains_key(&self, key: &Val) -> bool {
+        self.get(key).is_some()
+    }
+    fn insert(&mut self, key: Val, value: Val) {
+        if let Some((_, slot)) = self
+            .entries
+            .iter_mut()
+            .find(|(candidate, _)| *candidate == key)
+        {
+            *slot = value;
+        } else {
+            self.entries.push((key, value));
+        }
+    }
+    fn remove(&mut self, key: &Val) -> Option<Val> {
+        let position = self
+            .entries
+            .iter()
+            .position(|(candidate, _)| candidate == key)?;
+        Some(self.entries.remove(position).1)
+    }
+    fn iter(&self) -> OrderedMapIter<'_> {
+        OrderedMapIter {
+            inner: self.entries.iter(),
+        }
+    }
+}
+
+impl<'a> IntoIterator for &'a OrderedMap {
+    type Item = (&'a Val, &'a Val);
+    type IntoIter = OrderedMapIter<'a>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -258,7 +326,7 @@ enum Val {
     Enum(String, String, Vec<Val>),
     Record(String, Map<String, Val>),
     List(Vec<Val>),
-    Map(Map<MapKey, Val>),
+    Map(OrderedMap),
     Array(Rc<RefCell<Vec<Val>>>),
     Slice(Vec<Val>),
     Handle(usize),
@@ -932,21 +1000,144 @@ impl Eval {
                 out.extend(b.clone());
                 Ok(Val::List(out))
             }
-            B::MapEmpty => Ok(Val::Map(Map::new())),
+            B::ListHead => {
+                let Some(Val::List(items)) = args.first() else {
+                    return Err(Fault::Internal("list_head expects List".into()));
+                };
+                Ok(match items.first() {
+                    Some(first) => Val::some(first.clone()),
+                    None => Val::none(),
+                })
+            }
+            B::ListTail => {
+                let Some(Val::List(items)) = args.first() else {
+                    return Err(Fault::Internal("list_tail expects List".into()));
+                };
+                Ok(Val::List(if items.len() <= 1 {
+                    vec![]
+                } else {
+                    items[1..].to_vec()
+                }))
+            }
+            B::ListReverse => {
+                let Some(Val::List(items)) = args.first() else {
+                    return Err(Fault::Internal("list_reverse expects List".into()));
+                };
+                let mut reversed = items.clone();
+                reversed.reverse();
+                Ok(Val::List(reversed))
+            }
+            B::ListSlice => {
+                let Some(Val::List(items)) = args.first() else {
+                    return Err(Fault::Internal("list_slice expects List".into()));
+                };
+                let lo = args[1]
+                    .as_int()?
+                    .to_str_radix(10)
+                    .parse::<usize>()
+                    .map_err(|_| Fault::Internal("invalid list slice bounds".into()))?;
+                let hi = args[2]
+                    .as_int()?
+                    .to_str_radix(10)
+                    .parse::<usize>()
+                    .map_err(|_| Fault::Internal("invalid list slice bounds".into()))?;
+                if lo > hi || hi > items.len() {
+                    return Err(Fault::Internal("list slice out of bounds".into()));
+                }
+                Ok(Val::List(items[lo..hi].to_vec()))
+            }
+            B::ListContains => {
+                let Some(Val::List(items)) = args.first() else {
+                    return Err(Fault::Internal("list_contains expects List".into()));
+                };
+                Ok(Val::Bool(items.contains(&args[1])))
+            }
+            B::ListIndexOf => {
+                let Some(Val::List(items)) = args.first() else {
+                    return Err(Fault::Internal("list_index_of expects List".into()));
+                };
+                let position = items
+                    .iter()
+                    .position(|item| item == &args[1])
+                    .map(|i| i as i64)
+                    .unwrap_or(-1);
+                Ok(Val::Int(N::from(position)))
+            }
+            B::ListInsert => {
+                let Some(Val::List(items)) = args.first() else {
+                    return Err(Fault::Internal("list_insert expects List".into()));
+                };
+                let index = match args[1].as_int()?.to_str_radix(10).parse::<usize>() {
+                    Ok(index) => index,
+                    Err(_) => return Ok(Val::none()),
+                };
+                if index > items.len() {
+                    return Ok(Val::none());
+                }
+                let mut out = items.clone();
+                out.insert(index, args[2].clone());
+                Ok(Val::some(Val::List(out)))
+            }
+            B::ListRemove => {
+                let Some(Val::List(items)) = args.first() else {
+                    return Err(Fault::Internal("list_remove expects List".into()));
+                };
+                let index = match args[1].as_int()?.to_str_radix(10).parse::<usize>() {
+                    Ok(index) => index,
+                    Err(_) => return Ok(Val::none()),
+                };
+                if index >= items.len() {
+                    return Ok(Val::none());
+                }
+                let mut out = items.clone();
+                out.remove(index);
+                Ok(Val::some(Val::List(out)))
+            }
+            B::ListSort => {
+                let Some(Val::List(items)) = args.first() else {
+                    return Err(Fault::Internal("list_sort expects List".into()));
+                };
+                let mut sorted = items.clone();
+                let mut fault = None;
+                sorted.sort_by(|a, b| match (a, b) {
+                    (Val::Int(x), Val::Int(y)) => x.cmp(y),
+                    (Val::Text(x), Val::Text(y)) => x.cmp(y),
+                    _ => {
+                        fault = Some(Fault::Internal(
+                            "list_sort expects Integer or Text elements".into(),
+                        ));
+                        std::cmp::Ordering::Equal
+                    }
+                });
+                if let Some(error) = fault {
+                    return Err(error);
+                }
+                Ok(Val::List(sorted))
+            }
+            B::ArrayToList => match args.first() {
+                Some(Val::Array(items)) => Ok(Val::List(items.borrow().clone())),
+                Some(Val::Slice(items)) => Ok(Val::List(items.clone())),
+                _ => Err(Fault::Internal("array_to_list expects Array or Slice".into())),
+            },
+            B::ListToArray => {
+                let Some(Val::List(items)) = args.first() else {
+                    return Err(Fault::Internal("list_to_array expects List".into()));
+                };
+                Ok(Val::Array(Rc::new(RefCell::new(items.clone()))))
+            }
+            B::MapEmpty => Ok(Val::Map(OrderedMap::new())),
             B::MapPut => {
                 let Val::Map(mut m) = args[0].clone() else {
                     return Err(Fault::Internal("map_put expects Map".into()));
                 };
-                let key = map_key(&args[1])?;
-                m.insert(key, args[2].clone());
+                m.insert(args[1].clone(), args[2].clone());
                 Ok(Val::Map(m))
             }
             B::MapGet => {
                 let Val::Map(m) = args[0].clone() else {
                     return Err(Fault::Internal("map_get expects Map".into()));
                 };
-                let key = map_key(&args[1])?;
-                Ok(match m.get(&key) {
+                Ok(match m.get(&args[1]) {
                     Some(v) => Val::some(v.clone()),
                     None => Val::none(),
                 })
@@ -955,13 +1146,37 @@ impl Eval {
                 let Val::Map(m) = args[0].clone() else {
                     return Err(Fault::Internal("map_contains expects Map".into()));
                 };
-                let key = map_key(&args[1])?;
-                Ok(Val::Bool(m.contains_key(&key)))
+                Ok(Val::Bool(m.contains_key(&args[1])))
             }
             B::MapSize => match &args[0] {
                 Val::Map(m) => Ok(Val::Int(N::from(m.len()))),
                 _ => Err(Fault::Internal("map_size expects Map".into())),
             },
+            B::MapRemove => {
+                let Val::Map(mut m) = args[0].clone() else {
+                    return Err(Fault::Internal("map_remove expects Map".into()));
+                };
+                m.remove(&args[1]);
+                Ok(Val::Map(m))
+            }
+            B::MapKeys => match &args[0] {
+                Val::Map(m) => Ok(Val::List(m.iter().map(|(k, _)| k.clone()).collect())),
+                _ => Err(Fault::Internal("map_keys expects Map".into())),
+            },
+            B::MapValues => match &args[0] {
+                Val::Map(m) => Ok(Val::List(m.iter().map(|(_, v)| v.clone()).collect())),
+                _ => Err(Fault::Internal("map_values expects Map".into())),
+            },
+            B::MapMerge => {
+                let (Val::Map(left), Val::Map(right)) = (&args[0], &args[1]) else {
+                    return Err(Fault::Internal("map_merge expects Maps".into()));
+                };
+                let mut merged = left.clone();
+                for (key, value) in right {
+                    merged.insert(key.clone(), value.clone());
+                }
+                Ok(Val::Map(merged))
+            }
             B::JsonParse => {
                 let text = args[0].as_text()?;
                 match Json::parse(text) {
@@ -1816,15 +2031,6 @@ fn merge_outer(outer: &mut Map<String, Val>, inner: &Map<String, Val>) {
     }
 }
 
-fn map_key(value: &Val) -> Result<MapKey, Fault> {
-    match value {
-        Val::Bool(b) => Ok(MapKey::Bool(*b)),
-        Val::Int(n) => Ok(MapKey::Int(n.clone())),
-        Val::Text(s) => Ok(MapKey::Text(s.clone())),
-        _ => Err(Fault::Internal("invalid Map key".into())),
-    }
-}
-
 fn int_i64(value: &Val) -> Result<i64, Fault> {
     value
         .as_int()?
@@ -1875,7 +2081,7 @@ fn decode_json_typed(
             let mut fields = Map::new();
             for (field, field_ty) in &decl.fields {
                 let raw = if let Some(map) = fields_json {
-                    match map.get(&MapKey::Text(field.clone())) {
+                    match map.get(&Val::Text(field.clone())) {
                         Some(v) => v,
                         None => {
                             return Err(Fault::Internal(format!(
@@ -1896,7 +2102,7 @@ fn decode_json_typed(
             if let Some(("Object", [Val::Map(map)])) = json {
                 if map.len() == 1 {
                     let (key, payload) = map.iter().next().expect("one variant");
-                    let MapKey::Text(variant) = key else {
+                    let Val::Text(variant) = key else {
                         return Err(Fault::Internal("enum variant name must be Text".into()));
                     };
                     let values = match payload {
@@ -1927,7 +2133,7 @@ fn decode_json_typed(
         Ty::Result(ok, err) => match json {
             Some(("Object", [Val::Map(map)])) if map.len() == 1 => {
                 let (key, payload) = map.iter().next().expect("one result variant");
-                let MapKey::Text(variant) = key else {
+                let Val::Text(variant) = key else {
                     return Err(Fault::Internal("Result variant must be Text".into()));
                 };
                 match variant.as_str() {
@@ -2006,7 +2212,7 @@ fn decode_json_untyped(value: &Val) -> Val {
             },
             "Object" => match payload.first() {
                 Some(Val::Map(map)) => Val::Map(map.clone()),
-                _ => Val::Map(Map::new()),
+                _ => Val::Map(OrderedMap::new()),
             },
             _ => value.clone(),
         },
@@ -2041,14 +2247,7 @@ fn val_to_text(value: &Val) -> String {
         Val::Map(map) => {
             let parts: Vec<String> = map
                 .iter()
-                .map(|(k, v)| {
-                    let key = match k {
-                        MapKey::Bool(b) => b.to_string(),
-                        MapKey::Int(n) => n.to_string(),
-                        MapKey::Text(s) => s.clone(),
-                    };
-                    format!("{key}: {}", val_to_text(v))
-                })
+                .map(|(k, v)| format!("{}: {}", val_to_text(k), val_to_text(v)))
                 .collect();
             format!("{{{}}}", parts.join(", "))
         }
@@ -2089,9 +2288,9 @@ fn cache_json_to_val(json: &Json) -> Result<Val, String> {
             )],
         )),
         Json::Object(fields) => {
-            let mut map = Map::new();
+            let mut map = OrderedMap::new();
             for (key, value) in fields {
-                map.insert(MapKey::Text(key.clone()), cache_json_to_val(value)?);
+                map.insert(Val::Text(key.clone()), cache_json_to_val(value)?);
             }
             Ok(Val::Enum(
                 "Json".into(),
@@ -2146,7 +2345,7 @@ fn val_to_cache_json(value: &Val) -> Result<Json, String> {
                 };
                 let mut fields = Map::new();
                 for (key, value) in map {
-                    let MapKey::Text(key) = key else {
+                    let Val::Text(key) = key else {
                         return Err("Json::Object key must be Text".into());
                     };
                     fields.insert(key.clone(), val_to_cache_json(value)?);
@@ -2308,11 +2507,11 @@ impl InputGen {
             }
             Ty::Map(key, value) => {
                 let len = self.next_below(4) as usize;
-                let mut map = Map::new();
+                let mut map = OrderedMap::new();
                 for _ in 0..len {
                     let k = self.gen_value(key, eval, module)?;
                     let v = self.gen_value(value, eval, module)?;
-                    map.insert(map_key(&k)?, v);
+                    map.insert(k, v);
                 }
                 Ok(Val::Map(map))
             }
@@ -2356,14 +2555,7 @@ fn val_to_generic_json(value: &Val) -> Json {
         Val::Array(items) => Json::Array(items.borrow().iter().map(val_to_generic_json).collect()),
         Val::Map(map) => Json::Array(
             map.iter()
-                .map(|(k, v)| {
-                    let key = match k {
-                        MapKey::Bool(b) => Json::String(b.to_string()),
-                        MapKey::Int(n) => Json::String(n.to_string()),
-                        MapKey::Text(s) => Json::String(s.clone()),
-                    };
-                    Json::Array(vec![key, val_to_generic_json(v)])
-                })
+                .map(|(k, v)| Json::Array(vec![val_to_generic_json(k), val_to_generic_json(v)]))
                 .collect(),
         ),
         Val::Handle(id) => Json::String(format!("<provider:{id}>")),
@@ -2490,7 +2682,7 @@ fn json_to_typed_input(
         },
         Ty::Map(_, _) => match json {
             Json::Array(pairs) => {
-                let mut map = Map::new();
+                let mut map = OrderedMap::new();
                 for pair in pairs {
                     let Json::Array(kv) = pair else {
                         return Err("Map input entry must be a [key, value] pair".into());
@@ -2499,10 +2691,7 @@ fn json_to_typed_input(
                         return Err("Map input entry must be a [key, value] pair".into());
                     }
                     let key = val_from_generic_json(&kv[0]);
-                    map.insert(
-                        map_key(&key).map_err(|e| e.message())?,
-                        val_from_generic_json(&kv[1]),
-                    );
+                    map.insert(key, val_from_generic_json(&kv[1]));
                 }
                 Ok(Val::Map(map))
             }
@@ -3091,7 +3280,7 @@ fn default_value(ty: &Ty) -> Val {
         Ty::Enum(name) => Val::Enum(name.clone(), "".into(), vec![]),
         Ty::Record(name) => Val::Record(name.clone(), Map::new()),
         Ty::List(_) | Ty::Slice(_) | Ty::Array(_) => Val::List(vec![]),
-        Ty::Map(_, _) => Val::Map(Map::new()),
+        Ty::Map(_, _) => Val::Map(OrderedMap::new()),
     }
 }
 
@@ -4896,6 +5085,6 @@ fn boundary_value(ty: &Ty, eval: &mut Eval) -> Option<Val> {
         Ty::List(_) => Some(Val::List(vec![])),
         Ty::Slice(_) => Some(Val::Slice(vec![])),
         Ty::Array(_) => Some(Val::Array(Rc::new(RefCell::new(vec![])))),
-        Ty::Map(_, _) => Some(Val::Map(Map::new())),
+        Ty::Map(_, _) => Some(Val::Map(OrderedMap::new())),
     }
 }

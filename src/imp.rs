@@ -163,6 +163,30 @@ struct TypeCtx<'a> {
     enums: &'a Map<String, EnumDecl>,
 }
 
+fn value_equality_supported(ty: &Ty, ctx: &TypeCtx) -> bool {
+    match ty {
+        Ty::Bool | Ty::Int(..) | Ty::Text => true,
+        Ty::Array(_) | Ty::Slice(_) => false,
+        Ty::Record(name) => ctx
+            .records
+            .get(name)
+            .is_some_and(|rec| rec.fields.iter().all(|(_, t)| value_equality_supported(t, ctx))),
+        Ty::Enum(name) => ctx.enums.get(name).is_some_and(|decl| {
+            decl.variants
+                .iter()
+                .all(|(_, payload)| payload.iter().all(|t| value_equality_supported(t, ctx)))
+        }),
+        Ty::Option(inner) => value_equality_supported(inner, ctx),
+        Ty::Result(ok, err) => {
+            value_equality_supported(ok, ctx) && value_equality_supported(err, ctx)
+        }
+        Ty::List(inner) => value_equality_supported(inner, ctx),
+        Ty::Map(key, value) => {
+            value_equality_supported(key, ctx) && value_equality_supported(value, ctx)
+        }
+    }
+}
+
 fn check_expr(
     x: &E,
     env: &Map<String, Ty>,
@@ -601,12 +625,132 @@ fn check_expr(
             }
             Ok(list_expected)
         }
+        _ if bfn == Some(registry::BuiltinFn::ListHead) => {
+            if x.1.len() != 1 {
+                return Err("list_head expects one argument".into());
+            }
+            match arg(0)? {
+                Ty::List(inner) => Ok(Ty::Option(inner)),
+                _ => Err("list_head expects a List".into()),
+            }
+        }
+        _ if matches!(
+            bfn,
+            Some(registry::BuiltinFn::ListTail | registry::BuiltinFn::ListReverse)
+        ) =>
+        {
+            if x.1.len() != 1 {
+                return Err(format!("{op} expects one argument").into());
+            }
+            match arg(0)? {
+                Ty::List(inner) => Ok(Ty::List(inner)),
+                _ => Err(format!("{op} expects a List").into()),
+            }
+        }
+        _ if bfn == Some(registry::BuiltinFn::ListSlice) => {
+            if x.1.len() != 3 {
+                return Err("list_slice expects list and two indices".into());
+            }
+            if !kind_compatible(&arg(1)?, &int_ty()) || !kind_compatible(&arg(2)?, &int_ty()) {
+                return Err("list_slice indices must be Integer".into());
+            }
+            match arg(0)? {
+                Ty::List(inner) => Ok(Ty::List(inner)),
+                _ => Err("list_slice expects a List".into()),
+            }
+        }
+        _ if matches!(
+            bfn,
+            Some(registry::BuiltinFn::ListContains | registry::BuiltinFn::ListIndexOf)
+        ) =>
+        {
+            if x.1.len() != 2 {
+                return Err(format!("{op} expects list and element").into());
+            }
+            let Ty::List(elem) = arg(0)? else {
+                return Err(format!("{op} expects a List").into());
+            };
+            if !value_equality_supported(&elem, ctx) {
+                return Err(format!("{op} does not support Array or Slice elements").into());
+            }
+            if !kind_compatible(&arg(1)?, &elem) {
+                return Err(format!("{op} element type mismatch").into());
+            }
+            if bfn == Some(registry::BuiltinFn::ListContains) {
+                Ok(Ty::Bool)
+            } else {
+                Ok(int_ty())
+            }
+        }
+        _ if bfn == Some(registry::BuiltinFn::ListInsert) => {
+            if x.1.len() != 3 {
+                return Err("list_insert expects list, index and element".into());
+            }
+            let Ty::List(elem) = arg(0)? else {
+                return Err("list_insert expects a List".into());
+            };
+            if !kind_compatible(&arg(1)?, &int_ty()) {
+                return Err("list_insert index must be Integer".into());
+            }
+            let item = check_arg(2, Some(&elem))?;
+            if !kind_compatible(&item, &elem) {
+                return Err("list_insert element type mismatch".into());
+            }
+            Ok(Ty::Option(Box::new(Ty::List(elem))))
+        }
+        _ if bfn == Some(registry::BuiltinFn::ListRemove) => {
+            if x.1.len() != 2 {
+                return Err("list_remove expects list and index".into());
+            }
+            let Ty::List(elem) = arg(0)? else {
+                return Err("list_remove expects a List".into());
+            };
+            if !kind_compatible(&arg(1)?, &int_ty()) {
+                return Err("list_remove index must be Integer".into());
+            }
+            Ok(Ty::Option(Box::new(Ty::List(elem))))
+        }
+        _ if bfn == Some(registry::BuiltinFn::ListSort) => {
+            if x.1.len() != 1 {
+                return Err("list_sort expects one argument".into());
+            }
+            let Ty::List(elem) = arg(0)? else {
+                return Err("list_sort expects a List".into());
+            };
+            if !matches!(*elem, Ty::Int(..) | Ty::Text) {
+                return Err("list_sort expects List<Integer> or List<Text>".into());
+            }
+            Ok(Ty::List(elem))
+        }
+        _ if bfn == Some(registry::BuiltinFn::ArrayToList) => {
+            if x.1.len() != 1 {
+                return Err("array_to_list expects one argument".into());
+            }
+            match arg(0)? {
+                Ty::Array(elem) | Ty::Slice(elem) => Ok(Ty::List(elem)),
+                _ => Err("array_to_list expects an Array or Slice".into()),
+            }
+        }
+        _ if bfn == Some(registry::BuiltinFn::ListToArray) => {
+            if x.1.len() != 1 {
+                return Err("list_to_array expects one argument".into());
+            }
+            match arg(0)? {
+                Ty::List(elem) => Ok(Ty::Array(elem)),
+                _ => Err("list_to_array expects a List".into()),
+            }
+        }
         _ if bfn == Some(registry::BuiltinFn::MapEmpty) => {
             if !x.1.is_empty() {
                 return Err("map_empty expects no arguments".into());
             }
             match expected {
-                Some(Ty::Map(key, value)) => Ok(Ty::Map(key.clone(), value.clone())),
+                Some(Ty::Map(key, value)) => {
+                    if !value_equality_supported(key, ctx) {
+                        return Err("Map key must support structural equality".into());
+                    }
+                    Ok(Ty::Map(key.clone(), value.clone()))
+                }
                 _ => Err("Map type annotation required for map_empty".into()),
             }
         }
@@ -624,6 +768,9 @@ fn check_expr(
             let Ty::Map(key_ty, value_ty) = &map_expected else {
                 unreachable!()
             };
+            if !value_equality_supported(key_ty, ctx) {
+                return Err("Map key must support structural equality".into());
+            }
             let m = check_arg(0, Some(&map_expected))?;
             let k = check_arg(1, Some(key_ty))?;
             let v = check_arg(2, Some(value_ty))?;
@@ -646,6 +793,9 @@ fn check_expr(
             let Ty::Map(key_ty, value_ty) = arg(0)? else {
                 return Err(format!("{op} expects a Map").into());
             };
+            if !value_equality_supported(&key_ty, ctx) {
+                return Err(format!("{op} key type must support structural equality").into());
+            }
             if !kind_compatible(&arg(1)?, &key_ty) {
                 return Err(format!("{op} key type mismatch").into());
             }
@@ -663,6 +813,66 @@ fn check_expr(
                 return Err("map_size expects a Map".into());
             }
             Ok(int_ty())
+        }
+        _ if bfn == Some(registry::BuiltinFn::MapRemove) => {
+            if x.1.len() != 2 {
+                return Err("map_remove expects map and key".into());
+            }
+            let Ty::Map(key_ty, value_ty) = arg(0)? else {
+                return Err("map_remove expects a Map".into());
+            };
+            if !value_equality_supported(&key_ty, ctx) {
+                return Err("map_remove key type must support structural equality".into());
+            }
+            if !kind_compatible(&arg(1)?, &key_ty) {
+                return Err("map_remove key type mismatch".into());
+            }
+            Ok(Ty::Map(key_ty, value_ty))
+        }
+        _ if matches!(
+            bfn,
+            Some(registry::BuiltinFn::MapKeys | registry::BuiltinFn::MapValues)
+        ) =>
+        {
+            if x.1.len() != 1 {
+                return Err(format!("{op} expects one argument").into());
+            }
+            let Ty::Map(key_ty, value_ty) = arg(0)? else {
+                return Err(format!("{op} expects a Map").into());
+            };
+            if bfn == Some(registry::BuiltinFn::MapKeys) {
+                Ok(Ty::List(key_ty))
+            } else {
+                Ok(Ty::List(value_ty))
+            }
+        }
+        _ if bfn == Some(registry::BuiltinFn::MapMerge) => {
+            if x.1.len() != 2 {
+                return Err("map_merge expects two maps".into());
+            }
+            let expected_map = match expected {
+                Some(t @ Ty::Map(..)) => t.clone(),
+                _ => match arg(0)? {
+                    t @ Ty::Map(..) => t,
+                    _ => return Err("map_merge expects Maps".into()),
+                },
+            };
+            let Ty::Map(key_ty, value_ty) = &expected_map else {
+                unreachable!()
+            };
+            if !value_equality_supported(key_ty, ctx) {
+                return Err("map_merge key type must support structural equality".into());
+            }
+            let a = check_arg(0, Some(&expected_map))?;
+            let b = check_arg(1, Some(&expected_map))?;
+            if !kind_compatible(&a, &expected_map)
+                || !kind_compatible(&b, &expected_map)
+                || !kind_compatible(key_ty, key_ty)
+                || !kind_compatible(value_ty, value_ty)
+            {
+                return Err("map_merge type mismatch".into());
+            }
+            Ok(expected_map)
         }
         _ if bfn == Some(registry::BuiltinFn::JsonParse) => {
             if x.1.len() != 1 || arg(0)? != Ty::Text {
@@ -2654,10 +2864,57 @@ impl Vc<'_> {
                     Ok(Ty::List(Box::new(inner)))
                 }
                 B::ListPrepend => self.infer_ty(&x.1[1], state, bound, result),
-                B::ListAppend | B::MapPut => self.infer_ty(&x.1[0], state, bound, result),
+                B::ListAppend | B::MapPut | B::MapMerge => {
+                    self.infer_ty(&x.1[0], state, bound, result)
+                }
+                B::ListHead => match self.infer_ty(&x.1[0], state, bound, result)? {
+                    Ty::List(inner) => Ok(Ty::Option(inner)),
+                    _ => Err("list_head expects a List".into()),
+                },
+                B::ListTail | B::ListReverse | B::ListSlice | B::ListSort => {
+                    match self.infer_ty(&x.1[0], state, bound, result)? {
+                        Ty::List(_) => self.infer_ty(&x.1[0], state, bound, result),
+                        _ => Err(format!("{op} expects a List").into()),
+                    }
+                }
+                B::ListContains | B::ListIndexOf | B::ListRemove => match self
+                    .infer_ty(&x.1[0], state, bound, result)?
+                {
+                    Ty::List(elem) => {
+                        if bfn == B::ListContains {
+                            Ok(Ty::Bool)
+                        } else if bfn == B::ListIndexOf {
+                            Ok(int_ty())
+                        } else {
+                            Ok(Ty::Option(Box::new(Ty::List(elem))))
+                        }
+                    }
+                    _ => Err(format!("{op} expects a List").into()),
+                },
+                B::ListInsert => match self.infer_ty(&x.1[0], state, bound, result)? {
+                    Ty::List(elem) => Ok(Ty::Option(Box::new(Ty::List(elem)))),
+                    _ => Err("list_insert expects a List".into()),
+                },
+                B::ArrayToList => match self.infer_ty(&x.1[0], state, bound, result)? {
+                    Ty::Array(elem) | Ty::Slice(elem) => Ok(Ty::List(elem)),
+                    _ => Err("array_to_list expects an Array or Slice".into()),
+                },
+                B::ListToArray => match self.infer_ty(&x.1[0], state, bound, result)? {
+                    Ty::List(elem) => Ok(Ty::Array(elem)),
+                    _ => Err("list_to_array expects a List".into()),
+                },
                 B::MapGet => match self.infer_ty(&x.1[0], state, bound, result)? {
                     Ty::Map(_, value) => Ok(Ty::Option(value)),
                     _ => Err("map_get expects a Map".into()),
+                },
+                B::MapRemove => self.infer_ty(&x.1[0], state, bound, result),
+                B::MapKeys => match self.infer_ty(&x.1[0], state, bound, result)? {
+                    Ty::Map(key, _) => Ok(Ty::List(key)),
+                    _ => Err("map_keys expects a Map".into()),
+                },
+                B::MapValues => match self.infer_ty(&x.1[0], state, bound, result)? {
+                    Ty::Map(_, value) => Ok(Ty::List(value)),
+                    _ => Err("map_values expects a Map".into()),
                 },
                 B::JsonParse => Ok(Ty::Result(
                     Box::new(Ty::Enum("Json".into())),
@@ -3561,7 +3818,7 @@ impl Vc<'_> {
         result: Option<&SVal>,
         expected: Option<&Ty>,
     ) -> R<(String, String)> {
-        let (op, _) = split_node_id(x.0.as_str());
+        let (op, node_id) = split_node_id(x.0.as_str());
         if builtin_id(op) == Some(registry::BuiltinFn::TextIndexOf) {
             if x.1.len() != 2 {
                 return Err("text_index_of expects two arguments".into());
@@ -3658,6 +3915,166 @@ impl Vc<'_> {
                 and_s(da, db),
             ));
         }
+        if builtin_id(op) == Some(registry::BuiltinFn::ListHead) {
+            if x.1.len() != 1 {
+                return Err("list_head expects one argument".into());
+            }
+            let list_ty = self.infer_ty(&x.1[0], state, bound, result)?;
+            let Ty::List(elem) = &list_ty else {
+                return Err("list_head expects a List".into());
+            };
+            let (xs, dx) = self.encode_typed(&x.1[0], state, old, bound, result, Some(&list_ty))?;
+            return Ok((format!("({} {xs})", list_fn("head", elem)), dx));
+        }
+        if matches!(
+            builtin_id(op),
+            Some(registry::BuiltinFn::ListTail | registry::BuiltinFn::ListReverse)
+        ) {
+            if x.1.len() != 1 {
+                return Err(format!("{op} expects one argument").into());
+            }
+            let list_ty = self.infer_ty(&x.1[0], state, bound, result)?;
+            let Ty::List(elem) = &list_ty else {
+                return Err(format!("{op} expects a List").into());
+            };
+            let (xs, dx) = self.encode_typed(&x.1[0], state, old, bound, result, Some(&list_ty))?;
+            let prefix = if builtin_id(op) == Some(registry::BuiltinFn::ListTail) {
+                "tail"
+            } else {
+                "reverse"
+            };
+            return Ok((format!("({} {xs})", list_fn(prefix, elem)), dx));
+        }
+        if builtin_id(op) == Some(registry::BuiltinFn::ListSlice) {
+            if x.1.len() != 3 {
+                return Err("list_slice expects three arguments".into());
+            }
+            let list_ty = self.infer_ty(&x.1[0], state, bound, result)?;
+            let Ty::List(elem) = &list_ty else {
+                return Err("list_slice expects a List".into());
+            };
+            let (xs, dx) = self.encode_typed(&x.1[0], state, old, bound, result, Some(&list_ty))?;
+            let (lo, dlo) =
+                self.encode_typed(&x.1[1], state, old, bound, result, Some(&int_ty()))?;
+            let (hi, dhi) =
+                self.encode_typed(&x.1[2], state, old, bound, result, Some(&int_ty()))?;
+            let len = format!("({} {xs})", list_fn("len", elem));
+            let bounds = format!("(and (<= 0 {lo}) (<= {lo} {hi}) (<= {hi} {len}))");
+            if let Some(node_id) = node_id {
+                self.pending_sites.push(PendingSite {
+                    node_id,
+                    kind: ProofKind::SliceRange,
+                    condition: bounds.clone(),
+                });
+            }
+            let mut def = and_s(and_s(dx, dlo), dhi);
+            def = and_s(def, bounds);
+            return Ok((format!("({} {xs} {lo} {hi})", list_fn("slice", elem)), def));
+        }
+        if matches!(
+            builtin_id(op),
+            Some(registry::BuiltinFn::ListContains | registry::BuiltinFn::ListIndexOf)
+        ) {
+            if x.1.len() != 2 {
+                return Err(format!("{op} expects two arguments").into());
+            }
+            let list_ty = self.infer_ty(&x.1[0], state, bound, result)?;
+            let Ty::List(elem) = &list_ty else {
+                return Err(format!("{op} expects a List").into());
+            };
+            let (xs, dx) = self.encode_typed(&x.1[0], state, old, bound, result, Some(&list_ty))?;
+            let (item, di) = self.encode_typed(&x.1[1], state, old, bound, result, Some(elem))?;
+            let item_dom = self.domain(elem, &item)?;
+            let prefix = if builtin_id(op) == Some(registry::BuiltinFn::ListContains) {
+                "contains"
+            } else {
+                "index_of"
+            };
+            return Ok((
+                format!("({} {xs} {item})", list_fn(prefix, elem)),
+                and_s(and_s(dx, di), item_dom),
+            ));
+        }
+        if builtin_id(op) == Some(registry::BuiltinFn::ListInsert) {
+            if x.1.len() != 3 {
+                return Err("list_insert expects three arguments".into());
+            }
+            let list_ty = self.infer_ty(&x.1[0], state, bound, result)?;
+            let Ty::List(elem) = &list_ty else {
+                return Err("list_insert expects a List".into());
+            };
+            let (xs, dx) = self.encode_typed(&x.1[0], state, old, bound, result, Some(&list_ty))?;
+            let (idx, di) =
+                self.encode_typed(&x.1[1], state, old, bound, result, Some(&int_ty()))?;
+            let (item, ditem) =
+                self.encode_typed(&x.1[2], state, old, bound, result, Some(elem))?;
+            let item_dom = self.domain(elem, &item)?;
+            return Ok((
+                format!("({} {xs} {idx} {item})", list_fn("insert", elem)),
+                and_s(and_s(and_s(dx, di), ditem), item_dom),
+            ));
+        }
+        if builtin_id(op) == Some(registry::BuiltinFn::ListRemove) {
+            if x.1.len() != 2 {
+                return Err("list_remove expects two arguments".into());
+            }
+            let list_ty = self.infer_ty(&x.1[0], state, bound, result)?;
+            let Ty::List(elem) = &list_ty else {
+                return Err("list_remove expects a List".into());
+            };
+            let (xs, dx) = self.encode_typed(&x.1[0], state, old, bound, result, Some(&list_ty))?;
+            let (idx, di) =
+                self.encode_typed(&x.1[1], state, old, bound, result, Some(&int_ty()))?;
+            return Ok((
+                format!("({} {xs} {idx})", list_fn("remove", elem)),
+                and_s(dx, di),
+            ));
+        }
+        if builtin_id(op) == Some(registry::BuiltinFn::ListSort) {
+            if x.1.len() != 1 {
+                return Err("list_sort expects one argument".into());
+            }
+            let list_ty = self.infer_ty(&x.1[0], state, bound, result)?;
+            let Ty::List(elem) = &list_ty else {
+                return Err("list_sort expects a List".into());
+            };
+            if !matches!(**elem, Ty::Int(..) | Ty::Text) {
+                return Err("list_sort expects List<Integer> or List<Text>".into());
+            }
+            let (xs, dx) = self.encode_typed(&x.1[0], state, old, bound, result, Some(&list_ty))?;
+            return Ok((format!("({} {xs})", list_fn("sort", elem)), dx));
+        }
+        if builtin_id(op) == Some(registry::BuiltinFn::ArrayToList) {
+            if x.1.len() != 1 {
+                return Err("array_to_list expects one argument".into());
+            }
+            let arg_ty = self.infer_ty(&x.1[0], state, bound, result)?;
+            let (elem, arr) = match &arg_ty {
+                Ty::Array(elem) | Ty::Slice(elem) => {
+                    let (arr, da) = self.array_val(&x.1[0], state, old, bound)?;
+                    let key = arr_key(elem);
+                    let term = format!("(mkarr_{key} {} {})", arr.len, arr.elems);
+                    ((**elem).clone(), (term, da))
+                }
+                _ => return Err("array_to_list expects an Array or Slice".into()),
+            };
+            let (arr_term, da) = arr;
+            return Ok((
+                format!("({} {arr_term})", list_fn("from_arr", &elem)),
+                da,
+            ));
+        }
+        if builtin_id(op) == Some(registry::BuiltinFn::ListToArray) {
+            if x.1.len() != 1 {
+                return Err("list_to_array expects one argument".into());
+            }
+            let list_ty = self.infer_ty(&x.1[0], state, bound, result)?;
+            let Ty::List(elem) = &list_ty else {
+                return Err("list_to_array expects a List".into());
+            };
+            let (xs, dx) = self.encode_typed(&x.1[0], state, old, bound, result, Some(&list_ty))?;
+            return Ok((format!("({} {xs})", list_fn("to_arr", elem)), dx));
+        }
         if builtin_id(op) == Some(registry::BuiltinFn::MapEmpty) {
             let Some(Ty::Map(key, value)) = expected else {
                 return Err("Map type context required for map_empty".into());
@@ -3720,6 +4137,59 @@ impl Vc<'_> {
             return Ok((
                 format!("({} {m} {k})", map_fn(fn_prefix, key_ty, value_ty)),
                 and_s(and_s(dm, dk), kdom),
+            ));
+        }
+        if builtin_id(op) == Some(registry::BuiltinFn::MapRemove) {
+            if x.1.len() != 2 {
+                return Err("map_remove expects map and key".into());
+            }
+            let map_ty = self.infer_ty(&x.1[0], state, bound, result)?;
+            let Ty::Map(key_ty, value_ty) = &map_ty else {
+                return Err("map_remove expects a Map".into());
+            };
+            let (m, dm) = self.encode_typed(&x.1[0], state, old, bound, result, Some(&map_ty))?;
+            let (k, dk) = self.encode_typed(&x.1[1], state, old, bound, result, Some(key_ty))?;
+            let kdom = self.domain(key_ty, &k)?;
+            return Ok((
+                format!("({} {m} {k})", map_fn("remove", key_ty, value_ty)),
+                and_s(and_s(dm, dk), kdom),
+            ));
+        }
+        if matches!(
+            builtin_id(op),
+            Some(registry::BuiltinFn::MapKeys | registry::BuiltinFn::MapValues)
+        ) {
+            if x.1.len() != 1 {
+                return Err(format!("{op} expects one argument").into());
+            }
+            let map_ty = self.infer_ty(&x.1[0], state, bound, result)?;
+            let Ty::Map(key_ty, value_ty) = &map_ty else {
+                return Err(format!("{op} expects a Map").into());
+            };
+            let (m, dm) = self.encode_typed(&x.1[0], state, old, bound, result, Some(&map_ty))?;
+            let prefix = if builtin_id(op) == Some(registry::BuiltinFn::MapKeys) {
+                "keys"
+            } else {
+                "values"
+            };
+            return Ok((
+                format!("({} {m})", map_fn(prefix, key_ty, value_ty)),
+                dm,
+            ));
+        }
+        if builtin_id(op) == Some(registry::BuiltinFn::MapMerge) {
+            if x.1.len() != 2 {
+                return Err("map_merge expects two maps".into());
+            }
+            let map_ty = self.infer_ty(&x.1[0], state, bound, result)?;
+            let Ty::Map(key_ty, value_ty) = &map_ty else {
+                return Err("map_merge expects Maps".into());
+            };
+            let (a, da) = self.encode_typed(&x.1[0], state, old, bound, result, Some(&map_ty))?;
+            let (b, db) = self.encode_typed(&x.1[1], state, old, bound, result, Some(&map_ty))?;
+            return Ok((
+                format!("({} {a} {b})", map_fn("merge", key_ty, value_ty)),
+                and_s(da, db),
             ));
         }
         if builtin_id(op) == Some(registry::BuiltinFn::JsonParse) {
@@ -5364,7 +5834,14 @@ fn collect_all_types(
     Ok(())
 }
 
-fn emit_list_functions(elem: &Ty, out: &mut String, with_axioms: bool) -> R<()> {
+fn emit_list_functions(
+    elem: &Ty,
+    out: &mut String,
+    with_axioms: bool,
+    ext_ops: &BTreeSet<&'static str>,
+    with_arrays: bool,
+) -> R<()> {
+    let extended = !ext_ops.is_empty();
     let lsort = list_sort(elem);
     let esort = sort_of(elem)?;
     let len = list_fn("len", elem);
@@ -5373,6 +5850,28 @@ fn emit_list_functions(elem: &Ty, out: &mut String, with_axioms: bool) -> R<()> 
     let single = list_fn("singleton", elem);
     let prepend = list_fn("prepend", elem);
     let append = list_fn("append", elem);
+    let head = list_fn("head", elem);
+    let tail = list_fn("tail", elem);
+    let reverse = list_fn("reverse", elem);
+    let slice = list_fn("slice", elem);
+    let contains = list_fn("contains", elem);
+    let index_of = list_fn("index_of", elem);
+    let insert = list_fn("insert", elem);
+    let remove = list_fn("remove", elem);
+    let sort = list_fn("sort", elem);
+    let from_arr = list_fn("from_arr", elem);
+    let to_arr = list_fn("to_arr", elem);
+    let head_opt_sort = sort_of(&Ty::Option(Box::new(elem.clone())))?;
+    let head_none = opt_tag("none", elem);
+    let head_some = opt_tag("some", elem);
+    let list_ty = Ty::List(Box::new(elem.clone()));
+    let list_opt_sort = sort_of(&Ty::Option(Box::new(list_ty.clone())))?;
+    let list_none = opt_tag("none", &list_ty);
+    let list_some = opt_tag("some", &list_ty);
+    let list_some_sel = opt_sel("some", &list_ty);
+    let arr_sort = format!("Arr_{}", arr_key(elem));
+    let alen = format!("ax_alen_{}", arr_key(elem));
+    let adata = format!("ax_adata_{}", arr_key(elem));
     out.push_str(&format!("(declare-fun {len} ({lsort}) Int)\n"));
     out.push_str(&format!("(declare-fun {get} ({lsort} Int) {esort})\n"));
     out.push_str(&format!("(declare-fun {empty} () {lsort})\n"));
@@ -5383,6 +5882,39 @@ fn emit_list_functions(elem: &Ty, out: &mut String, with_axioms: bool) -> R<()> 
     out.push_str(&format!(
         "(declare-fun {append} ({lsort} {lsort}) {lsort})\n"
     ));
+    if extended {
+        out.push_str(&format!(
+            "(declare-fun {head} ({lsort}) {head_opt_sort})\n"
+        ));
+        out.push_str(&format!("(declare-fun {tail} ({lsort}) {lsort})\n"));
+        out.push_str(&format!("(declare-fun {reverse} ({lsort}) {lsort})\n"));
+        out.push_str(&format!(
+            "(declare-fun {slice} ({lsort} Int Int) {lsort})\n"
+        ));
+        out.push_str(&format!(
+            "(declare-fun {contains} ({lsort} {esort}) Bool)\n"
+        ));
+        out.push_str(&format!(
+            "(declare-fun {index_of} ({lsort} {esort}) Int)\n"
+        ));
+        out.push_str(&format!(
+            "(declare-fun {insert} ({lsort} Int {esort}) {list_opt_sort})\n"
+        ));
+        out.push_str(&format!(
+            "(declare-fun {remove} ({lsort} Int) {list_opt_sort})\n"
+        ));
+        if matches!(elem, Ty::Int(..) | Ty::Text) {
+            out.push_str(&format!("(declare-fun {sort} ({lsort}) {lsort})\n"));
+        }
+        if with_arrays {
+            out.push_str(&format!(
+                "(declare-fun {from_arr} ({arr_sort}) {lsort})\n"
+            ));
+            out.push_str(&format!(
+                "(declare-fun {to_arr} ({lsort}) {arr_sort})\n"
+            ));
+        }
+    }
     if !with_axioms {
         return Ok(());
     }
@@ -5414,10 +5946,128 @@ fn emit_list_functions(elem: &Ty, out: &mut String, with_axioms: bool) -> R<()> 
     out.push_str(&format!(
         "(assert (forall ((a {lsort}) (b {lsort}) (i Int)) (=> (and (>= i ({len} a)) (< i (+ ({len} a) ({len} b)))) (= ({get} ({append} a b) i) ({get} b (- i ({len} a)))))))\n"
     ));
+    if !extended {
+        return Ok(());
+    }
+    if ext_ops.contains("head") {
+        out.push_str(&format!(
+            "(assert (forall ((l {lsort})) (= ({head} l) (ite (= ({len} l) 0) {head_none} ({head_some} ({get} l 0))))))\n"
+        ));
+    }
+    if ext_ops.contains("tail") {
+        out.push_str(&format!(
+            "(assert (forall ((l {lsort})) (= ({len} ({tail} l)) (ite (= ({len} l) 0) 0 (- ({len} l) 1)))))\n"
+        ));
+        out.push_str(&format!(
+            "(assert (forall ((l {lsort}) (i Int)) (=> (and (>= i 0) (< i ({len} ({tail} l)))) (= ({get} ({tail} l) i) ({get} l (+ i 1))))))\n"
+        ));
+    }
+    if ext_ops.contains("reverse") {
+        out.push_str(&format!(
+            "(assert (forall ((l {lsort})) (= ({len} ({reverse} l)) ({len} l))))\n"
+        ));
+        out.push_str(&format!(
+            "(assert (forall ((l {lsort}) (i Int)) (=> (and (>= i 0) (< i ({len} l))) (= ({get} ({reverse} l) i) ({get} l (- ({len} l) (+ i 1)))))))\n"
+        ));
+    }
+    if ext_ops.contains("slice") {
+        out.push_str(&format!(
+            "(assert (forall ((l {lsort}) (lo Int) (hi Int)) (=> (and (<= 0 lo) (<= lo hi) (<= hi ({len} l))) (= ({len} ({slice} l lo hi)) (- hi lo)))))\n"
+        ));
+        out.push_str(&format!(
+            "(assert (forall ((l {lsort}) (lo Int) (hi Int) (i Int)) (=> (and (<= 0 lo) (<= lo hi) (<= hi ({len} l)) (<= 0 i) (< i (- hi lo))) (= ({get} ({slice} l lo hi) i) ({get} l (+ lo i))))))\n"
+        ));
+    }
+    if ext_ops.contains("contains") {
+        out.push_str(&format!(
+            "(assert (forall ((l {lsort}) (x {esort})) (= ({contains} l x) (>= ({index_of} l x) 0))))\n"
+        ));
+    }
+    if ext_ops.contains("contains") || ext_ops.contains("index_of") {
+        out.push_str(&format!(
+            "(assert (forall ((l {lsort}) (x {esort})) (and (>= ({index_of} l x) -1) (<= ({index_of} l x) ({len} l)))))\n"
+        ));
+        out.push_str(&format!(
+            "(assert (forall ((l {lsort}) (x {esort})) (=> (>= ({index_of} l x) 0) (and (< ({index_of} l x) ({len} l)) (= ({get} l ({index_of} l x)) x)))))\n"
+        ));
+        out.push_str(&format!(
+            "(assert (forall ((l {lsort}) (x {esort}) (j Int)) (=> (and (>= j 0) (< j ({index_of} l x))) (not (= ({get} l j) x)))))\n"
+        ));
+        out.push_str(&format!(
+            "(assert (forall ((l {lsort}) (x {esort})) (=> (= ({index_of} l x) -1) (forall ((j Int)) (=> (and (>= j 0) (< j ({len} l))) (not (= ({get} l j) x)))))))\n"
+        ));
+    }
+    if ext_ops.contains("insert") {
+        out.push_str(&format!(
+            "(assert (forall ((l {lsort}) (i Int) (x {esort})) (=> (and (<= 0 i) (<= i ({len} l))) ((_ is {list_some}) ({insert} l i x)))))\n"
+        ));
+        out.push_str(&format!(
+            "(assert (forall ((l {lsort}) (i Int) (x {esort})) (=> (and (<= 0 i) (<= i ({len} l))) (= ({len} ({list_some_sel} ({insert} l i x))) (+ ({len} l) 1)))))\n"
+        ));
+        out.push_str(&format!(
+            "(assert (forall ((l {lsort}) (i Int) (x {esort}) (j Int)) (=> (and (<= 0 i) (<= i ({len} l)) (<= 0 j) (< j (+ ({len} l) 1))) (= ({get} ({list_some_sel} ({insert} l i x)) j) (ite (< j i) ({get} l j) (ite (= j i) x ({get} l (- j 1))))))))\n"
+        ));
+        out.push_str(&format!(
+            "(assert (forall ((l {lsort}) (i Int) (x {esort})) (=> (not (and (<= 0 i) (<= i ({len} l)))) (= ({insert} l i x) {list_none}))))\n"
+        ));
+    }
+    if ext_ops.contains("remove") {
+        out.push_str(&format!(
+            "(assert (forall ((l {lsort}) (i Int)) (=> (and (<= 0 i) (< i ({len} l))) ((_ is {list_some}) ({remove} l i)))))\n"
+        ));
+        out.push_str(&format!(
+            "(assert (forall ((l {lsort}) (i Int)) (=> (and (<= 0 i) (< i ({len} l))) (= ({len} ({list_some_sel} ({remove} l i))) (- ({len} l) 1)))))\n"
+        ));
+        out.push_str(&format!(
+            "(assert (forall ((l {lsort}) (i Int) (j Int)) (=> (and (<= 0 i) (< i ({len} l)) (<= 0 j) (< j (- ({len} l) 1))) (= ({get} ({list_some_sel} ({remove} l i)) j) (ite (< j i) ({get} l j) ({get} l (+ j 1)))))))\n"
+        ));
+        out.push_str(&format!(
+            "(assert (forall ((l {lsort}) (i Int)) (=> (not (and (<= 0 i) (< i ({len} l)))) (= ({remove} l i) {list_none}))))\n"
+        ));
+    }
+    if ext_ops.contains("sort") && matches!(elem, Ty::Int(..) | Ty::Text) {
+        let le = if matches!(elem, Ty::Text) {
+            "str.<="
+        } else {
+            "<="
+        };
+        out.push_str(&format!(
+            "(assert (forall ((l {lsort})) (= ({len} ({sort} l)) ({len} l))))\n"
+        ));
+        out.push_str(&format!(
+            "(assert (forall ((l {lsort}) (i Int) (j Int)) (=> (and (<= 0 i) (< i j) (< j ({len} l))) ({le} ({get} ({sort} l) i) ({get} ({sort} l) j)))))\n"
+        ));
+        out.push_str(&format!(
+            "(assert (forall ((l {lsort}) (x {esort})) (= ({contains} ({sort} l) x) ({contains} l x))))\n"
+        ));
+    }
+    if with_arrays && ext_ops.contains("from_arr") {
+        out.push_str(&format!(
+            "(assert (forall ((a {arr_sort})) (= ({len} ({from_arr} a)) ({alen} a))))\n"
+        ));
+        out.push_str(&format!(
+            "(assert (forall ((a {arr_sort}) (i Int)) (=> (and (<= 0 i) (< i ({alen} a))) (= ({get} ({from_arr} a) i) (select ({adata} a) i)))))\n"
+        ));
+    }
+    if with_arrays && ext_ops.contains("to_arr") {
+        out.push_str(&format!(
+            "(assert (forall ((l {lsort})) (= ({alen} ({to_arr} l)) ({len} l))))\n"
+        ));
+        out.push_str(&format!(
+            "(assert (forall ((l {lsort}) (i Int)) (=> (and (<= 0 i) (< i ({len} l))) (= (select ({adata} ({to_arr} l)) i) ({get} l i)))))\n"
+        ));
+    }
     Ok(())
 }
 
-fn emit_map_functions(key: &Ty, value: &Ty, out: &mut String, with_axioms: bool) -> R<()> {
+fn emit_map_functions(
+    key: &Ty,
+    value: &Ty,
+    out: &mut String,
+    with_axioms: bool,
+    ext_ops: &BTreeSet<&'static str>,
+) -> R<()> {
+    let extended = !ext_ops.is_empty();
     let msort = map_sort(key, value);
     let ksort = sort_of(key)?;
     let vsort = sort_of(value)?;
@@ -5429,6 +6079,17 @@ fn emit_map_functions(key: &Ty, value: &Ty, out: &mut String, with_axioms: bool)
     let put = map_fn("put", key, value);
     let get = map_fn("get", key, value);
     let contains = map_fn("contains", key, value);
+    let remove = map_fn("remove", key, value);
+    let keys = map_fn("keys", key, value);
+    let values = map_fn("values", key, value);
+    let merge = map_fn("merge", key, value);
+    let key_list = list_sort(key);
+    let value_list = list_sort(value);
+    let key_len = list_fn("len", key);
+    let key_get = list_fn("get", key);
+    let key_contains = list_fn("contains", key);
+    let value_len = list_fn("len", value);
+    let value_get = list_fn("get", value);
     out.push_str(&format!("(declare-fun {empty} () {msort})\n"));
     out.push_str(&format!("(declare-fun {size} ({msort}) Int)\n"));
     out.push_str(&format!(
@@ -5440,6 +6101,18 @@ fn emit_map_functions(key: &Ty, value: &Ty, out: &mut String, with_axioms: bool)
     out.push_str(&format!(
         "(declare-fun {contains} ({msort} {ksort}) Bool)\n"
     ));
+    if extended {
+        out.push_str(&format!(
+            "(declare-fun {remove} ({msort} {ksort}) {msort})\n"
+        ));
+        out.push_str(&format!("(declare-fun {keys} ({msort}) {key_list})\n"));
+        out.push_str(&format!(
+            "(declare-fun {values} ({msort}) {value_list})\n"
+        ));
+        out.push_str(&format!(
+            "(declare-fun {merge} ({msort} {msort}) {msort})\n"
+        ));
+    }
     if !with_axioms {
         return Ok(());
     }
@@ -5468,6 +6141,50 @@ fn emit_map_functions(key: &Ty, value: &Ty, out: &mut String, with_axioms: bool)
     out.push_str(&format!(
         "(assert (forall ((m {msort}) (k {ksort}) (v {vsort})) (= ({size} ({put} m k v)) (ite ({contains} m k) ({size} m) (+ ({size} m) 1)))))\n"
     ));
+    if !extended {
+        return Ok(());
+    }
+    if ext_ops.contains("remove") {
+        out.push_str(&format!(
+            "(assert (forall ((m {msort}) (k1 {ksort}) (k2 {ksort})) (= ({contains} ({remove} m k1) k2) (and (not (= k1 k2)) ({contains} m k2)))))\n"
+        ));
+        out.push_str(&format!(
+            "(assert (forall ((m {msort}) (k1 {ksort}) (k2 {ksort})) (= ({get} ({remove} m k1) k2) (ite (= k1 k2) {none} ({get} m k2)))))\n"
+        ));
+        out.push_str(&format!(
+            "(assert (forall ((m {msort}) (k {ksort})) (= ({size} ({remove} m k)) (ite ({contains} m k) (- ({size} m) 1) ({size} m)))))\n"
+        ));
+    }
+    if ext_ops.contains("keys") || ext_ops.contains("values") {
+        out.push_str(&format!(
+            "(assert (forall ((m {msort})) (= ({key_len} ({keys} m)) ({size} m))))\n"
+        ));
+        out.push_str(&format!(
+            "(assert (forall ((m {msort}) (i Int)) (=> (and (<= 0 i) (< i ({size} m))) ({contains} m ({key_get} ({keys} m) i)))))\n"
+        ));
+        out.push_str(&format!(
+            "(assert (forall ((m {msort}) (k {ksort})) (= ({key_contains} ({keys} m) k) ({contains} m k))))\n"
+        ));
+    }
+    if ext_ops.contains("values") {
+        out.push_str(&format!(
+            "(assert (forall ((m {msort})) (= ({value_len} ({values} m)) ({size} m))))\n"
+        ));
+        out.push_str(&format!(
+            "(assert (forall ((m {msort}) (i Int)) (=> (and (<= 0 i) (< i ({size} m))) (= ({get} m ({key_get} ({keys} m) i)) ({some} ({value_get} ({values} m) i))))))\n"
+        ));
+    }
+    if ext_ops.contains("merge") {
+        out.push_str(&format!(
+            "(assert (forall ((a {msort}) (b {msort}) (k {ksort})) (= ({contains} ({merge} a b) k) (or ({contains} a k) ({contains} b k)))))\n"
+        ));
+        out.push_str(&format!(
+            "(assert (forall ((a {msort}) (b {msort}) (k {ksort})) (= ({get} ({merge} a b) k) (ite ({contains} b k) ({get} b k) ({get} a k)))))\n"
+        ));
+        out.push_str(&format!(
+            "(assert (forall ((a {msort}) (b {msort})) (and (>= ({size} ({merge} a b)) ({size} a)) (>= ({size} ({merge} a b)) ({size} b)) (<= ({size} ({merge} a b)) (+ ({size} a) ({size} b))))))\n"
+        ));
+    }
     Ok(())
 }
 
@@ -5654,6 +6371,8 @@ struct DataFeatures {
     map: bool,
     list_ops: bool,
     map_ops: bool,
+    list_ext: BTreeSet<&'static str>,
+    map_ext: BTreeSet<&'static str>,
     split_join: bool,
     text_find: bool,
 }
@@ -5681,6 +6400,36 @@ fn scan_feature_expr(x: &E, features: &mut DataFeatures) {
             features.list = true;
             features.list_ops = true;
         }
+        Some(
+            registry::BuiltinFn::ListHead
+            | registry::BuiltinFn::ListTail
+            | registry::BuiltinFn::ListReverse
+            | registry::BuiltinFn::ListSlice
+            | registry::BuiltinFn::ListContains
+            | registry::BuiltinFn::ListIndexOf
+            | registry::BuiltinFn::ListInsert
+            | registry::BuiltinFn::ListRemove
+            | registry::BuiltinFn::ListSort
+            | registry::BuiltinFn::ArrayToList
+            | registry::BuiltinFn::ListToArray,
+        ) => {
+            let name = match registry::builtin_fn_id(op.strip_prefix('@').unwrap_or(op)).unwrap() {
+                registry::BuiltinFn::ListHead => "head",
+                registry::BuiltinFn::ListTail => "tail",
+                registry::BuiltinFn::ListReverse => "reverse",
+                registry::BuiltinFn::ListSlice => "slice",
+                registry::BuiltinFn::ListContains => "contains",
+                registry::BuiltinFn::ListIndexOf => "index_of",
+                registry::BuiltinFn::ListInsert => "insert",
+                registry::BuiltinFn::ListRemove => "remove",
+                registry::BuiltinFn::ListSort => "sort",
+                registry::BuiltinFn::ArrayToList => "from_arr",
+                _ => "to_arr",
+            };
+            features.list = true;
+            features.list_ops = true;
+            features.list_ext.insert(name);
+        }
         Some(registry::BuiltinFn::MapEmpty) => features.map = true,
         Some(
             registry::BuiltinFn::MapPut
@@ -5690,6 +6439,23 @@ fn scan_feature_expr(x: &E, features: &mut DataFeatures) {
         ) => {
             features.map = true;
             features.map_ops = true;
+        }
+        Some(
+            registry::BuiltinFn::MapRemove
+            | registry::BuiltinFn::MapKeys
+            | registry::BuiltinFn::MapValues
+            | registry::BuiltinFn::MapMerge,
+        ) => {
+            let name = match registry::builtin_fn_id(op.strip_prefix('@').unwrap_or(op)).unwrap() {
+                registry::BuiltinFn::MapRemove => "remove",
+                registry::BuiltinFn::MapKeys => "keys",
+                registry::BuiltinFn::MapValues => "values",
+                _ => "merge",
+            };
+            features.map = true;
+            features.map_ops = true;
+            features.list_ops = true;
+            features.map_ext.insert(name);
         }
         Some(registry::BuiltinFn::Length) => features.list_ops = true,
         Some(registry::BuiltinFn::TextIndexOf) => features.text_find = true,
@@ -5862,7 +6628,9 @@ fn datatype_declarations(
         Ty::Result(Box::new(int_ty()), Box::new(Ty::Text)),
         Ty::Result(Box::new(Ty::Bool), Box::new(Ty::Text)),
     ];
-    if features.list || features.split_join {
+    let has_map_ext = !features.map_ext.is_empty();
+    let has_list_ext = !features.list_ext.is_empty();
+    if features.split_join || (features.list && !has_list_ext && !has_map_ext) {
         roots.push(Ty::List(Box::new(Ty::Text)));
     }
     if features.json {
@@ -5875,7 +6643,43 @@ fn datatype_declarations(
     for ty in &roots {
         collect_all_types(ty, records, enums, &mut seen, &mut types)?;
     }
+    if has_map_ext {
+        let mut extra = vec![];
+        for ty in &types {
+            if let Ty::Map(key, value) = ty {
+                extra.push(Ty::List(key.clone()));
+                extra.push(Ty::List(value.clone()));
+            }
+        }
+        for ty in &extra {
+            collect_all_types(ty, records, enums, &mut seen, &mut types)?;
+        }
+    }
+    if has_list_ext || has_map_ext {
+        let lists: Vec<Ty> = types
+            .iter()
+            .filter(|ty| matches!(ty, Ty::List(_)))
+            .cloned()
+            .collect();
+        let mut extra = vec![];
+        for ty in lists {
+            if let Ty::List(elem) = ty {
+                extra.push(Ty::Option(elem.clone()));
+                extra.push(Ty::Option(Box::new(Ty::List(elem))));
+            }
+        }
+        for ty in &extra {
+            collect_all_types(ty, records, enums, &mut seen, &mut types)?;
+        }
+    }
 
+    let array_elems: BTreeSet<String> = types
+        .iter()
+        .filter_map(|ty| match ty {
+            Ty::Array(elem) | Ty::Slice(elem) => Some(ty_key(elem)),
+            _ => None,
+        })
+        .collect();
     let mut sort_decls = BTreeSet::new();
     for ty in &types {
         match ty {
@@ -5884,6 +6688,10 @@ fn datatype_declarations(
             }
             Ty::Map(key, value) => {
                 sort_decls.insert(format!("(declare-sort {} 0)", map_sort(key, value)));
+                if has_map_ext {
+                    sort_decls.insert(format!("(declare-sort {} 0)", list_sort(key)));
+                    sort_decls.insert(format!("(declare-sort {} 0)", list_sort(value)));
+                }
             }
             _ => {}
         }
@@ -5908,15 +6716,50 @@ fn datatype_declarations(
     for ty in &types {
         emit_datatype(ty, records, enums, &mut emitted, &mut out)?;
     }
+    let list_axioms = features.list_ops || has_map_ext;
+    let mut map_list_ops = features.list_ext.clone();
+    if has_map_ext
+        && (features.map_ext.contains("keys") || features.map_ext.contains("values"))
+    {
+        map_list_ops.insert("contains");
+        map_list_ops.insert("index_of");
+    }
     let mut emitted_lists = BTreeSet::new();
     let mut emitted_maps = BTreeSet::new();
     for ty in &types {
         match ty {
             Ty::List(elem) if emitted_lists.insert(list_sort(elem)) => {
-                emit_list_functions(elem, &mut out, features.list_ops)?;
+                let with_arrays = array_elems.contains(&ty_key(elem));
+                emit_list_functions(
+                    elem,
+                    &mut out,
+                    list_axioms,
+                    &features.list_ext,
+                    with_arrays,
+                )?;
             }
             Ty::Map(key, value) if emitted_maps.insert(map_sort(key, value)) => {
-                emit_map_functions(key, value, &mut out, features.map_ops)?;
+                if has_map_ext {
+                    for part in [key.as_ref(), value.as_ref()] {
+                        if emitted_lists.insert(list_sort(part)) {
+                            let with_arrays = array_elems.contains(&ty_key(part));
+                            emit_list_functions(
+                                part,
+                                &mut out,
+                                true,
+                                &map_list_ops,
+                                with_arrays,
+                            )?;
+                        }
+                    }
+                }
+                emit_map_functions(
+                    key,
+                    value,
+                    &mut out,
+                    features.map_ops,
+                    &features.map_ext,
+                )?;
             }
             _ => {}
         }

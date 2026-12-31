@@ -205,8 +205,30 @@ fn builtin_group(b: &Builtin) -> &'static str {
         BuiltinKind::Special => "Специальные формы",
         BuiltinKind::Proc => "Прочее",
         BuiltinKind::Function => match b.name {
-            "list_empty" | "list_singleton" | "list_prepend" | "list_append" => "Списки",
-            "map_empty" | "map_put" | "map_get" | "map_contains" | "map_size" => "Отображения",
+            "list_empty"
+            | "list_singleton"
+            | "list_prepend"
+            | "list_append"
+            | "list_head"
+            | "list_tail"
+            | "list_reverse"
+            | "list_slice"
+            | "list_contains"
+            | "list_index_of"
+            | "list_insert"
+            | "list_remove"
+            | "list_sort"
+            | "array_to_list"
+            | "list_to_array" => "Списки",
+            "map_empty"
+            | "map_put"
+            | "map_get"
+            | "map_contains"
+            | "map_size"
+            | "map_remove"
+            | "map_keys"
+            | "map_values"
+            | "map_merge" => "Отображения",
             "json_parse" | "json_encode" => "JSON",
             "int_to_text" | "parse_int" | "parse_bool" => "Разбор и преобразование",
             _ => "Текст и срезы",
@@ -270,8 +292,8 @@ fn section_builtins() -> String {
 fn section_limits() -> String {
     String::from(
         "## 7. Подводные камни и границы доверия\n\n\
-- `json_parse`/`json_encode`, операции `Text`/`List`/`Map` и часть арифметики коллекций аксиоматизированы в SMT, а не доказаны из нативной реализации; конкретное поведение обеспечивает рантайм и тесты.\n\
-- JSON-числа в текущем срезе только целые; равенство и сравнение `List`/`Map`/`Json` не поддерживаются (используйте явные операции и `match`); ключи `Map` — только `Bool`/`Integer`/`Text`; вложенные шаблоны `match` не поддерживаются.\n\
+- `json_parse`/`json_encode`, операции `Text`/`List`/`Map` и часть арифметики коллекций аксиоматизированы в SMT, а не доказаны из нативной реализации; конкретное поведение обеспечивает рантайм и тесты. Расширенные операции `List`/`Map` и структурное равенство элементов/ключей в рантайме используют дескрипторы типов; SMT-модель задаёт их аксиомами (длины, индексы, вхождения, порядок `list_sort`, ключи/значения `Map`), поэтому `list_sort`, порядок обхода `Map` и сравнение составных ключей — граница доверия рантайма.\n\
+- JSON-числа в текущем срезе только целые; равенство и сравнение `List`/`Map`/`Json` не поддерживаются (используйте явные операции и `match`); ключи `Map` — `Bool`/`Integer`/`Text` или структурный тип без `Array`/`Slice` (записи, перечисления, `Option`/`Result`/`List`/`Map`), а элементы `list_contains`/`list_index_of` — тот же класс типов; `Array`/`Slice` ключами и элементами этих операций не служат; вложенные шаблоны `match` не поддерживаются. `list_slice` несёт обязательство `0 <= lo <= hi <= length(xs)`; `list_insert`/`list_remove` возвращают `None` вне диапазона, `list_sort` работает только для `List<Integer>`/`List<Text>`, порядок `map_keys`/`map_values` — порядок первого добавления ключа.\n\
 - `Text` и срезы: `length` и индексы считаются в символах Unicode; срез массива `slice` — неизменяемый снимок. Равенство `Array`/`Slice` не поддерживается.\n\
 - `parse_int`, `parse_bool`, `json_parse` и файловые/консольные операции — доверенная часть рантайма; ошибка ввода-вывода завершает программу кодом 4, ошибка разбора возвращает `Result::Err`.\n\
 - Монотонность `now_ms()` проверяется рантайм-тестами, а не отдельным SMT-доказательством; `random_bounded` воспроизводим через `AXIOM_RANDOM_SEED`.\n\

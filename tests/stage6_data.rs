@@ -556,8 +556,8 @@ fn type_errors_for_new_data_features() {
     let cases = [
         (
             "bad_map_key",
-            "entry fn bad(m: Map<List<Integer>, Integer>) -> Integer\n    ensure result == map_size(m)\n    body map_size(m)\n",
-            "Map key must be Bool, Integer or Text",
+            "entry fn bad(m: Map<Array<Integer>, Integer>) -> Integer\n    ensure result == map_size(m)\n    body map_size(m)\n",
+            "Map key must support structural equality",
         ),
         (
             "empty_list_context",

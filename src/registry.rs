@@ -57,11 +57,26 @@ pub(super) enum BuiltinFn {
     ListSingleton,
     ListPrepend,
     ListAppend,
+    ListHead,
+    ListTail,
+    ListReverse,
+    ListSlice,
+    ListContains,
+    ListIndexOf,
+    ListInsert,
+    ListRemove,
+    ListSort,
+    ArrayToList,
+    ListToArray,
     MapEmpty,
     MapPut,
     MapGet,
     MapContains,
     MapSize,
+    MapRemove,
+    MapKeys,
+    MapValues,
+    MapMerge,
     JsonParse,
     JsonEncode,
 }
@@ -321,12 +336,111 @@ pub(super) const BUILTINS: &[Builtin] = &[
         "6a.2",
     ),
     func(
+        BuiltinFn::ListHead,
+        "list_head",
+        "list_head(xs: List<T>) -> Option<T>",
+        &[],
+        "Первый элемент списка или None для пустого списка.",
+        "В SMT модель аксиоматизирована через list_get.",
+        "6a.2",
+    ),
+    func(
+        BuiltinFn::ListTail,
+        "list_tail",
+        "list_tail(xs: List<T>) -> List<T>",
+        &[],
+        "Список без первого элемента; для пустого списка — пустой список.",
+        "",
+        "6a.2",
+    ),
+    func(
+        BuiltinFn::ListReverse,
+        "list_reverse",
+        "list_reverse(xs: List<T>) -> List<T>",
+        &[],
+        "Список в обратном порядке.",
+        "",
+        "6a.2",
+    ),
+    func(
+        BuiltinFn::ListSlice,
+        "list_slice",
+        "list_slice(xs: List<T>, lo: Integer, hi: Integer) -> List<T>",
+        &[],
+        "Срез списка [lo, hi) с проверкой границ.",
+        "Обязательство 0 <= lo <= hi <= length(xs).",
+        "6a.2",
+    ),
+    func(
+        BuiltinFn::ListContains,
+        "list_contains",
+        "list_contains(xs: List<T>, x: T) -> Bool",
+        &[],
+        "Проверяет вхождение элемента по структурному равенству.",
+        "Элементы Array/Slice не поддерживаются.",
+        "6a.2",
+    ),
+    func(
+        BuiltinFn::ListIndexOf,
+        "list_index_of",
+        "list_index_of(xs: List<T>, x: T) -> Integer",
+        &[],
+        "Индекс первого вхождения элемента или -1.",
+        "Элементы Array/Slice не поддерживаются.",
+        "6a.2",
+    ),
+    func(
+        BuiltinFn::ListInsert,
+        "list_insert",
+        "list_insert(xs: List<T>, idx: Integer, x: T) -> Option<List<T>>",
+        &[],
+        "Вставляет элемент перед позицией idx; None, если idx вне 0..=length(xs).",
+        "",
+        "6a.2",
+    ),
+    func(
+        BuiltinFn::ListRemove,
+        "list_remove",
+        "list_remove(xs: List<T>, idx: Integer) -> Option<List<T>>",
+        &[],
+        "Удаляет элемент по индексу; None, если idx вне 0..length(xs).",
+        "",
+        "6a.2",
+    ),
+    func(
+        BuiltinFn::ListSort,
+        "list_sort",
+        "list_sort(xs: List<T>) -> List<T>",
+        &[],
+        "Стабильная сортировка списка по возрастанию.",
+        "Только List<Integer> или List<Text>.",
+        "6a.2",
+    ),
+    func(
+        BuiltinFn::ArrayToList,
+        "array_to_list",
+        "array_to_list(xs: Array<T>) -> List<T>",
+        &[],
+        "Неизменяемая копия массива или среза в виде списка.",
+        "Принимает Array<T> или Slice<T>.",
+        "6a.2",
+    ),
+    func(
+        BuiltinFn::ListToArray,
+        "list_to_array",
+        "list_to_array(xs: List<T>) -> Array<T>",
+        &[],
+        "Новый изменяемый массив с элементами списка.",
+        "",
+        "6a.2",
+    ),
+    func(
         BuiltinFn::MapEmpty,
         "map_empty",
         "map_empty() -> Map<K, V>",
         &[],
         "Пустое неизменяемое отображение; требует контекста типа Map<K, V>.",
-        "Ключи Map: Bool, Integer или Text.",
+        "Ключи Map: Bool, Integer, Text или структурный тип без Array/Slice.",
         "6a.2",
     ),
     func(
@@ -335,7 +449,7 @@ pub(super) const BUILTINS: &[Builtin] = &[
         "map_put(m: Map<K, V>, k: K, v: V) -> Map<K, V>",
         &[],
         "Возвращает отображение с заменённым или добавленным ключом.",
-        "Ключи Map: Bool, Integer или Text.",
+        "Порядок ключей — порядок первого добавления; замена значения порядок не меняет.",
         "6a.2",
     ),
     func(
@@ -363,6 +477,42 @@ pub(super) const BUILTINS: &[Builtin] = &[
         &["0 <= result"],
         "Число пар в отображении.",
         "",
+        "6a.2",
+    ),
+    func(
+        BuiltinFn::MapRemove,
+        "map_remove",
+        "map_remove(m: Map<K, V>, k: K) -> Map<K, V>",
+        &[],
+        "Отображение без ключа k.",
+        "",
+        "6a.2",
+    ),
+    func(
+        BuiltinFn::MapKeys,
+        "map_keys",
+        "map_keys(m: Map<K, V>) -> List<K>",
+        &["length(result) == map_size(m)"],
+        "Ключи отображения в детерминированном порядке вставки.",
+        "Порядок — порядок первого добавления ключа.",
+        "6a.2",
+    ),
+    func(
+        BuiltinFn::MapValues,
+        "map_values",
+        "map_values(m: Map<K, V>) -> List<V>",
+        &["length(result) == map_size(m)"],
+        "Значения отображения в порядке ключей.",
+        "",
+        "6a.2",
+    ),
+    func(
+        BuiltinFn::MapMerge,
+        "map_merge",
+        "map_merge(a: Map<K, V>, b: Map<K, V>) -> Map<K, V>",
+        &[],
+        "Объединение отображений: значения b заменяют значения a при совпадении ключей.",
+        "Новые ключи из b добавляются в конец в порядке b.",
         "6a.2",
     ),
     func(
@@ -1148,11 +1298,26 @@ pub(super) fn is_data_builtin_op(op: &str) -> bool {
                 | BuiltinFn::ListSingleton
                 | BuiltinFn::ListPrepend
                 | BuiltinFn::ListAppend
+                | BuiltinFn::ListHead
+                | BuiltinFn::ListTail
+                | BuiltinFn::ListReverse
+                | BuiltinFn::ListSlice
+                | BuiltinFn::ListContains
+                | BuiltinFn::ListIndexOf
+                | BuiltinFn::ListInsert
+                | BuiltinFn::ListRemove
+                | BuiltinFn::ListSort
+                | BuiltinFn::ArrayToList
+                | BuiltinFn::ListToArray
                 | BuiltinFn::MapEmpty
                 | BuiltinFn::MapPut
                 | BuiltinFn::MapGet
                 | BuiltinFn::MapContains
                 | BuiltinFn::MapSize
+                | BuiltinFn::MapRemove
+                | BuiltinFn::MapKeys
+                | BuiltinFn::MapValues
+                | BuiltinFn::MapMerge
                 | BuiltinFn::JsonParse
                 | BuiltinFn::JsonEncode
         )
@@ -1229,11 +1394,26 @@ mod tests {
             "list_singleton",
             "list_prepend",
             "list_append",
+            "list_head",
+            "list_tail",
+            "list_reverse",
+            "list_slice",
+            "list_contains",
+            "list_index_of",
+            "list_insert",
+            "list_remove",
+            "list_sort",
+            "array_to_list",
+            "list_to_array",
             "map_empty",
             "map_put",
             "map_get",
             "map_contains",
             "map_size",
+            "map_remove",
+            "map_keys",
+            "map_values",
+            "map_merge",
             "json_parse",
             "json_encode",
             "read_line",
@@ -1278,7 +1458,7 @@ mod tests {
                 assert!(proc_ids.insert(id), "duplicate proc id for {}", b.name);
             }
         }
-        assert_eq!(fn_ids.len(), 24);
+        assert_eq!(fn_ids.len(), 39);
         assert_eq!(proc_ids.len(), 15);
         assert_eq!(builtin_fn_id("length"), Some(BuiltinFn::Length));
         assert_eq!(builtin_proc_id("read_file"), Some(BuiltinProc::ReadFile));

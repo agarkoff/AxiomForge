@@ -98,11 +98,27 @@ struct Runtime {
     list_singleton: FuncId,
     list_prepend: FuncId,
     list_append: FuncId,
+    list_head: FuncId,
+    list_tail: FuncId,
+    list_reverse: FuncId,
+    list_slice: FuncId,
+    list_slice_unchecked: FuncId,
+    list_contains: FuncId,
+    list_index_of: FuncId,
+    list_insert: FuncId,
+    list_remove: FuncId,
+    list_sort: FuncId,
+    array_to_list: FuncId,
+    list_to_array: FuncId,
     map_empty: FuncId,
     map_put: FuncId,
     map_get: FuncId,
     map_contains: FuncId,
     map_size: FuncId,
+    map_remove: FuncId,
+    map_keys: FuncId,
+    map_values: FuncId,
+    map_merge: FuncId,
     json_parse: FuncId,
     json_encode: FuncId,
 }
@@ -133,7 +149,14 @@ fn declare_runtime(module: &mut ObjectModule) -> R<Runtime> {
         "axiom_make_ok",
         "axiom_make_err",
         "axiom_list_singleton",
+        "axiom_list_head",
+        "axiom_list_tail",
+        "axiom_list_reverse",
+        "axiom_array_to_list",
+        "axiom_list_to_array",
         "axiom_map_size",
+        "axiom_map_keys",
+        "axiom_map_values",
         "axiom_json_parse",
         "axiom_json_encode",
     ];
@@ -170,6 +193,8 @@ fn declare_runtime(module: &mut ObjectModule) -> R<Runtime> {
         "axiom_text_ends_with",
         "axiom_list_prepend",
         "axiom_list_append",
+        "axiom_list_remove",
+        "axiom_list_sort",
     ];
     let ternary = [
         "axiom_array_set",
@@ -177,9 +202,16 @@ fn declare_runtime(module: &mut ObjectModule) -> R<Runtime> {
         "axiom_array_slice_unchecked",
         "axiom_text_slice",
         "axiom_text_slice_unchecked",
+        "axiom_list_slice",
+        "axiom_list_slice_unchecked",
+        "axiom_list_contains",
+        "axiom_list_index_of",
+        "axiom_list_insert",
         "axiom_return_escape",
         "axiom_map_get",
         "axiom_map_contains",
+        "axiom_map_remove",
+        "axiom_map_merge",
     ];
     let quad = ["axiom_map_put", "axiom_scheduler_schedule"];
     let zeroarg = [
@@ -336,11 +368,27 @@ fn declare_runtime(module: &mut ObjectModule) -> R<Runtime> {
         list_singleton: ids["axiom_list_singleton"],
         list_prepend: ids["axiom_list_prepend"],
         list_append: ids["axiom_list_append"],
+        list_head: ids["axiom_list_head"],
+        list_tail: ids["axiom_list_tail"],
+        list_reverse: ids["axiom_list_reverse"],
+        list_slice: ids["axiom_list_slice"],
+        list_slice_unchecked: ids["axiom_list_slice_unchecked"],
+        list_contains: ids["axiom_list_contains"],
+        list_index_of: ids["axiom_list_index_of"],
+        list_insert: ids["axiom_list_insert"],
+        list_remove: ids["axiom_list_remove"],
+        list_sort: ids["axiom_list_sort"],
+        array_to_list: ids["axiom_array_to_list"],
+        list_to_array: ids["axiom_list_to_array"],
         map_empty: ids["axiom_map_empty"],
         map_put: ids["axiom_map_put"],
         map_get: ids["axiom_map_get"],
         map_contains: ids["axiom_map_contains"],
         map_size: ids["axiom_map_size"],
+        map_remove: ids["axiom_map_remove"],
+        map_keys: ids["axiom_map_keys"],
+        map_values: ids["axiom_map_values"],
+        map_merge: ids["axiom_map_merge"],
         json_parse: ids["axiom_json_parse"],
         json_encode: ids["axiom_json_encode"],
     })
@@ -349,15 +397,6 @@ fn declare_runtime(module: &mut ObjectModule) -> R<Runtime> {
 fn truthy(b: &mut FunctionBuilder, value: Value) -> Value {
     let zero = b.ins().iconst(I64, 0);
     b.ins().icmp(IntCC::NotEqual, value, zero)
-}
-
-fn key_kind(ty: &Ty) -> R<u64> {
-    match ty {
-        Ty::Bool => Ok(0),
-        Ty::Int(..) => Ok(1),
-        Ty::Text => Ok(2),
-        _ => Err("Map key must be Bool, Integer or Text".into()),
-    }
 }
 
 #[derive(Clone)]
@@ -375,63 +414,75 @@ struct DescDef {
 struct DescTable {
     by_key: Map<String, u32>,
     defs: Vec<DescDef>,
+    records: Map<String, Vec<(String, Ty)>>,
+    enums: Map<String, Vec<(String, Vec<Ty>)>>,
 }
 impl DescTable {
     fn build(module: &Module) -> R<Self> {
+        let records = all_records_map(module)
+            .into_iter()
+            .map(|(name, rec)| (name, rec.fields))
+            .collect();
+        let enums = builtin_enums_map(module)
+            .into_iter()
+            .map(|(name, decl)| (name, decl.variants))
+            .collect();
         let mut table = Self {
             by_key: Map::new(),
             defs: vec![],
+            records,
+            enums,
         };
         for rec in &module.records {
             for (_, ty) in &rec.fields {
-                table.intern(ty, module)?;
+                table.intern(ty)?;
             }
         }
         for decl in &module.enums {
             for (_, payload) in &decl.variants {
                 for ty in payload {
-                    table.intern(ty, module)?;
+                    table.intern(ty)?;
                 }
             }
         }
         for f in &module.funs {
             for (_, ty) in &f.args {
-                table.intern(ty, module)?;
+                table.intern(ty)?;
             }
-            table.intern(&f.out, module)?;
+            table.intern(&f.out)?;
         }
         for p in &module.procs {
             for (_, ty) in &p.args {
-                table.intern(ty, module)?;
+                table.intern(ty)?;
             }
             if let Some(ty) = &p.out {
-                table.intern(ty, module)?;
+                table.intern(ty)?;
             }
-            table.intern_stmts(&p.body, module)?;
+            table.intern_stmts(&p.body)?;
         }
         for service in &module.services {
-            table.intern(&service.key, module)?;
+            table.intern(&service.key)?;
             if let Some(f) = module.funs.iter().find(|f| f.name == service.handler) {
                 for (_, ty) in &f.args {
-                    table.intern(ty, module)?;
+                    table.intern(ty)?;
                 }
-                table.intern(&f.out, module)?;
+                table.intern(&f.out)?;
             } else if let Some(p) = module.procs.iter().find(|p| p.name == service.handler) {
                 for (_, ty) in &p.args {
-                    table.intern(ty, module)?;
+                    table.intern(ty)?;
                 }
                 if let Some(ty) = &p.out {
-                    table.intern(ty, module)?;
+                    table.intern(ty)?;
                 }
             }
         }
         Ok(table)
     }
-    fn intern_stmts(&mut self, stmts: &[Stmt], module: &Module) -> R<()> {
+    fn intern_stmts(&mut self, stmts: &[Stmt]) -> R<()> {
         for stmt in stmts {
             match stmt {
                 Stmt::Let { ty, .. } => {
-                    self.intern(ty, module)?;
+                    self.intern(ty)?;
                 }
                 Stmt::Call {
                     proc,
@@ -439,25 +490,25 @@ impl DescTable {
                     ..
                 } => {
                     let _ = proc;
-                    self.intern(ty, module)?;
+                    self.intern(ty)?;
                 }
                 Stmt::If {
                     then_body,
                     else_body,
                     ..
                 } => {
-                    self.intern_stmts(then_body, module)?;
-                    self.intern_stmts(else_body, module)?;
+                    self.intern_stmts(then_body)?;
+                    self.intern_stmts(else_body)?;
                 }
                 Stmt::While { body, .. } | Stmt::Block(body) => {
-                    self.intern_stmts(body, module)?;
+                    self.intern_stmts(body)?;
                 }
                 _ => {}
             }
         }
         Ok(())
     }
-    fn intern(&mut self, ty: &Ty, module: &Module) -> R<u32> {
+    fn intern(&mut self, ty: &Ty) -> R<u32> {
         let key = format!("{ty:?}");
         if let Some(id) = self.by_key.get(&key) {
             return Ok(*id);
@@ -513,7 +564,7 @@ impl DescTable {
                 lo: String::new(),
                 hi: String::new(),
                 kind: 3,
-                a: self.intern(elem, module)?,
+                a: self.intern(elem)?,
                 b: 0,
                 fields: vec![],
                 field_names: vec![],
@@ -521,12 +572,15 @@ impl DescTable {
                 variant_names: vec![],
             },
             Ty::Record(name) => {
-                let rec = find_record_decl(module, name)
+                let fields_spec = self
+                    .records
+                    .get(name)
+                    .cloned()
                     .ok_or_else(|| format!("codegen: unknown record {name}"))?;
                 let mut fields = vec![];
                 let mut field_names = vec![];
-                for (fname, fty) in &rec.fields {
-                    fields.push(self.intern(fty, module)?);
+                for (fname, fty) in &fields_spec {
+                    fields.push(self.intern(fty)?);
                     field_names.push(fname.clone());
                 }
                 DescDef {
@@ -542,14 +596,17 @@ impl DescTable {
                 }
             }
             Ty::Enum(name) => {
-                let decl = find_enum_decl(module, name)
+                let variants_spec = self
+                    .enums
+                    .get(name)
+                    .cloned()
                     .ok_or_else(|| format!("codegen: unknown enum {name}"))?;
                 let mut variants: Vec<Vec<u32>> = vec![];
                 let mut variant_names = vec![];
-                for (vname, payload) in &decl.variants {
+                for (vname, payload) in &variants_spec {
                     let mut ids = vec![];
                     for pty in payload {
-                        ids.push(self.intern(pty, module)?);
+                        ids.push(self.intern(pty)?);
                     }
                     variants.push(ids);
                     variant_names.push(vname.clone());
@@ -570,7 +627,7 @@ impl DescTable {
                 lo: String::new(),
                 hi: String::new(),
                 kind: 6,
-                a: self.intern(inner, module)?,
+                a: self.intern(inner)?,
                 b: 0,
                 fields: vec![],
                 field_names: vec![],
@@ -581,8 +638,8 @@ impl DescTable {
                 lo: String::new(),
                 hi: String::new(),
                 kind: 7,
-                a: self.intern(ok, module)?,
-                b: self.intern(err, module)?,
+                a: self.intern(ok)?,
+                b: self.intern(err)?,
                 fields: vec![],
                 field_names: vec![],
                 variants: vec![],
@@ -592,7 +649,7 @@ impl DescTable {
                 lo: String::new(),
                 hi: String::new(),
                 kind: 8,
-                a: self.intern(elem, module)?,
+                a: self.intern(elem)?,
                 b: 0,
                 fields: vec![],
                 field_names: vec![],
@@ -603,8 +660,8 @@ impl DescTable {
                 lo: String::new(),
                 hi: String::new(),
                 kind: 9,
-                a: self.intern(key, module)?,
-                b: self.intern(value, module)?,
+                a: self.intern(key)?,
+                b: self.intern(value)?,
                 fields: vec![],
                 field_names: vec![],
                 variants: vec![],
@@ -614,12 +671,8 @@ impl DescTable {
         self.defs[id as usize] = def;
         Ok(id)
     }
-    fn id(&self, ty: &Ty) -> R<u32> {
-        let key = format!("{ty:?}");
-        self.by_key
-            .get(&key)
-            .copied()
-            .ok_or_else(|| format!("codegen: missing type descriptor for {key}").into())
+    fn id(&mut self, ty: &Ty) -> R<u32> {
+        self.intern(ty)
     }
     fn source(&self) -> String {
         let mut out = String::from("const AXIOM_DESCS: &[AxiomDesc] = &[\n");
@@ -668,7 +721,7 @@ struct Layout {
     enum_variants: Map<String, Vec<(String, Vec<Ty>)>>,
     proc_modifies: Map<String, Vec<usize>>,
     extern_procs: Map<String, (Vec<Ty>, Option<Ty>)>,
-    descs: DescTable,
+    descs: RefCell<DescTable>,
 }
 
 fn build_layout(module: &Module) -> R<Layout> {
@@ -704,7 +757,7 @@ fn build_layout(module: &Module) -> R<Layout> {
             .collect::<Vec<_>>();
         proc_modifies.insert(p.name.clone(), indices);
     }
-    let descs = DescTable::build(module)?;
+    let descs = RefCell::new(DescTable::build(module)?);
     Ok(Layout {
         record_fields,
         enum_variants,
@@ -732,6 +785,14 @@ impl Cg<'_> {
         let fref = self.module.declare_func_in_func(id, b.func);
         let call = b.ins().call(fref, args);
         b.inst_results(call)[0]
+    }
+
+    fn type_desc(&self, ty: &Ty) -> R<u32> {
+        self.layout.descs.borrow_mut().id(ty)
+    }
+
+    fn key_desc(&self, ty: &Ty) -> R<u64> {
+        Ok(self.type_desc(ty)? as u64)
     }
 
     fn take_guard(&mut self, node: Option<u64>, kind: ProofKind) -> bool {
@@ -976,10 +1037,45 @@ impl Cg<'_> {
                 )),
                 B::ListSingleton => Ok(Ty::List(Box::new(self.expr_type(&x.1[0], types)?))),
                 B::ListPrepend => self.expr_type(&x.1[1], types),
-                B::ListAppend | B::MapPut => self.expr_type(&x.1[0], types),
+                B::ListAppend | B::MapPut | B::MapMerge | B::MapRemove => {
+                    self.expr_type(&x.1[0], types)
+                }
+                B::ListHead => match self.expr_type(&x.1[0], types)? {
+                    Ty::List(inner) => Ok(Ty::Option(inner)),
+                    _ => Err("codegen: list_head expects a List".into()),
+                },
+                B::ListTail | B::ListReverse | B::ListSlice | B::ListSort => {
+                    let list_ty = self.expr_type(&x.1[0], types)?;
+                    match list_ty {
+                        Ty::List(_) => Ok(list_ty),
+                        _ => Err(format!("codegen: {op} expects a List").into()),
+                    }
+                }
+                B::ListContains => Ok(Ty::Bool),
+                B::ListIndexOf => Ok(Ty::Int(None, None)),
+                B::ListInsert | B::ListRemove => match self.expr_type(&x.1[0], types)? {
+                    Ty::List(elem) => Ok(Ty::Option(Box::new(Ty::List(elem)))),
+                    _ => Err(format!("codegen: {op} expects a List").into()),
+                },
+                B::ArrayToList => match self.expr_type(&x.1[0], types)? {
+                    Ty::Array(elem) | Ty::Slice(elem) => Ok(Ty::List(elem)),
+                    _ => Err("codegen: array_to_list expects an Array or Slice".into()),
+                },
+                B::ListToArray => match self.expr_type(&x.1[0], types)? {
+                    Ty::List(elem) => Ok(Ty::Array(elem)),
+                    _ => Err("codegen: list_to_array expects a List".into()),
+                },
                 B::MapGet => match self.expr_type(&x.1[0], types)? {
                     Ty::Map(_, value) => Ok(Ty::Option(value)),
                     _ => Err("codegen: map_get expects a Map".into()),
+                },
+                B::MapKeys => match self.expr_type(&x.1[0], types)? {
+                    Ty::Map(key, _) => Ok(Ty::List(key)),
+                    _ => Err("codegen: map_keys expects a Map".into()),
+                },
+                B::MapValues => match self.expr_type(&x.1[0], types)? {
+                    Ty::Map(_, value) => Ok(Ty::List(value)),
+                    _ => Err("codegen: map_values expects a Map".into()),
                 },
                 B::ListEmpty | B::MapEmpty => {
                     Err("codegen: list_empty/map_empty requires type context".into())
@@ -1245,30 +1341,122 @@ impl Cg<'_> {
                     let xs = self.emit(b, &x.1[1], vals, types)?;
                     Ok(self.call_rt(b, self.rt.list_append, &[a, xs]))
                 }
+                B::ListHead | B::ListTail | B::ListReverse => {
+                    let xs = self.emit(b, &x.1[0], vals, types)?;
+                    let id = match bfn {
+                        B::ListHead => self.rt.list_head,
+                        B::ListTail => self.rt.list_tail,
+                        _ => self.rt.list_reverse,
+                    };
+                    Ok(self.call_rt(b, id, &[xs]))
+                }
+                B::ListSlice => {
+                    if x.1.len() != 3 {
+                        return Err("codegen: list_slice expects three arguments".into());
+                    }
+                    let xs = self.emit(b, &x.1[0], vals, types)?;
+                    let lo = self.emit(b, &x.1[1], vals, types)?;
+                    let hi = self.emit(b, &x.1[2], vals, types)?;
+                    let elided = self.take_guard(node_id, ProofKind::SliceRange);
+                    let id = if elided {
+                        self.rt.list_slice_unchecked
+                    } else {
+                        self.rt.list_slice
+                    };
+                    Ok(self.call_rt(b, id, &[xs, lo, hi]))
+                }
+                B::ListContains | B::ListIndexOf => {
+                    let xs = self.emit(b, &x.1[0], vals, types)?;
+                    let item = self.emit(b, &x.1[1], vals, types)?;
+                    let elem_ty = match self.expr_type(&x.1[0], types)? {
+                        Ty::List(elem) => *elem,
+                        _ => return Err("codegen: list lookup expects a List".into()),
+                    };
+                    let desc = self.type_desc(&elem_ty)?;
+                    let desc_val = b.ins().iconst(I64, desc as i64);
+                    let id = if bfn == B::ListContains {
+                        self.rt.list_contains
+                    } else {
+                        self.rt.list_index_of
+                    };
+                    Ok(self.call_rt(b, id, &[xs, item, desc_val]))
+                }
+                B::ListInsert => {
+                    let xs = self.emit(b, &x.1[0], vals, types)?;
+                    let idx = self.emit(b, &x.1[1], vals, types)?;
+                    let item = self.emit(b, &x.1[2], vals, types)?;
+                    Ok(self.call_rt(b, self.rt.list_insert, &[xs, idx, item]))
+                }
+                B::ListRemove => {
+                    let xs = self.emit(b, &x.1[0], vals, types)?;
+                    let idx = self.emit(b, &x.1[1], vals, types)?;
+                    Ok(self.call_rt(b, self.rt.list_remove, &[xs, idx]))
+                }
+                B::ListSort => {
+                    let xs = self.emit(b, &x.1[0], vals, types)?;
+                    let elem_ty = match self.expr_type(&x.1[0], types)? {
+                        Ty::List(elem) => *elem,
+                        _ => return Err("codegen: list_sort expects a List".into()),
+                    };
+                    let desc = self.type_desc(&elem_ty)?;
+                    let desc_val = b.ins().iconst(I64, desc as i64);
+                    Ok(self.call_rt(b, self.rt.list_sort, &[xs, desc_val]))
+                }
+                B::ArrayToList | B::ListToArray => {
+                    let xs = self.emit(b, &x.1[0], vals, types)?;
+                    let id = if bfn == B::ArrayToList {
+                        self.rt.array_to_list
+                    } else {
+                        self.rt.list_to_array
+                    };
+                    Ok(self.call_rt(b, id, &[xs]))
+                }
                 B::MapEmpty => Ok(self.call_rt(b, self.rt.map_empty, &[])),
                 B::MapPut => {
                     let m = self.emit(b, &x.1[0], vals, types)?;
                     let k = self.emit(b, &x.1[1], vals, types)?;
                     let v = self.emit(b, &x.1[2], vals, types)?;
-                    let kind = key_kind(&self.expr_type(&x.1[1], types)?)?;
-                    let kind = b.ins().iconst(I64, kind as i64);
-                    Ok(self.call_rt(b, self.rt.map_put, &[m, k, v, kind]))
+                    let key_ty = self.expr_type(&x.1[1], types)?;
+                    let desc = self.key_desc(&key_ty)?;
+                    let desc_val = b.ins().iconst(I64, desc as i64);
+                    Ok(self.call_rt(b, self.rt.map_put, &[m, k, v, desc_val]))
                 }
-                B::MapGet | B::MapContains => {
+                B::MapGet | B::MapContains | B::MapRemove => {
                     let m = self.emit(b, &x.1[0], vals, types)?;
                     let k = self.emit(b, &x.1[1], vals, types)?;
-                    let kind = key_kind(&self.expr_type(&x.1[1], types)?)?;
-                    let kind = b.ins().iconst(I64, kind as i64);
-                    let id = if bfn == B::MapGet {
-                        self.rt.map_get
-                    } else {
-                        self.rt.map_contains
+                    let key_ty = self.expr_type(&x.1[1], types)?;
+                    let desc = self.key_desc(&key_ty)?;
+                    let desc_val = b.ins().iconst(I64, desc as i64);
+                    let id = match bfn {
+                        B::MapGet => self.rt.map_get,
+                        B::MapContains => self.rt.map_contains,
+                        _ => self.rt.map_remove,
                     };
-                    Ok(self.call_rt(b, id, &[m, k, kind]))
+                    Ok(self.call_rt(b, id, &[m, k, desc_val]))
                 }
                 B::MapSize => {
                     let m = self.emit(b, &x.1[0], vals, types)?;
                     Ok(self.call_rt(b, self.rt.map_size, &[m]))
+                }
+                B::MapKeys | B::MapValues => {
+                    let m = self.emit(b, &x.1[0], vals, types)?;
+                    let id = if bfn == B::MapKeys {
+                        self.rt.map_keys
+                    } else {
+                        self.rt.map_values
+                    };
+                    Ok(self.call_rt(b, id, &[m]))
+                }
+                B::MapMerge => {
+                    let a = self.emit(b, &x.1[0], vals, types)?;
+                    let c = self.emit(b, &x.1[1], vals, types)?;
+                    let key_ty = match self.expr_type(&x.1[0], types)? {
+                        Ty::Map(key, _) => *key,
+                        _ => return Err("codegen: map_merge expects Maps".into()),
+                    };
+                    let desc = self.key_desc(&key_ty)?;
+                    let desc_val = b.ins().iconst(I64, desc as i64);
+                    Ok(self.call_rt(b, self.rt.map_merge, &[a, c, desc_val]))
                 }
                 B::JsonParse => {
                     let a = self.emit(b, &x.1[0], vals, types)?;
@@ -1988,7 +2176,7 @@ fn emit_copy_cycle(
             continue;
         };
         let old = b.use_var(*var);
-        let desc = cg.layout.descs.id(ty)?;
+        let desc = cg.type_desc(ty)?;
         let desc_val = b.ins().iconst(I64, desc as i64);
         let copy = cg.call_rt(b, cg.rt.deep_copy, &[desc_val, old]);
         b.def_var(*var, copy);
@@ -1998,7 +2186,7 @@ fn emit_copy_cycle(
             continue;
         };
         let ptr = b.use_var(*var);
-        let desc = cg.layout.descs.id(elem_ty)?;
+        let desc = cg.type_desc(elem_ty)?;
         let desc_val = b.ins().iconst(I64, desc as i64);
         let _ = cg.call_rt(b, cg.rt.array_relocate, &[ptr, desc_val]);
     }
@@ -2256,10 +2444,10 @@ fn emit_proc_stmts(
                     }
                     let mut desc_ids = vec![];
                     for ty in &arg_types {
-                        desc_ids.push(cg.layout.descs.id(ty)? as i64);
+                        desc_ids.push(cg.type_desc(ty)? as i64);
                     }
                     let res_desc = match &out_ty {
-                        Some(ty) => cg.layout.descs.id(ty)? as i64,
+                        Some(ty) => cg.type_desc(ty)? as i64,
                         None => 0,
                     };
                     let lit_id =
@@ -2400,7 +2588,11 @@ fn define_proc_function(
             vars.insert(name.clone(), var);
             types.insert(name.clone(), ty.clone());
         }
-        let ret_desc = p.out.as_ref().map(|ty| layout.descs.id(ty)).transpose()?;
+        let ret_desc = p
+            .out
+            .as_ref()
+            .map(|ty| layout.descs.borrow_mut().id(ty))
+            .transpose()?;
         let terminated = {
             let mut cg = Cg {
                 module,
@@ -2822,7 +3014,7 @@ struct ServiceMeta {
     effects_field: usize,
 }
 
-fn service_meta(module: &Module, service: &ServiceDecl, descs: &DescTable) -> R<ServiceMeta> {
+fn service_meta(module: &Module, service: &ServiceDecl, descs: &RefCell<DescTable>) -> R<ServiceMeta> {
     let handler = if let Some(f) = module.funs.iter().find(|f| f.name == service.handler) {
         EntryTarget::Fun(f)
     } else if let Some(p) = module.procs.iter().find(|p| p.name == service.handler) {
@@ -2864,15 +3056,23 @@ fn service_meta(module: &Module, service: &ServiceDecl, descs: &DescTable) -> R<
     let Ty::List(effect_ty) = &transition.fields[effects_field].1 else {
         return Err("codegen: transition.effects must be List<Effect>".into());
     };
+    let mut table = descs.borrow_mut();
+    let key_desc = table.id(&service.key)?;
+    let state_desc = table.id(state_ty)?;
+    let event_desc = table.id(event_ty)?;
+    let transition_desc = table.id(out)?;
+    let effects_desc = table.id(&transition.fields[effects_field].1)?;
+    let effect_desc = table.id(effect_ty)?;
+    drop(table);
     Ok(ServiceMeta {
         name: service.name.clone(),
         handler: service.handler.clone(),
-        key_desc: descs.id(&service.key)?,
-        state_desc: descs.id(state_ty)?,
-        event_desc: descs.id(event_ty)?,
-        transition_desc: descs.id(out)?,
-        effects_desc: descs.id(&transition.fields[effects_field].1)?,
-        effect_desc: descs.id(effect_ty)?,
+        key_desc,
+        state_desc,
+        event_desc,
+        transition_desc,
+        effects_desc,
+        effect_desc,
         state_field,
         effects_field,
     })
@@ -3081,7 +3281,7 @@ fn emit_object(
             .unwrap_or_default(),
         result_kind: entry.map(|e| result_kind(e.out())).unwrap_or(2),
         text_literals,
-        desc_source: layout.descs.source(),
+        desc_source: layout.descs.borrow().source(),
         service: service_info,
     };
     let product = module.finish();

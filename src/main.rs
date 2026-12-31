@@ -335,15 +335,6 @@ fn all_records_map(module: &Module) -> Map<String, RecordDecl> {
     map
 }
 
-fn find_enum_decl(module: &Module, name: &str) -> Option<EnumDecl> {
-    module
-        .enums
-        .iter()
-        .find(|e| e.name == name)
-        .cloned()
-        .or_else(|| (name == "Json").then(builtin_json_enum))
-}
-
 fn find_record_decl(module: &Module, name: &str) -> Option<RecordDecl> {
     module
         .records
@@ -352,6 +343,16 @@ fn find_record_decl(module: &Module, name: &str) -> Option<RecordDecl> {
         .cloned()
         .or_else(|| builtin_records().into_iter().find(|r| r.name == name))
 }
+fn map_key_supported(ty: &Ty) -> bool {
+    match ty {
+        Ty::Bool | Ty::Int(..) | Ty::Text | Ty::Record(_) | Ty::Enum(_) => true,
+        Ty::Array(_) | Ty::Slice(_) => false,
+        Ty::Option(inner) | Ty::List(inner) => map_key_supported(inner),
+        Ty::Result(ok, err) => map_key_supported(ok) && map_key_supported(err),
+        Ty::Map(key, value) => map_key_supported(key) && map_key_supported(value),
+    }
+}
+
 struct Parser {
     t: Vec<String>,
     spans: Vec<Span>,
@@ -558,8 +559,8 @@ impl Parser {
                 self.need(",")?;
                 let value = self.ty()?;
                 self.need(">")?;
-                if !matches!(key, Ty::Bool | Ty::Int(..) | Ty::Text) {
-                    return Err("Map key must be Bool, Integer or Text".into());
+                if !map_key_supported(&key) {
+                    return Err("Map key must support structural equality (no Array/Slice)".into());
                 }
                 Ok(Ty::Map(Box::new(key), Box::new(value)))
             }
