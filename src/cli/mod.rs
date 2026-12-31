@@ -21,7 +21,7 @@ pub(crate) fn main(args: Vec<String>) -> i32 {
     }
     if args
         .first()
-        .is_some_and(|command| command == "map" || command == "show")
+        .is_some_and(|command| command == "map" || command == "show" || command == "search")
     {
         return inspect::main(args);
     }

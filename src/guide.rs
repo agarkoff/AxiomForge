@@ -277,7 +277,7 @@ fn section_limits() -> String {
 - Монотонность `now_ms()` проверяется рантайм-тестами, а не отдельным SMT-доказательством; `random_bounded` воспроизводим через `AXIOM_RANDOM_SEED`.\n\
 - Сертификаты Z3 пока не проверяются; ответы решателя входят в доверенную базу. `--no-synth` — совместимый синоним явного режима; автоматического синтеза тел нет.\n\
 - Не используйте недоказанные допущения: отказ SMT, тайм-аут и `unknown` блокируют сборку и не считаются доказательством. `compile --release` (срез E/S1) снимает только заранее доказанные проверки границ массивов; по умолчанию проверки остаются.\n\
-- Планируемые срезы не являются доступным синтаксисом: `test`/`provide`, `axiom test`, `axiom search`, `view T`, `await`/каналы и др. появятся в следующих срезах; в справочнике описано только то, что реально есть в компиляторе.\n\n",
+- Планируемые срезы не являются доступным синтаксисом: `Bytes`/HTTP-кодеки, `view T`, `await`/каналы, `axiom fmt`/`lint`/`rewrite` и др. появятся в следующих срезах; в справочнике описано только то, что реально есть в компиляторе.\n\n",
     )
 }
 
@@ -319,9 +319,9 @@ fn section_search_checklist() -> String {
     String::from(
         "## 9. Сначала поиск существующего\n\n\
 Перед написанием любого helper'а (даже маленького) проверьте, нет ли готового:\n\n\
-1. `axiom guide builtins` или `axiom map --sig 'Text.*'` — точные сигнатуры встроенных функций (офлайн, без Z3).\n\
-2. `axiom show --docs SYM` — описание, ограничения и срез символа; `axiom map PATH --outline` — объявления проекта.\n\
-3. `axiom search <kw>` (офлайн-поиск по встроенным/std/проекту) появится в срезе G5; до него используйте `axiom map --sig`/`--kind`.\n\n\
+1. `axiom search <kw>` — офлайн-поиск по встроенным/std и модулям проекта (подстрока без учёта регистра; `--kind`, `--format=json`).\n\
+2. `axiom guide builtins` или `axiom map --sig 'Text.*'` — точные сигнатуры встроенных функций (офлайн, без Z3).\n\
+3. `axiom show --docs SYM` — описание, ограничения и срез символа; `axiom map PATH --outline` — объявления проекта; для внешних пакетов — `axiom pkg search <kw>` (офлайн).\n\n\
 В стандартной библиотеке уже есть `Text`/`List`/`Map`/`Option`/`Result`/JSON/файлы/консоль/часы/случайность/планировщик; переписывать их в проекте не нужно.\n",
     )
 }
@@ -374,7 +374,7 @@ fn overview_text() -> String {
     for (name, title) in TOPICS {
         let _ = writeln!(out, "  {name:<10} — {title}");
     }
-    out.push_str("\nКоманды: `axiom guide <topic>`, `axiom guide --emit-markdown`, `axiom guide --check PATH`, `axiom map --sig PATTERN`, `axiom show --docs SYM`.\n");
+    out.push_str("\nКоманды: `axiom guide <topic>`, `axiom guide --emit-markdown`, `axiom guide --check PATH`, `axiom map --sig PATTERN`, `axiom show --docs SYM`, `axiom search <kw>`.\n");
     out
 }
 

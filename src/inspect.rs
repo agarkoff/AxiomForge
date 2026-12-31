@@ -1,4 +1,5 @@
-//! Offline registry and project navigation: `axiom map` and `axiom show`.
+//! Offline registry and project navigation: `axiom map`, `axiom show` and
+//! `axiom search`.
 //!
 //! They read only the registry tables and parsed module sources; no SMT solver
 //! is started and no verified artifact or source snapshot is written.
@@ -738,6 +739,23 @@ fn build_project_entries(project: &Project) -> Vec<Entry> {
                 expanded: Some(span_text(&module.source, service.loc.span)),
             });
         }
+        for test in &parsed.tests {
+            entries.push(Entry {
+                name: test.name.clone(),
+                kind: "test".into(),
+                signature: format!("test \"{}\"", test.name),
+                effects: test.effects.clone(),
+                contracts: vec![],
+                ops: vec![],
+                docs: String::new(),
+                limits: String::new(),
+                since: String::new(),
+                module: module.name.clone(),
+                file: module.path.clone(),
+                entry: false,
+                expanded: Some(span_text(&module.source, test.loc.span)),
+            });
+        }
     }
     entries.sort_by(|a, b| {
         (&a.module, &a.kind, &a.name, &a.signature, &a.file).cmp(&(
@@ -1426,11 +1444,198 @@ fn run_show(o: &Options) -> Result<(), ToolError> {
     Ok(())
 }
 
+struct SearchOptions {
+    query: String,
+    json: bool,
+    kind: Option<String>,
+    paths: Vec<String>,
+}
+
+fn parse_search_options(args: &[String]) -> Result<SearchOptions, ToolError> {
+    let mut json = false;
+    let mut kind = None;
+    let mut paths = Vec::new();
+    let mut query: Option<String> = None;
+    let mut i = 1;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "--format=json" {
+            json = true;
+        } else if arg == "--format=text" {
+            json = false;
+        } else if arg == "--format" {
+            i += 1;
+            let value = args
+                .get(i)
+                .ok_or_else(|| ToolError::usage("missing value for --format"))?;
+            json = parse_format(value)?;
+        } else if let Some(value) = arg.strip_prefix("--kind=") {
+            kind = Some(value.to_string());
+        } else if arg == "--kind" {
+            i += 1;
+            let value = args
+                .get(i)
+                .ok_or_else(|| ToolError::usage("missing value for --kind"))?;
+            kind = Some(value.clone());
+        } else if let Some(value) = arg.strip_prefix("--file=") {
+            paths.push(value.to_string());
+        } else if arg == "--file" {
+            i += 1;
+            let value = args
+                .get(i)
+                .ok_or_else(|| ToolError::usage("missing value for --file"))?;
+            paths.push(value.clone());
+        } else if arg.starts_with('-') {
+            return Err(ToolError::usage(format!("unknown option {arg}")));
+        } else if query.is_none() {
+            query = Some(arg.clone());
+        } else {
+            paths.push(arg.clone());
+        }
+        i += 1;
+    }
+    let query = query.ok_or_else(|| {
+        ToolError::usage("search expects KW [PATH...] [--kind KIND] [--format=text|json]")
+    })?;
+    if query.is_empty() {
+        return Err(ToolError::usage("search keyword must not be empty"));
+    }
+    Ok(SearchOptions {
+        query,
+        json,
+        kind,
+        paths,
+    })
+}
+
+fn search_matches(entry: &Entry, query_lower: &str) -> bool {
+    if entry.name.to_lowercase().contains(query_lower) {
+        return true;
+    }
+    if !entry.module.is_empty() {
+        let qualified = format!("{}.{}", entry.module, entry.name).to_lowercase();
+        if qualified.contains(query_lower) {
+            return true;
+        }
+    }
+    false
+}
+
+fn search_kind_matches(entry: &Entry, from_registry: bool, filter: Option<&str>) -> bool {
+    let Some(filter) = filter else {
+        return true;
+    };
+    if filter == "builtin" {
+        return from_registry && matches!(entry.kind.as_str(), "fn" | "proc" | "spec");
+    }
+    kind_matches(&entry.kind, Some(filter))
+}
+
+fn run_search(args: &[String]) -> Result<(), ToolError> {
+    let o = parse_search_options(args)?;
+    let valid_kinds = [
+        "builtin", "extern", "fn", "proc", "type", "effect", "record", "enum", "const", "test",
+        "service",
+    ];
+    if let Some(kind) = &o.kind
+        && !valid_kinds.contains(&kind.as_str())
+    {
+        return Err(ToolError::usage(format!("unknown kind {kind}")));
+    }
+    let query_lower = o.query.to_lowercase();
+    let mut hits: Vec<(u8, Entry)> = Vec::new();
+    let standard = registry::BUILTINS
+        .iter()
+        .map(Entry::from_builtin)
+        .chain(registry::TYPES.iter().map(Entry::from_type))
+        .chain(registry::EFFECTS.iter().map(Entry::from_effect));
+    for entry in standard {
+        if search_matches(&entry, &query_lower)
+            && search_kind_matches(&entry, true, o.kind.as_deref())
+        {
+            hits.push((0, entry));
+        }
+    }
+    let project_paths = if o.kind.as_deref() == Some("builtin") {
+        Vec::new()
+    } else if o.paths.is_empty() {
+        let mut files = Vec::new();
+        collect_ax_files(Path::new("."), &mut files)?;
+        files.sort();
+        files.dedup();
+        files
+    } else {
+        o.paths.clone()
+    };
+    if !project_paths.is_empty() {
+        let (_, entries) = load_project(&project_paths)?;
+        for entry in entries {
+            if search_matches(&entry, &query_lower)
+                && search_kind_matches(&entry, false, o.kind.as_deref())
+            {
+                hits.push((1, entry));
+            }
+        }
+    }
+    if hits.is_empty() {
+        return Err(ToolError::not_found(format!(
+            "no symbols match {}",
+            o.query
+        )));
+    }
+    hits.sort_by(|a, b| {
+        (
+            a.0,
+            &a.1.module,
+            &a.1.kind,
+            &a.1.name,
+            &a.1.signature,
+            &a.1.file,
+        )
+            .cmp(&(
+                b.0,
+                &b.1.module,
+                &b.1.kind,
+                &b.1.name,
+                &b.1.signature,
+                &b.1.file,
+            ))
+    });
+    if o.json {
+        let results = hits
+            .iter()
+            .map(|(_, entry)| entry.json(false))
+            .collect::<Vec<_>>()
+            .join(",");
+        let kind_json = o
+            .kind
+            .as_deref()
+            .map(json_string)
+            .unwrap_or_else(|| "null".into());
+        let document = format!(
+            "{{\"schema\":\"axiom.registry.v1\",\"command\":\"search\",\"query\":{},\"kind\":{},\"count\":{},\"results\":[{}]}}",
+            json_string(&o.query),
+            kind_json,
+            hits.len(),
+            results
+        );
+        super::write_stdout_json(&document);
+    } else {
+        for (_, entry) in &hits {
+            write_entry_text(entry, true, false, "");
+        }
+    }
+    Ok(())
+}
+
 fn run(args: &[String]) -> Result<(), ToolError> {
     let command = args
         .first()
         .map(String::as_str)
-        .ok_or_else(|| ToolError::usage("expected map or show"))?;
+        .ok_or_else(|| ToolError::usage("expected map, show or search"))?;
+    if command == "search" {
+        return run_search(args);
+    }
     if !matches!(command, "map" | "show") {
         return Err(ToolError::usage(format!("unknown command {command}")));
     }
