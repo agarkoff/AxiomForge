@@ -52,6 +52,7 @@ fn visit_type(ty: &Ty, known: &BTreeSet<String>, out: &mut BTreeSet<String>) {
             visit_type(key, known, out);
             visit_type(value, known, out);
         }
+        Ty::Task(inner) | Ty::Channel(inner) => visit_type(inner, known, out),
         Ty::Record(name) | Ty::Enum(name) => {
             if known.contains(name) {
                 out.insert(name.clone());
@@ -132,6 +133,19 @@ fn visit_stmts(stmts: &[Stmt], known: &BTreeSet<String>, out: &mut BTreeSet<Stri
                     visit_expr(arg, known, out);
                 }
             }
+            Stmt::Spawn {
+                proc, args, ty, ..
+            } => {
+                if known.contains(proc) {
+                    out.insert(proc.clone());
+                }
+                if let Some(ty) = ty {
+                    visit_type(ty, known, out);
+                }
+                for arg in args {
+                    visit_expr(arg, known, out);
+                }
+            }
         }
     }
 }
@@ -203,6 +217,15 @@ fn stmts_text(stmts: &[Stmt]) -> String {
             Stmt::Continue => out.push_str("continue;"),
             Stmt::Call { proc, args, mode } => {
                 out.push_str(&format!("call {proc}({args:?}){mode:?};"));
+            }
+            Stmt::Spawn {
+                name,
+                ty,
+                mutable,
+                proc,
+                args,
+            } => {
+                out.push_str(&format!("spawn {name:?}:{ty:?}:{mutable} {proc}({args:?});"));
             }
         }
     }

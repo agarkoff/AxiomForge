@@ -904,6 +904,8 @@ fn resolve_ty(index: usize, ty: &Ty, raws: &[RawInfo], stack: &mut BTreeSet<Stri
             Box::new(resolve_ty(index, key, raws, stack)?),
             Box::new(resolve_ty(index, value, raws, stack)?),
         ),
+        Ty::Task(inner) => Ty::Task(Box::new(resolve_ty(index, inner, raws, stack)?)),
+        Ty::Channel(inner) => Ty::Channel(Box::new(resolve_ty(index, inner, raws, stack)?)),
         Ty::Record(name) | Ty::Enum(name) => resolve_named(index, name, raws, stack)?,
     })
 }
@@ -1388,7 +1390,7 @@ fn translate_stmts(
                             format!("unknown procedure {alias}.{member}"),
                         ));
                     }
-                } else if raw.procs.contains_key(proc) {
+                } else if raws[index].procs.contains_key(proc) {
                     raw.procs[proc].clone()
                 } else {
                     proc.clone()
@@ -1411,6 +1413,48 @@ fn translate_stmts(
                     CallMode::Discard => CallMode::Discard,
                 };
                 Stmt::Call { proc, args, mode }
+            }
+            Stmt::Spawn {
+                name,
+                ty,
+                mutable,
+                proc,
+                args,
+            } => {
+                let raw = &raws[index];
+                let proc = if let Some((alias, member)) = proc.split_once('.') {
+                    let target = *raw
+                        .imports
+                        .get(alias)
+                        .ok_or_else(|| raw_error(raw, format!("unknown import alias {alias}")))?;
+                    raws[target]
+                        .procs
+                        .get(member)
+                        .cloned()
+                        .ok_or_else(|| raw_error(raw, format!("unknown procedure {alias}.{member}")))?
+                } else if raw.procs.contains_key(proc) {
+                    raws[index].procs[proc].clone()
+                } else {
+                    proc.clone()
+                };
+                let ty = match ty {
+                    Some(ty) => Some(resolve_ty_new(index, ty, raws)?),
+                    None => None,
+                };
+                let args = args
+                    .iter()
+                    .map(|a| translate_expr(a, index, raws, const_exprs, &scope))
+                    .collect::<R<Vec<_>>>()?;
+                if let Some(name) = name {
+                    scope.insert(name.clone());
+                }
+                Stmt::Spawn {
+                    name: name.clone(),
+                    ty,
+                    mutable: *mutable,
+                    proc,
+                    args,
+                }
             }
             Stmt::Break => Stmt::Break,
             Stmt::Continue => Stmt::Continue,
@@ -1526,6 +1570,11 @@ fn assign_stmt_node_ids(stmts: &mut [Stmt], next: &mut u64) {
             Stmt::Return(Some(value)) => assign_expr_node_ids(value, next),
             Stmt::Block(body) => assign_stmt_node_ids(body, next),
             Stmt::Call { args, .. } => {
+                for arg in args {
+                    assign_expr_node_ids(arg, next);
+                }
+            }
+            Stmt::Spawn { args, .. } => {
                 for arg in args {
                     assign_expr_node_ids(arg, next);
                 }

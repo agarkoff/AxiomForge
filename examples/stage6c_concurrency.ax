@@ -1,0 +1,115 @@
+proc producer(ch: Channel<Integer>, n: Integer) -> Integer
+    effects async
+    require n >= 0
+    ensure result == n
+{
+    var i: Integer := 0;
+    while i < n
+        invariant i >= 0 and i <= n
+        decreases n - i
+    {
+        call channel_send(ch, i);
+        i := i + 1;
+    }
+    return n;
+}
+
+proc cancelled_worker(ch: Channel<Integer>) -> Integer
+    effects async
+    ensure true
+{
+    let x: Option<Integer> = call channel_recv(ch);
+    return 0;
+}
+
+proc job(ms: Integer) -> Integer
+    effects async, clock
+    require ms >= 0
+    ensure true
+{
+    call sleep_ms(ms);
+    return ms;
+}
+
+proc child(tag: Text) -> Integer
+    effects async, console
+    ensure true
+{
+    call println(tag);
+    return 1;
+}
+
+proc spawn_and_return() -> Integer
+    effects async, console
+    ensure result == 5
+{
+    let t: Task<Integer> = spawn child("child-before-return");
+    spawn child("discarded-child");
+    return 5;
+}
+
+fn int_or(value: Option<Integer>, fallback: Integer) -> Integer
+    ensure true
+    body match value {
+        Some(v) => v,
+        None => fallback,
+    }
+
+entry proc main() -> Integer
+    effects async, console, clock
+    ensure result == 42
+{
+    let ch: Channel<Integer> = call channel_new();
+    let p: Task<Integer> = spawn producer(ch, 3);
+    let a: Option<Integer> = call channel_recv(ch);
+    let b: Option<Integer> = call channel_recv(ch);
+    let c: Option<Integer> = call channel_recv(ch);
+    let pr: Option<Integer> = call await(p);
+    call println_int(int_or(a, -1));
+    call println_int(int_or(b, -1));
+    call println_int(int_or(c, -1));
+    call println_int(int_or(pr, -1));
+
+    let blocked_ch: Channel<Integer> = call channel_new();
+    let blocked: Task<Integer> = spawn cancelled_worker(blocked_ch);
+    call cancel(blocked);
+    let br: Option<Integer> = call await(blocked);
+    call println_int(int_or(br, -1));
+
+    let slow: Task<Integer> = spawn job(200);
+    let tr: Option<Integer> = call await_timeout(slow, 5);
+    call println_int(int_or(tr, -1));
+    call cancel(slow);
+    let sr: Option<Integer> = call await(slow);
+    call println_int(int_or(sr, -1));
+
+    let c1: Channel<Integer> = call channel_new();
+    let c2: Channel<Integer> = call channel_new();
+    call channel_send(c1, 10);
+    call channel_send(c2, 20);
+    let both: List<Channel<Integer>> = list_append(list_singleton(c1), list_singleton(c2));
+    let sel: Option<Integer> = call select_recv(both, 100);
+    call println_int(int_or(sel, -1));
+
+    let empty_ch: Channel<Integer> = call channel_new();
+    let empties: List<Channel<Integer>> = list_singleton(empty_ch);
+    let to: Option<Integer> = call select_recv(empties, 5);
+    call println_int(int_or(to, -1));
+
+    let close_ch: Channel<Integer> = call channel_new();
+    call channel_send(close_ch, 5);
+    call channel_close(close_ch);
+    let v1: Option<Integer> = call channel_recv(close_ch);
+    let v2: Option<Integer> = call channel_recv(close_ch);
+    let v3: Option<Integer> = call channel_try_recv(close_ch);
+    let is_closed: Bool = call channel_is_closed(close_ch);
+    call println_int(int_or(v1, -1));
+    call println_int(int_or(v2, -1));
+    call println_int(int_or(v3, -1));
+    call println_bool(is_closed);
+
+    let joined: Integer = call spawn_and_return();
+    call println("parent-continues");
+    call println_int(joined);
+    return 42;
+}

@@ -91,6 +91,7 @@ fn section_syntax() -> String {
     out.push_str("| `match x { Some(v) => ..., None => ... }` | неполный `switch`, `?:` на `Option` | `match` исчерпывающий. |\n");
     out.push_str("| `Integer`, `Integer[lo..hi]`, `Bool`, `Text`, `Array<T>`, `List<T>`, `Map<K,V>` | `i32`, `u64`, `String`, `Vec<T>` | Целые точные; домены с включёнными границами. |\n");
     out.push_str("| `proc p(...) effects console { ... }` и вызов `call p(...)` | неявный вывод ввода-вывода | Эффект объявляется в сигнатуре. |\n");
+    out.push_str("| `let t: Task<T> = spawn p(args);`, `call channel_recv(ch)`, `call await(t)` | потоки/асинхронные функции без эффекта | Задачи, каналы и ожидание объявляются типизированными примитивами эффекта `async`; область процедуры структурированно дожидается дочерних задач. |\n");
     out.push_str("| `import name as alias`, обращение `alias.f(...)` | глобальные имена без импорта | Импорт только квалифицированно. |\n");
     out.push_str("| `// комментарий` | `/* ... */` | Строчные комментарии. |\n\n");
     out.push_str("Ключевые слова (`src/registry.rs`, таблица `KEYWORDS`, зарезервированы):\n\n");
@@ -198,6 +199,7 @@ fn builtin_group(b: &Builtin) -> &'static str {
             "clock" => "Часы",
             "random" => "Случайность",
             "scheduler" => "Планировщик",
+            "async" => "Асинхронность",
             _ => "Прочее",
         };
     }
@@ -224,6 +226,7 @@ fn builtin_heading(b: &Builtin) -> &'static str {
             "clock" => "proc (clock)",
             "random" => "proc (random)",
             "scheduler" => "proc (scheduler)",
+            "async" => "proc (async)",
             _ => "proc",
         },
         (BuiltinKind::Proc, None) => "proc",
@@ -277,7 +280,7 @@ fn section_limits() -> String {
 - Монотонность `now_ms()` проверяется рантайм-тестами, а не отдельным SMT-доказательством; `random_bounded` воспроизводим через `AXIOM_RANDOM_SEED`.\n\
 - Сертификаты Z3 пока не проверяются; ответы решателя входят в доверенную базу. `--no-synth` — совместимый синоним явного режима; автоматического синтеза тел нет.\n\
 - Не используйте недоказанные допущения: отказ SMT, тайм-аут и `unknown` блокируют сборку и не считаются доказательством. `compile --release` (срез E/S1) снимает только заранее доказанные проверки границ массивов; по умолчанию проверки остаются.\n\
-- Планируемые срезы не являются доступным синтаксисом: `test`/`provide`, `axiom test`, `axiom search`, `view T`, `await`/каналы и др. появятся в следующих срезах; в справочнике описано только то, что реально есть в компиляторе.\n\n",
+- Задачи среза 6c: `spawn p(args)` создаёт задачу-процедуру (до 8 аргументов, без массивов/срезов); процедура-цель не может объявлять `reads`/`modifies`, поэтому задачи не разделяют изменяемое состояние и общаются только через типизированные каналы `Channel<T>`. `await(task)`, `await_timeout(task, ms)`, `channel_recv(ch)` и `select_recv(channels, ms)` — кооперативные точки приостановки; отмена (`cancel`) кооперативная и проверяется в этих точках, а также после вызовов процедур и `sleep_ms`. Выход из процедуры (`scope_exit`) структурированно дожидается дочерних задач, а при отмене — отменяет и дожидается их. `Task<T>`/`Channel<T>` — непрозрачные дескрипторы: в SMT они имеют сорт `Int`, не сравниваются через `==` и не сериализуются в JSON; handle задачи действителен только внутри создавшей его области. Тогда как сетевой эффект `network` и пользовательские провайдеры (P5) остаются в плане; в справочнике описано только то, что реально есть в компиляторе.\n\n",
     )
 }
 
@@ -311,7 +314,7 @@ fn section_examples() -> String {
     out.push_str("    call println(text);\n");
     out.push_str("}\n");
     out.push_str("```\n\n");
-    out.push_str("Больше примеров: `examples/stream_commands.ax`, `examples/protocol_data.ax`, `examples/bank_events.ax`, `examples/modules/main.ax`.\n\n");
+    out.push_str("Больше примеров: `examples/stream_commands.ax`, `examples/protocol_data.ax`, `examples/bank_events.ax`, `examples/stage6c_concurrency.ax`, `examples/modules/main.ax`.\n\n");
     out
 }
 
