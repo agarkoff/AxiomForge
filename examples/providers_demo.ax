@@ -1,0 +1,30 @@
+// Demonstrates `axiom test` with explicit in-memory effect providers.
+// Run: axiom test examples/providers_demo.ax --format=json
+
+proc save_note(path: Text, text: Text) -> Integer
+    effects console, file, clock
+    require length(path) > 0
+    ensure result >= 0
+{
+    let now: Integer = call now_ms();
+    call write_file(path, text);
+    call println("saved " + path);
+    return now;
+}
+
+test "save_note writes through MemFs and FixedClock" effects console, file, clock {
+    let fs: std.test.MemFs = std.test.MemFs.new();
+    let con: std.test.CaptureConsole = std.test.CaptureConsole.new(list_empty());
+    let clk: std.test.FixedClock = std.test.FixedClock.new(1000);
+    provide {
+        console => con,
+        file => fs,
+        clock => clk
+    } {
+        let now: Integer = call save_note("a.txt", "hi");
+        assert now == 1000;
+        assert clock_now(clk) == 1000;
+        assert fs_read_text(fs, "a.txt") == "hi";
+        assert console_text(con) == "saved a.txt\n";
+    }
+}
