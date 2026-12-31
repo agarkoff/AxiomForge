@@ -507,6 +507,341 @@ entry fn f() -> Integer
 }
 
 #[test]
+fn all_errors_collects_all_obligations_deterministically() {
+    let Some(z3) = z3() else { return };
+    let temp = Temp::new("all-obligations");
+    let source = "\
+fn bad(x: Integer[0..10]) -> Integer[0..5]
+    ensure result == 1
+    ensure result == 2
+    body x
+
+fn bad2(y: Integer) -> Integer
+    ensure result == 1
+    body y + 1
+
+entry fn main() -> Integer
+    ensure result == 0
+    body 0
+";
+    let path = temp.write("multi.ax", source);
+    let p = path.to_str().unwrap();
+    let out = cli(&["check", p, "--z3", &z3, "--format=json", "--all-errors"]);
+    assert!(!out.status.success());
+    let value = doc(&out);
+    let diagnostics = value.get("diagnostics").arr();
+    assert!(diagnostics.len() >= 3, "{diagnostics:?}");
+    assert!(diagnostics.iter().any(|d| d.get("symbol").str() == "bad"));
+    assert!(diagnostics.iter().any(|d| d.get("symbol").str() == "bad2"));
+    assert!(
+        diagnostics
+            .iter()
+            .filter(|d| d.get("symbol").str() == "bad")
+            .count()
+            >= 2
+    );
+    for diag in diagnostics {
+        assert_schema(diag);
+        assert_eq!(diag.get("code").str(), "AX4101");
+        assert_eq!(diag.get("kind").str(), "Refuted");
+        assert_position(diag, source);
+    }
+    let first = stdout(&out);
+    let again = cli(&["check", p, "--z3", &z3, "--format=json", "--all-errors"]);
+    assert_eq!(first, stdout(&again));
+
+    let single = cli(&["check", p, "--z3", &z3, "--format=json"]);
+    assert!(!single.status.success());
+    let value = doc(&single);
+    assert_eq!(value.get("diagnostics").arr().len(), 1);
+}
+
+#[test]
+fn all_errors_collects_multiple_syntax_and_type_errors() {
+    let Some(z3) = z3() else { return };
+    let temp = Temp::new("all-pre-smt");
+    let syntax_source = "\
+fn a() -> Integer
+    ensure result == 1
+    body 1 +
+
+fn b() -> Integer
+    ensure result == 2
+    body 1 +
+
+entry fn main() -> Integer
+    ensure result == 0
+    body 0
+";
+    let syntax_path = temp.write("syntax.ax", syntax_source);
+    let out = cli(&[
+        "check",
+        syntax_path.to_str().unwrap(),
+        "--z3",
+        &z3,
+        "--format=json",
+        "--all-errors",
+    ]);
+    assert!(!out.status.success());
+    let syntax_doc = doc(&out);
+    let diagnostics = syntax_doc.get("diagnostics").arr();
+    assert!(diagnostics.len() >= 2, "{diagnostics:?}");
+    for diag in diagnostics {
+        assert_schema(diag);
+        assert_eq!(diag.get("code").str(), "AX1001");
+        assert_eq!(diag.get("kind").str(), "Syntax");
+        assert_position(diag, syntax_source);
+    }
+
+    let type_source = "\
+fn a() -> Integer
+    ensure true
+    body true
+
+fn b() -> Integer
+    ensure true
+    body false
+
+entry fn main() -> Integer
+    ensure true
+    body true
+";
+    let type_path = temp.write("types.ax", type_source);
+    let out = cli(&[
+        "check",
+        type_path.to_str().unwrap(),
+        "--z3",
+        &z3,
+        "--format=json",
+        "--all-errors",
+    ]);
+    assert!(!out.status.success());
+    let type_doc = doc(&out);
+    let diagnostics = type_doc.get("diagnostics").arr();
+    assert_eq!(diagnostics.len(), 3, "{diagnostics:?}");
+    for (diag, symbol) in diagnostics.iter().zip(["a", "b", "main"]) {
+        assert_schema(diag);
+        assert_eq!(diag.get("code").str(), "AX2001");
+        assert_eq!(diag.get("kind").str(), "Type");
+        assert_eq!(diag.get("symbol").str(), symbol);
+        assert_position(diag, type_source);
+    }
+}
+
+#[test]
+fn all_errors_reports_imported_type_errors_with_import_path() {
+    let Some(z3) = z3() else { return };
+    let temp = Temp::new("all-imports");
+    temp.write(
+        "lib1.ax",
+        "\
+fn a() -> Integer
+    ensure true
+    body true
+",
+    );
+    temp.write(
+        "lib2.ax",
+        "\
+fn b() -> Integer
+    ensure true
+    body true
+",
+    );
+    let main_source = "\
+import lib1
+import lib2
+
+entry fn main() -> Integer
+    ensure true
+    body 0
+";
+    let main = temp.write("main.ax", main_source);
+    let out = cli(&[
+        "check",
+        main.to_str().unwrap(),
+        "--z3",
+        &z3,
+        "--format=json",
+        "--all-errors",
+    ]);
+    assert!(!out.status.success());
+    let value = doc(&out);
+    let diagnostics = value.get("diagnostics").arr();
+    assert_eq!(diagnostics.len(), 2, "{diagnostics:?}");
+    let files: Vec<&str> = diagnostics
+        .iter()
+        .map(|diag| diag.get("file").str())
+        .collect();
+    assert!(files.iter().any(|file| file.ends_with("lib1.ax")));
+    assert!(files.iter().any(|file| file.ends_with("lib2.ax")));
+    for diag in diagnostics {
+        assert_schema(diag);
+        assert_eq!(diag.get("code").str(), "AX2001");
+        assert_eq!(diag.get("kind").str(), "Type");
+        let context = diag
+            .get("context")
+            .arr()
+            .iter()
+            .map(|item| item.str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(context.contains("main.ax"), "{context}");
+    }
+}
+
+#[test]
+fn budget_time_and_unknown_are_distinguished_in_json() {
+    let Some(z3) = z3() else { return };
+    let timed = cli(&[
+        "check",
+        "examples/max.ax",
+        "--z3",
+        &z3,
+        "--format=json",
+        "--stats",
+        "--time-ms",
+        "1",
+    ]);
+    assert!(!timed.status.success());
+    let value = doc(&timed);
+    let diagnostics = value.get("diagnostics").arr();
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    let diag = &diagnostics[0];
+    assert_schema(diag);
+    assert_eq!(diag.get("code").str(), "AX4103");
+    assert_eq!(diag.get("kind").str(), "Budget");
+    assert!(diag.get("message").str().contains("BUDGET_EXHAUSTED"));
+    assert!(!value.get("budget").get("phase").str().is_empty());
+
+    let temp = Temp::new("unknown");
+    let fake = if cfg!(windows) {
+        temp.write("fakez3.cmd", "@echo off\r\necho unknown\r\n")
+    } else {
+        let path = temp.write("fakez3", "#!/bin/sh\necho unknown\n");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut permissions = fs::metadata(&path).unwrap().permissions();
+            permissions.set_mode(0o755);
+            fs::set_permissions(&path, permissions).unwrap();
+        }
+        path
+    };
+    let unknown = cli(&[
+        "check",
+        "examples/max.ax",
+        "--z3",
+        fake.to_str().unwrap(),
+        "--format=json",
+        "--all-errors",
+    ]);
+    assert!(!unknown.status.success());
+    let value = doc(&unknown);
+    let diagnostics = value.get("diagnostics").arr();
+    assert!(diagnostics.len() >= 2, "{diagnostics:?}");
+    for diag in diagnostics {
+        assert_schema(diag);
+        assert_eq!(diag.get("code").str(), "AX4102");
+        assert_eq!(diag.get("kind").str(), "Unknown");
+        assert!(diag.get("counterexample").is_null());
+    }
+    assert!(
+        diagnostics
+            .iter()
+            .all(|diag| diag.get("kind").str() != "Refuted")
+    );
+}
+
+#[test]
+fn compile_json_all_errors_blocks_output_and_keeps_artifact_bytes() {
+    let Some(z3) = z3() else { return };
+    let temp = Temp::new("compile-json");
+    let ok_exe = temp.dir.join("ok.exe");
+    let ok = cli(&[
+        "compile",
+        "examples/max.ax",
+        "--z3",
+        &z3,
+        "--out",
+        ok_exe.to_str().unwrap(),
+        "--format=json",
+    ]);
+    assert!(
+        ok.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    assert!(ok_exe.is_file());
+    assert_eq!(doc(&ok).get("status").str(), "ok");
+
+    let bad_source = "\
+fn bad(x: Integer) -> Integer
+    ensure result > 0
+    body x
+
+fn bad2(y: Integer) -> Integer
+    ensure result == 1
+    body y + 1
+
+entry fn main() -> Integer
+    ensure result == 0
+    body 0
+";
+    let bad_path = temp.write("bad.ax", bad_source);
+    let bad_exe = temp.dir.join("bad.exe");
+    let bad = cli(&[
+        "compile",
+        bad_path.to_str().unwrap(),
+        "--z3",
+        &z3,
+        "--out",
+        bad_exe.to_str().unwrap(),
+        "--format=json",
+        "--all-errors",
+    ]);
+    assert!(!bad.status.success());
+    assert!(!bad_exe.exists());
+    let value = doc(&bad);
+    assert_eq!(value.get("status").str(), "rejected");
+    assert!(value.get("diagnostics").arr().len() >= 2);
+
+    let artifact_text = temp.dir.join("text.verified");
+    let artifact_json = temp.dir.join("json.verified");
+    let text = cli(&[
+        "check",
+        "examples/max.ax",
+        "--z3",
+        &z3,
+        "--emit-verified",
+        artifact_text.to_str().unwrap(),
+    ]);
+    assert!(
+        text.status.success(),
+        "{}",
+        String::from_utf8_lossy(&text.stderr)
+    );
+    let json = cli(&[
+        "check",
+        "examples/max.ax",
+        "--z3",
+        &z3,
+        "--emit-verified",
+        artifact_json.to_str().unwrap(),
+        "--format=json",
+    ]);
+    assert!(
+        json.status.success(),
+        "{}",
+        String::from_utf8_lossy(&json.stderr)
+    );
+    let bytes_text = fs::read(&artifact_text).unwrap();
+    let bytes_json = fs::read(&artifact_json).unwrap();
+    assert_eq!(bytes_text, bytes_json);
+    assert!(bytes_text.starts_with(b"AXIOM_VERIFIED_V3\n"));
+}
+
+#[test]
 fn success_and_not_applicable_json_and_stats() {
     let Some(z3) = z3() else { return };
     let ok = cli(&["check", "examples/max.ax", "--z3", &z3, "--format=json"]);

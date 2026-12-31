@@ -208,7 +208,7 @@ fn release_elides_proven_array_index_guards_and_guard_mode_is_unchanged() {
     );
     let guard_json = stdout_text(&guard);
     assert_eq!(json_field(&guard_json, "mode"), "guards");
-    assert_eq!(json_num(&guard_json, "guards_total"), 2);
+    assert_eq!(json_num(&guard_json, "guards_total"), 4);
     assert_eq!(json_num(&guard_json, "guards_elided"), 0);
     assert_eq!(json_num(&guard_json, "BoundsRead"), 0);
     assert_eq!(json_num(&guard_json, "BoundsWrite"), 0);
@@ -223,7 +223,7 @@ fn release_elides_proven_array_index_guards_and_guard_mode_is_unchanged() {
     );
     let release_json = stdout_text(&release);
     assert_eq!(json_field(&release_json, "mode"), "release");
-    assert_eq!(json_num(&release_json, "guards_total"), 2);
+    assert_eq!(json_num(&release_json, "guards_total"), 4);
     assert_eq!(json_num(&release_json, "guards_elided"), 2);
     assert_eq!(json_num(&release_json, "BoundsRead"), 1);
     assert_eq!(json_num(&release_json, "BoundsWrite"), 1);
@@ -309,7 +309,7 @@ fn release_text_stats_are_deterministic() {
     }
     assert_eq!(texts[0], texts[1]);
     assert!(texts[0].contains("elision: mode=release"), "{}", texts[0]);
-    assert!(texts[0].contains("guards_total=2"), "{}", texts[0]);
+    assert!(texts[0].contains("guards_total=4"), "{}", texts[0]);
     assert!(texts[0].contains("guards_elided=2"), "{}", texts[0]);
     assert!(texts[0].contains("BoundsRead:1"), "{}", texts[0]);
     assert!(texts[0].contains("BoundsWrite:1"), "{}", texts[0]);
@@ -342,7 +342,7 @@ entry proc check(a: Array<Integer>) -> Integer
         stderr_text(&out)
     );
     let json = stdout_text(&out);
-    assert_eq!(json_num(&json, "guards_total"), 1);
+    assert_eq!(json_num(&json, "guards_total"), 3);
     assert_eq!(json_num(&json, "guards_elided"), 0);
     let good = assert_same_run(&exe, &exe, &["[1,2]"], "", "proven-in-contract guard");
     assert!(good.status.success(), "{}", stderr_text(&good));
@@ -601,4 +601,359 @@ entry proc bad(a: Array<Integer>) -> Integer
     let out = compile(&buggy, &z3, &exe, true, false, None);
     assert!(!out.status.success());
     assert!(!exe.exists());
+}
+
+const SHORT_ARITH: &str = "\
+type Small = Integer[-1000..1000]
+type PosSmall = Integer[1..100]
+entry proc short_arith(x: Small, y: PosSmall) -> Integer
+    ensure true
+{
+    let a: Integer = x + y;
+    let b: Integer = x - y;
+    let c: Integer = a * y;
+    let q: Integer = x / y;
+    let r: Integer = x % y;
+    let n: Integer = -x;
+    let p: Bool = x < y;
+    return c + q + r + n;
+}
+";
+
+const SLICE_BOTH: &str = "\
+entry proc slice_both(a: Array<Integer>, s: Text, lo: Integer, hi: Integer) -> Integer
+    require 0 <= lo and lo <= hi and hi <= length(a)
+    require hi <= length(s)
+    ensure true
+    reads a
+{
+    assert lo <= hi;
+    let part: Slice<Integer> = slice(a, lo, hi);
+    let t: Text = slice(s, lo, hi);
+    if length(part) > 0 {
+        return part[0] + length(t);
+    }
+    return length(t);
+}
+";
+
+const CHECKED_ASSERT: &str = "\
+type Small = Integer[-100..100]
+entry proc checked(x: Small) -> Integer
+    ensure true
+{
+    assert x + 1 > -1000;
+    return x;
+}
+";
+
+const BOUNDARY_DIV: &str = "\
+type Bound = Integer[-4611686018427387904..4611686018427387903]
+entry proc boundary_div(x: Bound, y: Integer) -> Integer
+    require y != 0
+    ensure true
+{
+    let q: Integer = x / y;
+    let r: Integer = x % y;
+    return q + r;
+}
+";
+
+const WIDE_DIV: &str = "\
+entry proc wide_div(x: Integer, y: Integer) -> Integer
+    require y != 0
+    ensure true
+{
+    let q: Integer = x / y;
+    let r: Integer = x % y;
+    return q + r;
+}
+";
+
+#[test]
+fn release_elides_proven_short_arithmetic_and_comparisons() {
+    let Some(z3) = z3() else {
+        return;
+    };
+    let temp = Temp::new();
+    let src = temp.file("short_arith.ax");
+    fs::write(&src, SHORT_ARITH).unwrap();
+    let guard_exe = temp.file("short_arith_guard.exe");
+    let release_exe = temp.file("short_arith_release.exe");
+    let guard_dump = temp.file("clif_short_guard");
+    let release_dump = temp.file("clif_short_release");
+
+    let guard = compile(&src, &z3, &guard_exe, false, true, Some(&guard_dump));
+    assert!(
+        guard.status.success(),
+        "{}\n{}",
+        stdout_text(&guard),
+        stderr_text(&guard)
+    );
+    let guard_json = stdout_text(&guard);
+    assert_eq!(json_num(&guard_json, "guards_total"), 10);
+    assert_eq!(json_num(&guard_json, "guards_elided"), 0);
+    assert_eq!(json_num(&guard_json, "ShortAdd"), 0);
+    assert_eq!(json_num(&guard_json, "ShortDiv"), 0);
+    let guard_digest = json_field(&guard_json, "proofs_digest").to_string();
+
+    let release = compile(&src, &z3, &release_exe, true, true, Some(&release_dump));
+    assert!(
+        release.status.success(),
+        "{}\n{}",
+        stdout_text(&release),
+        stderr_text(&release)
+    );
+    let release_json = stdout_text(&release);
+    assert_eq!(json_field(&release_json, "mode"), "release");
+    assert_eq!(json_num(&release_json, "guards_total"), 10);
+    assert_eq!(json_num(&release_json, "guards_elided"), 10);
+    assert_eq!(json_num(&release_json, "ShortAdd"), 4);
+    assert_eq!(json_num(&release_json, "ShortSub"), 1);
+    assert_eq!(json_num(&release_json, "ShortMul"), 1);
+    assert_eq!(json_num(&release_json, "ShortDiv"), 1);
+    assert_eq!(json_num(&release_json, "ShortRem"), 1);
+    assert_eq!(json_num(&release_json, "ShortNeg"), 1);
+    assert_eq!(json_num(&release_json, "ShortCmp"), 1);
+    assert_eq!(json_field(&release_json, "proofs_digest"), guard_digest);
+
+    let guard_clif = fs::read_to_string(guard_dump.join("short_arith.clif")).unwrap();
+    let release_clif = fs::read_to_string(release_dump.join("short_arith.clif")).unwrap();
+    let guard_calls = guard_clif.matches("call fn").count();
+    let release_calls = release_clif.matches("call fn").count();
+    assert!(
+        guard_calls > release_calls,
+        "{guard_clif}\n---\n{release_clif}"
+    );
+    assert_eq!(
+        release_calls, 1,
+        "only return_escape remains: {release_clif}"
+    );
+    assert!(release_clif.contains("sdiv"), "{release_clif}");
+    assert!(release_clif.contains("srem"), "{release_clif}");
+    assert!(release_clif.contains("imul"), "{release_clif}");
+    assert!(release_clif.contains("ineg"), "{release_clif}");
+    assert!(release_clif.contains("icmp"), "{release_clif}");
+    assert!(!guard_clif.contains("sdiv"), "{guard_clif}");
+    assert!(!guard_clif.contains("srem"), "{guard_clif}");
+    assert!(!guard_clif.contains("imul"), "{guard_clif}");
+    assert!(!guard_clif.contains("ineg"), "{guard_clif}");
+
+    for (args, expected) in [
+        (&["7", "2"][..], "15"),
+        (&["-7", "2"][..], "-7"),
+        (&["-1000", "1"][..], "-999"),
+        (&["1000", "100"][..], "109010"),
+        (&["0", "50"][..], "2500"),
+    ] {
+        let out = assert_same_run(&guard_exe, &release_exe, args, "", "short_arith");
+        assert!(out.status.success(), "{args:?}: {}", stderr_text(&out));
+        assert_eq!(stdout_text(&out), expected, "{args:?}");
+    }
+    let zero_divisor = assert_same_run(
+        &guard_exe,
+        &release_exe,
+        &["7", "0"],
+        "",
+        "zero divisor precondition",
+    );
+    assert_eq!(zero_divisor.status.code(), Some(2));
+}
+
+#[test]
+fn release_elides_proven_slices_and_assertions() {
+    let Some(z3) = z3() else {
+        return;
+    };
+    let temp = Temp::new();
+    let src = temp.file("slice_both.ax");
+    fs::write(&src, SLICE_BOTH).unwrap();
+    let guard_exe = temp.file("slice_guard.exe");
+    let release_exe = temp.file("slice_release.exe");
+    let guard = compile(&src, &z3, &guard_exe, false, true, None);
+    assert!(guard.status.success(), "{}", stderr_text(&guard));
+    let guard_json = stdout_text(&guard);
+    assert_eq!(json_num(&guard_json, "guards_elided"), 0);
+    assert_eq!(json_num(&guard_json, "SliceRange"), 0);
+    assert_eq!(json_num(&guard_json, "AssertTrue"), 0);
+    let release = compile(&src, &z3, &release_exe, true, true, None);
+    assert!(release.status.success(), "{}", stderr_text(&release));
+    let release_json = stdout_text(&release);
+    assert_eq!(json_num(&release_json, "guards_total"), 11);
+    assert_eq!(json_num(&release_json, "guards_elided"), 4);
+    assert_eq!(json_num(&release_json, "SliceRange"), 2);
+    assert_eq!(json_num(&release_json, "AssertTrue"), 1);
+    assert_eq!(json_num(&release_json, "BoundsRead"), 1);
+    assert_eq!(
+        json_field(&release_json, "proofs_digest"),
+        json_field(&guard_json, "proofs_digest")
+    );
+
+    for (args, expected) in [
+        (&["[10,20,30,40]", "abcdef", "1", "3"][..], "22"),
+        (&["[10,20]", "abcdef", "2", "2"][..], "0"),
+        (&["[5]", "x", "0", "1"][..], "6"),
+    ] {
+        let out = assert_same_run(&guard_exe, &release_exe, args, "", "slice_both");
+        assert!(out.status.success(), "{args:?}: {}", stderr_text(&out));
+        assert_eq!(stdout_text(&out), expected, "{args:?}");
+    }
+    let invalid = assert_same_run(
+        &guard_exe,
+        &release_exe,
+        &["[1,2]", "abc", "-1", "1"],
+        "",
+        "slice precondition",
+    );
+    assert_eq!(invalid.status.code(), Some(3));
+
+    let assert_src = temp.file("checked.ax");
+    fs::write(&assert_src, CHECKED_ASSERT).unwrap();
+    let assert_guard = temp.file("assert_guard.exe");
+    let assert_release = temp.file("assert_release.exe");
+    let guard_dump = temp.file("clif_assert_guard");
+    let release_dump = temp.file("clif_assert_release");
+    let g = compile(
+        &assert_src,
+        &z3,
+        &assert_guard,
+        false,
+        true,
+        Some(&guard_dump),
+    );
+    assert!(g.status.success(), "{}", stderr_text(&g));
+    let g_json = stdout_text(&g);
+    assert_eq!(json_num(&g_json, "guards_total"), 4);
+    assert_eq!(json_num(&g_json, "guards_elided"), 0);
+    let r = compile(
+        &assert_src,
+        &z3,
+        &assert_release,
+        true,
+        true,
+        Some(&release_dump),
+    );
+    assert!(r.status.success(), "{}", stderr_text(&r));
+    let r_json = stdout_text(&r);
+    assert_eq!(json_num(&r_json, "guards_total"), 4);
+    assert_eq!(json_num(&r_json, "guards_elided"), 4);
+    assert_eq!(json_num(&r_json, "AssertTrue"), 1);
+    assert_eq!(json_num(&r_json, "ShortAdd"), 1);
+    assert_eq!(json_num(&r_json, "ShortCmp"), 1);
+    assert_eq!(json_num(&r_json, "ShortNeg"), 1);
+    let guard_clif = fs::read_to_string(guard_dump.join("checked.clif")).unwrap();
+    let release_clif = fs::read_to_string(release_dump.join("checked.clif")).unwrap();
+    assert!(guard_clif.matches("call fn").count() > release_clif.matches("call fn").count());
+    assert_eq!(release_clif.matches("call fn").count(), 1, "{release_clif}");
+    assert!(guard_clif.contains("brif"), "{guard_clif}");
+    assert!(!release_clif.contains("brif"), "{release_clif}");
+    let out = assert_same_run(&assert_guard, &assert_release, &["5"], "", "checked");
+    assert!(out.status.success());
+    assert_eq!(stdout_text(&out), "5");
+}
+
+#[test]
+fn release_keeps_guards_for_boundary_and_long_arithmetic() {
+    let Some(z3) = z3() else {
+        return;
+    };
+    let temp = Temp::new();
+    for (name, source, function, cases) in [
+        (
+            "boundary",
+            BOUNDARY_DIV,
+            "boundary_div",
+            vec![
+                vec!["-4611686018427387904", "-1"],
+                vec!["4611686018427387903", "2"],
+                vec!["-4611686018427387904", "3"],
+                vec!["-17", "-5"],
+            ],
+        ),
+        (
+            "wide",
+            WIDE_DIV,
+            "wide_div",
+            vec![
+                vec!["10000000000000000000000000000000000000000", "7"],
+                vec!["-10000000000000000000000000000000000000000", "-13"],
+                vec!["4611686018427387904", "3"],
+                vec!["-4611686018427387904", "-1"],
+            ],
+        ),
+    ] {
+        let src = temp.file(&format!("{name}.ax"));
+        fs::write(&src, source).unwrap();
+        let guard = temp.file(&format!("{name}_guard.exe"));
+        let release = temp.file(&format!("{name}_release.exe"));
+        let dump = temp.file(&format!("clif_{name}"));
+        let g = compile(&src, &z3, &guard, false, true, Some(&dump));
+        assert!(g.status.success(), "{name}: {}", stderr_text(&g));
+        let r = compile(&src, &z3, &release, true, true, Some(&dump));
+        assert!(r.status.success(), "{name}: {}", stderr_text(&r));
+        let r_json = stdout_text(&r);
+        assert_eq!(json_num(&r_json, "guards_elided"), 0, "{name}");
+        assert_eq!(json_num(&r_json, "ShortDiv"), 0, "{name}");
+        assert_eq!(json_num(&r_json, "ShortRem"), 0, "{name}");
+        assert_eq!(
+            json_field(&r_json, "proofs_digest"),
+            json_field(&stdout_text(&g), "proofs_digest"),
+            "{name}"
+        );
+        let clif = fs::read_to_string(dump.join(format!("{function}.clif"))).unwrap();
+        assert!(!clif.contains("sdiv"), "{name}: {clif}");
+        assert!(!clif.contains("srem"), "{name}: {clif}");
+        for args in cases {
+            let out = assert_same_run(&guard, &release, &args, "", name);
+            assert!(
+                out.status.success(),
+                "{name} {args:?}: {}",
+                stderr_text(&out)
+            );
+            assert!(!stdout_text(&out).is_empty());
+        }
+    }
+}
+
+#[test]
+fn unproven_assertion_and_division_are_rejected_in_both_modes() {
+    let Some(z3) = z3() else {
+        return;
+    };
+    let temp = Temp::new();
+    let programs = [
+        (
+            "bad_assert",
+            "\
+entry proc bad_assert(x: Integer) -> Integer
+    ensure true
+{
+    assert x > 0;
+    return x;
+}
+",
+        ),
+        (
+            "bad_div",
+            "\
+entry proc bad_div(x: Integer) -> Integer
+    ensure true
+{
+    return 100 / (x - x);
+}
+",
+        ),
+    ];
+    for (name, source) in programs {
+        let src = temp.file(&format!("{name}.ax"));
+        fs::write(&src, source).unwrap();
+        for release in [false, true] {
+            let exe = temp.file(&format!("{name}_{release}.exe"));
+            let out = compile(&src, &z3, &exe, release, false, None);
+            assert!(!out.status.success(), "{name} release={release}");
+            assert!(!exe.exists(), "{name} release={release}");
+            let combined = format!("{}\n{}", stdout_text(&out), stderr_text(&out));
+            assert!(combined.contains("counterexample"), "{combined}");
+        }
+    }
 }

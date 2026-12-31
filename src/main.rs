@@ -41,8 +41,16 @@ pub(crate) fn is_index_op(op: &str) -> bool {
     op == "index" || op.starts_with("index#")
 }
 
-pub(crate) fn index_node_id(op: &str) -> Option<u64> {
-    op.strip_prefix("index#")?.parse().ok()
+pub(crate) fn split_node_id(op: &str) -> (&str, Option<u64>) {
+    if let Some((base, id)) = op.rsplit_once('#')
+        && !base.is_empty()
+        && !id.is_empty()
+        && id.bytes().all(|b| b.is_ascii_digit())
+        && let Ok(node_id) = id.parse::<u64>()
+    {
+        return (base, Some(node_id));
+    }
+    (op, None)
 }
 
 fn e(s: &str, v: Vec<E>) -> E {
@@ -60,7 +68,7 @@ fn both(a: E, b: E) -> E {
 impl std::fmt::Display for E {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         let a = &self.1;
-        match self.0.as_str() {
+        match split_node_id(self.0.as_str()).0 {
             s if a.is_empty()
                 && !s.starts_with('@')
                 && !s.starts_with("record_new:")
@@ -227,7 +235,7 @@ enum Stmt {
         decreases: Vec<E>,
         body: Vec<Stmt>,
     },
-    Assert(E),
+    Assert(E, u64),
     Return(Option<E>),
     Block(Vec<Stmt>),
     Break,
@@ -745,6 +753,11 @@ impl Parser {
             _ if s == "Some" || s == "Ok" || s == "Err" => {
                 Err(format!("{s} expects one argument").into())
             }
+            _ if is_reserved_keyword(s)
+                && !matches!(s, "true" | "false" | "result" | "old" | "length") =>
+            {
+                Err(format!("bad expression {s}").into())
+            }
             _ if ident(s) && self.aliases.contains(s) && self.peek() == "." => {
                 self.pop()?;
                 let member = self.name()?;
@@ -829,8 +842,10 @@ impl Parser {
         Ok(x)
     }
     fn expr_inner(&mut self, min: u8) -> R<E> {
+        let index = self.i;
         let s = self.pop()?;
-        let x = self.parse_primary(&s)?;
+        let span = self.spans.get(index).copied().unwrap_or(self.eof);
+        let x = self.parse_primary(&s).map_err(|e| e.with_span(span))?;
         let x = self.parse_postfix(x)?;
         self.parse_binary(x, min)
     }
@@ -952,7 +967,7 @@ impl Parser {
         if self.take("assert") {
             let cond = self.expr(0)?;
             self.need(";")?;
-            return Ok(Stmt::Assert(cond));
+            return Ok(Stmt::Assert(cond, 0));
         }
         if self.take("return") {
             if self.take(";") {
@@ -1012,179 +1027,254 @@ impl Parser {
         }
         Err(format!("expected assignment to {name}").into())
     }
-    fn module(&mut self) -> R<Module> {
+    fn module_with_recovery(&mut self, recover: bool) -> R<(Module, Vec<Diagnostic>)> {
         let mut module = Module::default();
         let mut entry_seen = false;
+        let mut errors = Vec::new();
         while !self.peek().is_empty() {
             let decl_start = self.i;
-            budget::tick()?;
-            if self.take("import") {
-                let name = self.name()?;
-                let alias = if self.take("as") {
-                    self.name()?
-                } else {
-                    name.clone()
-                };
-                if module.imports.iter().any(|i| i.name == name) {
-                    return Err(format!("duplicate import of {name}").into());
-                }
-                if module.imports.iter().any(|i| i.alias == alias)
-                    || self.types.contains_key(&alias)
-                    || module.funs.iter().any(|f| f.name == alias)
-                    || module.procs.iter().any(|p| p.name == alias)
-                    || module.consts.iter().any(|c| c.name == alias)
-                {
-                    return Err(format!(
-                        "name conflict: import alias {alias} conflicts with another declaration"
-                    )
-                    .into());
-                }
-                let loc = Box::new(Loc::named(self.span_since(decl_start), &name));
-                module.imports.push(ImportDecl { name, alias, loc });
-                continue;
-            }
-            if self.take("const") {
-                let name = self.name()?;
-                if module.imports.iter().any(|i| i.alias == name) {
-                    return Err(format!("name conflict with import alias {name}").into());
-                }
-                if self.types.contains_key(&name)
-                    || module.funs.iter().any(|f| f.name == name)
-                    || module.procs.iter().any(|p| p.name == name)
-                    || module.consts.iter().any(|c| c.name == name)
-                {
-                    return Err(format!("duplicate {name}").into());
-                }
-                self.need(":")?;
-                let ty = self.ty()?;
-                self.need("=")?;
-                let expr = self.expr(0)?;
-                self.take(";");
-                let loc = Box::new(Loc::named(self.span_since(decl_start), &name));
-                module.consts.push(ConstDecl {
-                    name,
-                    ty,
-                    expr,
-                    loc,
-                });
-                continue;
-            }
-            if self.take("service") {
-                let name = self.name()?;
-                if module.imports.iter().any(|i| i.alias == name)
-                    || self.types.contains_key(&name)
-                    || module.funs.iter().any(|f| f.name == name)
-                    || module.procs.iter().any(|p| p.name == name)
-                    || module.records.iter().any(|r| r.name == name)
-                    || module.enums.iter().any(|e| e.name == name)
-                    || module.consts.iter().any(|c| c.name == name)
-                    || module.services.iter().any(|s| s.name == name)
-                {
-                    return Err(format!("duplicate {name}").into());
-                }
-                self.need("{")?;
-                let mut handler: Option<String> = None;
-                let mut key: Option<Ty> = None;
-                loop {
-                    if self.take("}") {
-                        break;
+            let item: R<()> = (|| {
+                budget::tick()?;
+                if self.take("import") {
+                    let name = self.name()?;
+                    let alias = if self.take("as") {
+                        self.name()?
+                    } else {
+                        name.clone()
+                    };
+                    if module.imports.iter().any(|i| i.name == name) {
+                        return Err(format!("duplicate import of {name}").into());
                     }
-                    let field = self.name()?;
-                    self.need(":")?;
-                    match field.as_str() {
-                        "handler" => {
-                            if handler.is_some() {
-                                return Err("duplicate service handler".into());
-                            }
-                            handler = Some(self.name()?);
-                        }
-                        "key" => {
-                            if key.is_some() {
-                                return Err("duplicate service key".into());
-                            }
-                            key = Some(self.ty()?);
-                        }
-                        _ => return Err(format!("unknown service field {field}").into()),
+                    if module.imports.iter().any(|i| i.alias == alias)
+                        || self.types.contains_key(&alias)
+                        || module.funs.iter().any(|f| f.name == alias)
+                        || module.procs.iter().any(|p| p.name == alias)
+                        || module.consts.iter().any(|c| c.name == alias)
+                    {
+                        return Err(format!(
+                            "name conflict: import alias {alias} conflicts with another declaration"
+                        )
+                        .into());
                     }
-                    let _ = self.take(",");
-                    let _ = self.take(";");
+                    let loc = Box::new(Loc::named(self.span_since(decl_start), &name));
+                    module.imports.push(ImportDecl { name, alias, loc });
+                    return Ok(());
                 }
-                let handler = handler.ok_or("service requires handler: NAME")?;
-                let key = key.ok_or("service requires key: TYPE")?;
-                let loc = Box::new(Loc::named(self.span_since(decl_start), &name));
-                module.services.push(ServiceDecl {
-                    name,
-                    handler,
-                    key,
-                    loc,
-                });
-                continue;
-            }
-            let is_entry = self.take("entry");
-            let is_extern = self.take("extern");
-            if is_entry && is_extern {
-                return Err("entry cannot be extern".into());
-            }
-            if is_extern
-                && (self.peek() == "record"
-                    || self.peek() == "enum"
-                    || self.peek() == "type"
-                    || self.peek() == "fn")
-            {
-                return Err("extern must be followed by proc".into());
-            }
-            if self.take("record") {
-                if is_entry {
-                    return Err("entry must be followed by fn or proc".into());
-                }
-                let name = self.name()?;
-                if module.imports.iter().any(|i| i.alias == name) {
-                    return Err(format!("name conflict with import alias {name}").into());
-                }
-                if module.funs.iter().any(|f| f.name == name)
-                    || module.procs.iter().any(|p| p.name == name)
-                    || module.records.iter().any(|r| r.name == name)
-                    || module.enums.iter().any(|e| e.name == name)
-                    || module.consts.iter().any(|c| c.name == name)
-                    || self.types.contains_key(&name)
-                {
-                    return Err(format!("duplicate {name}").into());
-                }
-                self.types.insert(name.clone(), Ty::Record(name.clone()));
-                self.need("{")?;
-                let mut fields: Vec<(String, Ty)> = vec![];
-                let mut invariants = vec![];
-                loop {
-                    if self.take("}") {
-                        break;
+                if self.take("const") {
+                    let name = self.name()?;
+                    if module.imports.iter().any(|i| i.alias == name) {
+                        return Err(format!("name conflict with import alias {name}").into());
                     }
-                    if self.take("invariant") {
-                        invariants.push(self.expr(0)?);
-                        let _ = self.take(",");
-                        continue;
-                    }
-                    let field = self.field_name()?;
-                    if fields.iter().any(|(n, _)| n == &field) {
-                        return Err(format!("duplicate field {field}").into());
+                    if self.types.contains_key(&name)
+                        || module.funs.iter().any(|f| f.name == name)
+                        || module.procs.iter().any(|p| p.name == name)
+                        || module.consts.iter().any(|c| c.name == name)
+                    {
+                        return Err(format!("duplicate {name}").into());
                     }
                     self.need(":")?;
                     let ty = self.ty()?;
-                    fields.push((field, ty));
-                    let _ = self.take(",");
+                    self.need("=")?;
+                    let expr = self.expr(0)?;
+                    self.take(";");
+                    let loc = Box::new(Loc::named(self.span_since(decl_start), &name));
+                    module.consts.push(ConstDecl {
+                        name,
+                        ty,
+                        expr,
+                        loc,
+                    });
+                    return Ok(());
                 }
-                let loc = Box::new(Loc::named(self.span_since(decl_start), &name));
-                module.records.push(RecordDecl {
-                    name: name.clone(),
-                    fields,
-                    invariants,
-                    loc,
-                });
-                self.types.insert(name.clone(), Ty::Record(name));
-                continue;
-            }
-            if self.take("enum") {
-                if is_entry {
-                    return Err("entry must be followed by fn or proc".into());
+                if self.take("service") {
+                    let name = self.name()?;
+                    if module.imports.iter().any(|i| i.alias == name)
+                        || self.types.contains_key(&name)
+                        || module.funs.iter().any(|f| f.name == name)
+                        || module.procs.iter().any(|p| p.name == name)
+                        || module.records.iter().any(|r| r.name == name)
+                        || module.enums.iter().any(|e| e.name == name)
+                        || module.consts.iter().any(|c| c.name == name)
+                        || module.services.iter().any(|s| s.name == name)
+                    {
+                        return Err(format!("duplicate {name}").into());
+                    }
+                    self.need("{")?;
+                    let mut handler: Option<String> = None;
+                    let mut key: Option<Ty> = None;
+                    loop {
+                        if self.take("}") {
+                            break;
+                        }
+                        let field = self.name()?;
+                        self.need(":")?;
+                        match field.as_str() {
+                            "handler" => {
+                                if handler.is_some() {
+                                    return Err("duplicate service handler".into());
+                                }
+                                handler = Some(self.name()?);
+                            }
+                            "key" => {
+                                if key.is_some() {
+                                    return Err("duplicate service key".into());
+                                }
+                                key = Some(self.ty()?);
+                            }
+                            _ => return Err(format!("unknown service field {field}").into()),
+                        }
+                        let _ = self.take(",");
+                        let _ = self.take(";");
+                    }
+                    let handler = handler.ok_or("service requires handler: NAME")?;
+                    let key = key.ok_or("service requires key: TYPE")?;
+                    let loc = Box::new(Loc::named(self.span_since(decl_start), &name));
+                    module.services.push(ServiceDecl {
+                        name,
+                        handler,
+                        key,
+                        loc,
+                    });
+                    return Ok(());
+                }
+                let is_entry = self.take("entry");
+                let is_extern = self.take("extern");
+                if is_entry && is_extern {
+                    return Err("entry cannot be extern".into());
+                }
+                if is_extern
+                    && (self.peek() == "record"
+                        || self.peek() == "enum"
+                        || self.peek() == "type"
+                        || self.peek() == "fn")
+                {
+                    return Err("extern must be followed by proc".into());
+                }
+                if self.take("record") {
+                    if is_entry {
+                        return Err("entry must be followed by fn or proc".into());
+                    }
+                    let name = self.name()?;
+                    if module.imports.iter().any(|i| i.alias == name) {
+                        return Err(format!("name conflict with import alias {name}").into());
+                    }
+                    if module.funs.iter().any(|f| f.name == name)
+                        || module.procs.iter().any(|p| p.name == name)
+                        || module.records.iter().any(|r| r.name == name)
+                        || module.enums.iter().any(|e| e.name == name)
+                        || module.consts.iter().any(|c| c.name == name)
+                        || self.types.contains_key(&name)
+                    {
+                        return Err(format!("duplicate {name}").into());
+                    }
+                    self.types.insert(name.clone(), Ty::Record(name.clone()));
+                    self.need("{")?;
+                    let mut fields: Vec<(String, Ty)> = vec![];
+                    let mut invariants = vec![];
+                    loop {
+                        if self.take("}") {
+                            break;
+                        }
+                        if self.take("invariant") {
+                            invariants.push(self.expr(0)?);
+                            let _ = self.take(",");
+                            continue;
+                        }
+                        let field = self.field_name()?;
+                        if fields.iter().any(|(n, _)| n == &field) {
+                            return Err(format!("duplicate field {field}").into());
+                        }
+                        self.need(":")?;
+                        let ty = self.ty()?;
+                        fields.push((field, ty));
+                        let _ = self.take(",");
+                    }
+                    let loc = Box::new(Loc::named(self.span_since(decl_start), &name));
+                    module.records.push(RecordDecl {
+                        name: name.clone(),
+                        fields,
+                        invariants,
+                        loc,
+                    });
+                    self.types.insert(name.clone(), Ty::Record(name));
+                    return Ok(());
+                }
+                if self.take("enum") {
+                    if is_entry {
+                        return Err("entry must be followed by fn or proc".into());
+                    }
+                    let name = self.name()?;
+                    if module.imports.iter().any(|i| i.alias == name) {
+                        return Err(format!("name conflict with import alias {name}").into());
+                    }
+                    if module.funs.iter().any(|f| f.name == name)
+                        || module.procs.iter().any(|p| p.name == name)
+                        || module.records.iter().any(|r| r.name == name)
+                        || module.enums.iter().any(|e| e.name == name)
+                        || module.consts.iter().any(|c| c.name == name)
+                        || self.types.contains_key(&name)
+                    {
+                        return Err(format!("duplicate {name}").into());
+                    }
+                    self.need("{")?;
+                    let mut variants: Vec<(String, Vec<Ty>)> = vec![];
+                    loop {
+                        if self.take("}") {
+                            break;
+                        }
+                        let variant = self.variant_name()?;
+                        if variants.iter().any(|(n, _)| n == &variant) {
+                            return Err(format!("duplicate variant {variant}").into());
+                        }
+                        let mut payload = vec![];
+                        if self.take("(") && !self.take(")") {
+                            loop {
+                                payload.push(self.ty()?);
+                                if self.take(")") {
+                                    break;
+                                }
+                                self.need(",")?;
+                            }
+                        }
+                        variants.push((variant, payload));
+                        let _ = self.take(",");
+                    }
+                    let loc = Box::new(Loc::named(self.span_since(decl_start), &name));
+                    module.enums.push(EnumDecl {
+                        name: name.clone(),
+                        variants,
+                        loc,
+                    });
+                    self.types.insert(name.clone(), Ty::Enum(name));
+                    return Ok(());
+                }
+                if self.take("type") {
+                    if is_entry {
+                        return Err("entry must be followed by fn or proc".into());
+                    }
+                    let name = self.name()?;
+                    if module.imports.iter().any(|i| i.alias == name) {
+                        return Err(format!("name conflict with import alias {name}").into());
+                    }
+                    if module.funs.iter().any(|f| f.name == name)
+                        || module.procs.iter().any(|p| p.name == name)
+                        || module.consts.iter().any(|c| c.name == name)
+                        || self.types.contains_key(&name)
+                    {
+                        return Err(format!("duplicate {name}").into());
+                    }
+                    self.need("=")?;
+                    let t = self.ty()?;
+                    if matches!(t, Ty::Bool | Ty::Int(None, None) | Ty::Array(_)) {
+                        return Err("expected range".into());
+                    }
+                    module.aliases.push((name.clone(), t.clone()));
+                    self.types.insert(name, t);
+                    return Ok(());
+                }
+                let is_proc = self.take("proc");
+                if !is_proc {
+                    self.need("fn")?;
                 }
                 let name = self.name()?;
                 if module.imports.iter().any(|i| i.alias == name) {
@@ -1192,168 +1282,159 @@ impl Parser {
                 }
                 if module.funs.iter().any(|f| f.name == name)
                     || module.procs.iter().any(|p| p.name == name)
-                    || module.records.iter().any(|r| r.name == name)
-                    || module.enums.iter().any(|e| e.name == name)
                     || module.consts.iter().any(|c| c.name == name)
                     || self.types.contains_key(&name)
                 {
                     return Err(format!("duplicate {name}").into());
                 }
-                self.need("{")?;
-                let mut variants: Vec<(String, Vec<Ty>)> = vec![];
-                loop {
-                    if self.take("}") {
-                        break;
+                if is_entry && entry_seen {
+                    return Err("multiple entry functions".into());
+                }
+                entry_seen |= is_entry;
+                self.need("(")?;
+                let mut args: Vec<(String, Ty)> = vec![];
+                if !self.take(")") {
+                    loop {
+                        let k = self.name()?;
+                        if args.iter().any(|(n, _)| n == &k) {
+                            return Err("duplicate parameter".into());
+                        }
+                        self.need(":")?;
+                        args.push((k, self.ty()?));
+                        if self.take(")") {
+                            break;
+                        }
+                        self.need(",")?
                     }
-                    let variant = self.variant_name()?;
-                    if variants.iter().any(|(n, _)| n == &variant) {
-                        return Err(format!("duplicate variant {variant}").into());
-                    }
-                    let mut payload = vec![];
-                    if self.take("(") && !self.take(")") {
-                        loop {
-                            payload.push(self.ty()?);
-                            if self.take(")") {
-                                break;
-                            }
-                            self.need(",")?;
+                }
+                if is_proc {
+                    let out = if self.take("->") {
+                        Some(self.ty()?)
+                    } else {
+                        None
+                    };
+                    let mut p = leaf("true");
+                    let mut q = leaf("true");
+                    let mut q_seen = false;
+                    let mut decreases = None;
+                    let mut reads = vec![];
+                    let mut modifies = vec![];
+                    let mut effects = vec![];
+                    let mut requires_span = Span::default();
+                    let mut ensures_span = Span::default();
+                    loop {
+                        let clause_start = self.i;
+                        if self.take("require") || self.take("requires") {
+                            p = both(p, self.expr(0)?);
+                            requires_span = requires_span.merge(self.span_since(clause_start));
+                        } else if self.take("ensure") || self.take("ensures") {
+                            let e = self.expr(0)?;
+                            q = if q_seen { both(q, e) } else { e };
+                            q_seen = true;
+                            ensures_span = ensures_span.merge(self.span_since(clause_start));
+                        } else if self.take("decreases") {
+                            decreases = Some(self.expr(0)?);
+                        } else if self.take("reads") {
+                            self.parse_names(&mut reads)?;
+                        } else if self.take("modifies") {
+                            self.parse_names(&mut modifies)?;
+                        } else if self.take("effects") {
+                            self.parse_names(&mut effects)?;
+                        } else {
+                            break;
                         }
                     }
-                    variants.push((variant, payload));
-                    let _ = self.take(",");
-                }
-                let loc = Box::new(Loc::named(self.span_since(decl_start), &name));
-                module.enums.push(EnumDecl {
-                    name: name.clone(),
-                    variants,
-                    loc,
-                });
-                self.types.insert(name.clone(), Ty::Enum(name));
-                continue;
-            }
-            if self.take("type") {
-                if is_entry {
-                    return Err("entry must be followed by fn or proc".into());
-                }
-                let name = self.name()?;
-                if module.imports.iter().any(|i| i.alias == name) {
-                    return Err(format!("name conflict with import alias {name}").into());
-                }
-                if module.funs.iter().any(|f| f.name == name)
-                    || module.procs.iter().any(|p| p.name == name)
-                    || module.consts.iter().any(|c| c.name == name)
-                    || self.types.contains_key(&name)
-                {
-                    return Err(format!("duplicate {name}").into());
-                }
-                self.need("=")?;
-                let t = self.ty()?;
-                if matches!(t, Ty::Bool | Ty::Int(None, None) | Ty::Array(_)) {
-                    return Err("expected range".into());
-                }
-                module.aliases.push((name.clone(), t.clone()));
-                self.types.insert(name, t);
-                continue;
-            }
-            let is_proc = self.take("proc");
-            if !is_proc {
-                self.need("fn")?;
-            }
-            let name = self.name()?;
-            if module.imports.iter().any(|i| i.alias == name) {
-                return Err(format!("name conflict with import alias {name}").into());
-            }
-            if module.funs.iter().any(|f| f.name == name)
-                || module.procs.iter().any(|p| p.name == name)
-                || module.consts.iter().any(|c| c.name == name)
-                || self.types.contains_key(&name)
-            {
-                return Err(format!("duplicate {name}").into());
-            }
-            if is_entry && entry_seen {
-                return Err("multiple entry functions".into());
-            }
-            entry_seen |= is_entry;
-            self.need("(")?;
-            let mut args: Vec<(String, Ty)> = vec![];
-            if !self.take(")") {
-                loop {
-                    let k = self.name()?;
-                    if args.iter().any(|(n, _)| n == &k) {
-                        return Err("duplicate parameter".into());
+                    if is_extern {
+                        if is_entry {
+                            return Err("entry cannot be extern".into());
+                        }
+                        if decreases.is_some() || !reads.is_empty() || !modifies.is_empty() {
+                            return Err(
+                                "extern proc cannot declare decreases, reads or modifies".into()
+                            );
+                        }
+                        if effects.is_empty() {
+                            return Err("extern proc must declare effects".into());
+                        }
+                    } else if !q_seen {
+                        return Err("ensure required".into());
                     }
-                    self.need(":")?;
-                    args.push((k, self.ty()?));
-                    if self.take(")") {
-                        break;
-                    }
-                    self.need(",")?
+                    budget::charge(&p)?;
+                    budget::charge(&q)?;
+                    let block_start = self.i;
+                    let body = if is_extern {
+                        vec![]
+                    } else {
+                        self.parse_block()?
+                    };
+                    let body_span = if is_extern {
+                        self.span_since(decl_start)
+                    } else {
+                        self.span_since(block_start)
+                    };
+                    let loc = Box::new(Loc {
+                        symbol: name.clone(),
+                        span: self.span_since(decl_start),
+                        requires_span,
+                        ensures_span,
+                        body_span,
+                        ..Default::default()
+                    });
+                    module.procs.push(Proc {
+                        name,
+                        args,
+                        out,
+                        p,
+                        q,
+                        decreases,
+                        reads,
+                        modifies,
+                        effects,
+                        body,
+                        entry: is_entry,
+                        external: is_extern,
+                        loc,
+                    });
+                    return Ok(());
                 }
-            }
-            if is_proc {
-                let out = if self.take("->") {
-                    Some(self.ty()?)
+                self.need("->")?;
+                let out = self.ty()?;
+                let mut p = leaf("true");
+                let mut requires_span = Span::default();
+                while self.peek() == "require" || self.peek() == "requires" {
+                    let start = self.i;
+                    self.i += 1;
+                    p = both(p, self.expr(0)?);
+                    requires_span = requires_span.merge(self.span_since(start));
+                }
+                if !(self.take("ensure") || self.take("ensures")) {
+                    return Err("expected ensure".into());
+                }
+                let ensure_start = self.i - 1;
+                let mut q = self.expr(0)?;
+                let mut ensures_span = self.span_since(ensure_start);
+                while self.peek() == "ensure" || self.peek() == "ensures" {
+                    let start = self.i;
+                    self.i += 1;
+                    q = both(q, self.expr(0)?);
+                    ensures_span = ensures_span.merge(self.span_since(start));
+                }
+                let decreases = if self.take("decreases") {
+                    Some(self.expr(0)?)
                 } else {
                     None
                 };
-                let mut p = leaf("true");
-                let mut q = leaf("true");
-                let mut q_seen = false;
-                let mut decreases = None;
-                let mut reads = vec![];
-                let mut modifies = vec![];
-                let mut effects = vec![];
-                let mut requires_span = Span::default();
-                let mut ensures_span = Span::default();
-                loop {
-                    let clause_start = self.i;
-                    if self.take("require") || self.take("requires") {
-                        p = both(p, self.expr(0)?);
-                        requires_span = requires_span.merge(self.span_since(clause_start));
-                    } else if self.take("ensure") || self.take("ensures") {
-                        let e = self.expr(0)?;
-                        q = if q_seen { both(q, e) } else { e };
-                        q_seen = true;
-                        ensures_span = ensures_span.merge(self.span_since(clause_start));
-                    } else if self.take("decreases") {
-                        decreases = Some(self.expr(0)?);
-                    } else if self.take("reads") {
-                        self.parse_names(&mut reads)?;
-                    } else if self.take("modifies") {
-                        self.parse_names(&mut modifies)?;
-                    } else if self.take("effects") {
-                        self.parse_names(&mut effects)?;
-                    } else {
-                        break;
-                    }
-                }
-                if is_extern {
-                    if is_entry {
-                        return Err("entry cannot be extern".into());
-                    }
-                    if decreases.is_some() || !reads.is_empty() || !modifies.is_empty() {
-                        return Err(
-                            "extern proc cannot declare decreases, reads or modifies".into()
-                        );
-                    }
-                    if effects.is_empty() {
-                        return Err("extern proc must declare effects".into());
-                    }
-                } else if !q_seen {
-                    return Err("ensure required".into());
-                }
                 budget::charge(&p)?;
                 budget::charge(&q)?;
-                let block_start = self.i;
-                let body = if is_extern {
-                    vec![]
+                let mut body_span = Span::default();
+                let body = if self.peek() == "body" {
+                    let start = self.i;
+                    self.i += 1;
+                    let value = self.expr(0)?;
+                    body_span = self.span_since(start);
+                    Some(value)
                 } else {
-                    self.parse_block()?
-                };
-                let body_span = if is_extern {
-                    self.span_since(decl_start)
-                } else {
-                    self.span_since(block_start)
+                    None
                 };
                 let loc = Box::new(Loc {
                     symbol: name.clone(),
@@ -1363,83 +1444,51 @@ impl Parser {
                     body_span,
                     ..Default::default()
                 });
-                module.procs.push(Proc {
+                module.funs.push(Fun {
                     name,
                     args,
                     out,
                     p,
                     q,
                     decreases,
-                    reads,
-                    modifies,
-                    effects,
                     body,
                     entry: is_entry,
-                    external: is_extern,
                     loc,
                 });
-                continue;
+                Ok(())
+            })();
+            match item {
+                Ok(()) => {}
+                Err(error) => {
+                    if !recover {
+                        return Err(error);
+                    }
+                    if matches!(error.kind, Kind::Budget | Kind::Internal) {
+                        return Err(error);
+                    }
+                    let original_span = error.span();
+                    let span = original_span.unwrap_or_else(|| self.current_span());
+                    let diagnostic = error
+                        .coerce_kind(Kind::Syntax)
+                        .with_span(span)
+                        .context(format!("token {}", self.i + 1));
+                    errors.push(diagnostic);
+                    if let Some(span) = original_span
+                        && let Some(index) = self
+                            .spans
+                            .iter()
+                            .position(|item| item.start.byte == span.start.byte)
+                        && index < self.i
+                        && is_item_start(&self.t[index])
+                    {
+                        self.i = index;
+                    }
+                    self.recover_item(decl_start);
+                }
             }
-            self.need("->")?;
-            let out = self.ty()?;
-            let mut p = leaf("true");
-            let mut requires_span = Span::default();
-            while self.peek() == "require" || self.peek() == "requires" {
-                let start = self.i;
-                self.i += 1;
-                p = both(p, self.expr(0)?);
-                requires_span = requires_span.merge(self.span_since(start));
-            }
-            if !(self.take("ensure") || self.take("ensures")) {
-                return Err("expected ensure".into());
-            }
-            let ensure_start = self.i - 1;
-            let mut q = self.expr(0)?;
-            let mut ensures_span = self.span_since(ensure_start);
-            while self.peek() == "ensure" || self.peek() == "ensures" {
-                let start = self.i;
-                self.i += 1;
-                q = both(q, self.expr(0)?);
-                ensures_span = ensures_span.merge(self.span_since(start));
-            }
-            let decreases = if self.take("decreases") {
-                Some(self.expr(0)?)
-            } else {
-                None
-            };
-            budget::charge(&p)?;
-            budget::charge(&q)?;
-            let mut body_span = Span::default();
-            let body = if self.peek() == "body" {
-                let start = self.i;
-                self.i += 1;
-                let value = self.expr(0)?;
-                body_span = self.span_since(start);
-                Some(value)
-            } else {
-                None
-            };
-            let loc = Box::new(Loc {
-                symbol: name.clone(),
-                span: self.span_since(decl_start),
-                requires_span,
-                ensures_span,
-                body_span,
-                ..Default::default()
-            });
-            module.funs.push(Fun {
-                name,
-                args,
-                out,
-                p,
-                q,
-                decreases,
-                body,
-                entry: is_entry,
-                loc,
-            });
         }
-        if module.funs.is_empty()
+        if errors.is_empty()
+            && module.funs.is_empty()
             && module.procs.is_empty()
             && module.consts.is_empty()
             && module.records.is_empty()
@@ -1450,11 +1499,39 @@ impl Parser {
         {
             return Err("no functions".into());
         }
-        Ok(module)
+        Ok((module, errors))
+    }
+    fn recover_item(&mut self, decl_start: usize) {
+        if self.i < self.t.len() && !(self.i > decl_start && is_item_start(&self.t[self.i])) {
+            self.i += 1;
+        }
+        while self.i < self.t.len() && !is_item_start(&self.t[self.i]) {
+            self.i += 1;
+        }
     }
 }
 fn ident(s: &str) -> bool {
     s.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+}
+fn is_item_start(token: &str) -> bool {
+    matches!(
+        token,
+        "import"
+            | "const"
+            | "service"
+            | "entry"
+            | "extern"
+            | "record"
+            | "enum"
+            | "type"
+            | "fn"
+            | "proc"
+    )
+}
+fn is_reserved_keyword(s: &str) -> bool {
+    "fn proc type entry extern Array Integer Bool Text String Slice Option Result true false if then else not and or in result require requires ensure ensures var let while invariant decreases assert return reads modifies effects forall exists old length call break continue record enum match import as const"
+        .split_whitespace()
+        .any(|w| w == s)
 }
 fn encode_ty(ty: &Ty) -> String {
     match ty {
@@ -1599,7 +1676,9 @@ fn source_full_span(src: &str) -> Span {
         end: end_position(src),
     }
 }
-fn lex_source(src: &str) -> R<(Vec<String>, Vec<Span>, Span)> {
+type LexModeResult = (Vec<String>, Vec<Span>, Span, Vec<Diagnostic>);
+
+fn lex_source_mode(src: &str, recover: bool) -> R<LexModeResult> {
     budget::source(src.len()).map_err(|e| {
         if e.has_span() {
             e
@@ -1609,6 +1688,7 @@ fn lex_source(src: &str) -> R<(Vec<String>, Vec<Span>, Span)> {
     })?;
     let mut t = vec![];
     let mut spans = vec![];
+    let mut errors = Vec::new();
     let mut i = 0usize;
     let mut line = 1u32;
     let mut column = 1u32;
@@ -1652,6 +1732,7 @@ fn lex_source(src: &str) -> R<(Vec<String>, Vec<Span>, Span)> {
             let mut j = 1usize;
             let mut text = String::new();
             let mut closed = false;
+            let mut unterminated_escape = false;
             while j < rest.len() {
                 let ch = rest[j..].chars().next().expect("string char");
                 if ch == '"' {
@@ -1664,7 +1745,7 @@ fn lex_source(src: &str) -> R<(Vec<String>, Vec<Span>, Span)> {
                         let mut end_line = line;
                         let mut end_col = column;
                         advance_position(&rest[..j], &mut end_line, &mut end_col);
-                        return Err(Diagnostic::lex(
+                        let diagnostic = Diagnostic::lex(
                             "unterminated string escape",
                             Span {
                                 start: start_pos,
@@ -1674,7 +1755,14 @@ fn lex_source(src: &str) -> R<(Vec<String>, Vec<Span>, Span)> {
                                     byte: i + j,
                                 },
                             },
-                        ));
+                        );
+                        if !recover {
+                            return Err(diagnostic);
+                        }
+                        errors.push(diagnostic);
+                        unterminated_escape = true;
+                        j = rest.len();
+                        break;
                     };
                     let consumed = 1 + esc.len_utf8();
                     j += consumed;
@@ -1689,7 +1777,7 @@ fn lex_source(src: &str) -> R<(Vec<String>, Vec<Span>, Span)> {
                             let mut end_line = line;
                             let mut end_col = column;
                             advance_position(&rest[..j], &mut end_line, &mut end_col);
-                            return Err(Diagnostic::lex(
+                            let diagnostic = Diagnostic::lex(
                                 format!("unknown escape \\{other}"),
                                 Span {
                                     start: start_pos,
@@ -1699,7 +1787,12 @@ fn lex_source(src: &str) -> R<(Vec<String>, Vec<Span>, Span)> {
                                         byte: i + j,
                                     },
                                 },
-                            ));
+                            );
+                            if !recover {
+                                return Err(diagnostic);
+                            }
+                            errors.push(diagnostic);
+                            text.push(other);
                         }
                     }
                 } else {
@@ -1708,7 +1801,12 @@ fn lex_source(src: &str) -> R<(Vec<String>, Vec<Span>, Span)> {
                 }
             }
             if !closed {
-                return Err(Diagnostic::lex(
+                if unterminated_escape {
+                    advance_position(rest, &mut line, &mut column);
+                    i += rest.len();
+                    break;
+                }
+                let diagnostic = Diagnostic::lex(
                     "unterminated string literal",
                     Span {
                         start: start_pos,
@@ -1718,7 +1816,14 @@ fn lex_source(src: &str) -> R<(Vec<String>, Vec<Span>, Span)> {
                             byte: i + rest.len(),
                         },
                     },
-                ));
+                );
+                if !recover {
+                    return Err(diagnostic);
+                }
+                errors.push(diagnostic);
+                advance_position(rest, &mut line, &mut column);
+                i += rest.len();
+                break;
             }
             let mut end_line = line;
             let mut end_col = column;
@@ -1774,14 +1879,21 @@ fn lex_source(src: &str) -> R<(Vec<String>, Vec<Span>, Span)> {
             let mut end_line = line;
             let mut end_col = column;
             advance_position(&rest[..c.len_utf8()], &mut end_line, &mut end_col);
-            return Err(pos_error(
+            let diagnostic = pos_error(
                 format!("unexpected token {rest}"),
                 Position {
                     line: end_line,
                     column: end_col,
                     byte: i + c.len_utf8(),
                 },
-            ));
+            );
+            if !recover {
+                return Err(diagnostic);
+            }
+            errors.push(diagnostic);
+            advance_position(&rest[..c.len_utf8()], &mut line, &mut column);
+            i += c.len_utf8();
+            continue;
         };
         let mut end_line = line;
         let mut end_col = column;
@@ -1811,10 +1923,14 @@ fn lex_source(src: &str) -> R<(Vec<String>, Vec<Span>, Span)> {
             byte: i,
         },
     };
-    Ok((t, spans, eof))
+    Ok((t, spans, eof, errors))
 }
 fn parse_module(src: &str) -> R<Module> {
-    let (t, spans, eof) = lex_source(src)?;
+    parse_module_mode(src, false).map(|(module, _)| module)
+}
+
+fn parse_module_mode(src: &str, recover: bool) -> R<(Module, Vec<Diagnostic>)> {
+    let (t, spans, eof, lex_errors) = lex_source_mode(src, recover)?;
     let mut aliases = BTreeSet::new();
     for k in 0..t.len() {
         if t[k] == "import" && k + 1 < t.len() {
@@ -1843,8 +1959,8 @@ fn parse_module(src: &str) -> R<Module> {
         aliases,
         nesting: 0,
     };
-    match p.module() {
-        Ok(mut module) => {
+    match p.module_with_recovery(recover) {
+        Ok((mut module, parser_errors)) => {
             module.span = if p.spans.is_empty() {
                 eof
             } else {
@@ -1853,12 +1969,31 @@ fn parse_module(src: &str) -> R<Module> {
                     end: p.spans.last().expect("last span").end,
                 }
             };
-            Ok(module)
+            let mut errors = lex_errors;
+            errors.extend(parser_errors);
+            Ok((module, errors))
         }
         Err(m) => {
             let span = p.current_span();
             let m = m.coerce_kind(Kind::Syntax).with_span(span);
             Err(m.context(format!("token {}", p.i + 1)))
+        }
+    }
+}
+
+fn parse_module_all(src: &str) -> (Module, Vec<Diagnostic>) {
+    match parse_module_mode(src, true) {
+        Ok(result) => result,
+        Err(error) => {
+            let span = error
+                .span()
+                .filter(|span| !span.is_empty())
+                .unwrap_or_else(|| source_full_span(src));
+            let module = Module {
+                span: source_full_span(src),
+                ..Default::default()
+            };
+            (module, vec![error.with_span(span)])
         }
     }
 }

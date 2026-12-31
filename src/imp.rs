@@ -173,7 +173,7 @@ fn check_expr(
     expected: Option<&Ty>,
 ) -> R<Ty> {
     budget::tick()?;
-    let op = x.0.as_str();
+    let (op, _) = split_node_id(x.0.as_str());
     if op == "text_lit" {
         if x.1.len() != 1 || !x.1[0].1.is_empty() {
             return Err("malformed text literal".into());
@@ -1128,7 +1128,7 @@ fn check_stmts(
                     loop_depth + 1,
                 )?;
             }
-            Stmt::Assert(cond) => {
+            Stmt::Assert(cond, _) => {
                 let env = env_of(vars);
                 if check_expr(cond, &env, ctx, &Map::new(), false, false, Some(&Ty::Bool))?
                     != Ty::Bool
@@ -1319,7 +1319,7 @@ fn check_stmts(
     Ok(())
 }
 
-fn typecheck_module(module: &Module) -> R<()> {
+fn typecheck_module_collect(module: &Module, all_errors: bool) -> Vec<Diagnostic> {
     let funs: Map<String, Fun> = module
         .funs
         .iter()
@@ -1332,34 +1332,59 @@ fn typecheck_module(module: &Module) -> R<()> {
         .collect();
     let records: Map<String, RecordDecl> = all_records_map(module);
     let enums: Map<String, EnumDecl> = builtin_enums_map(module);
-    for rec in &module.records {
-        (|| -> R<()> {
-            if rec.fields.is_empty() {
-                return Err(format!("{}: record must have at least one field", rec.name).into());
-            }
-            Ok(())
-        })()
-        .map_err(|e| locate_type(e, &rec.loc, &rec.name))?;
-    }
-    for decl in &module.enums {
-        (|| -> R<()> {
-            if decl.variants.is_empty() {
-                return Err(format!("{}: enum must have at least one variant", decl.name).into());
-            }
-            Ok(())
-        })()
-        .map_err(|e| locate_type(e, &decl.loc, &decl.name))?;
-    }
-    for p in &module.procs {
-        (|| -> R<()> {
-            for effect in &p.effects {
-                if !registry::is_known_effect(effect) {
-                    return Err(format!("{}: unknown effect {effect}", p.name).into());
+    let mut errors: Vec<Diagnostic> = Vec::new();
+    macro_rules! record {
+        ($result:expr, $loc:expr, $symbol:expr) => {{
+            let result: R<()> = $result;
+            if let Err(error) = result {
+                let located = locate_type(error, $loc, $symbol);
+                let fatal = matches!(located.kind, Kind::Budget | Kind::Internal);
+                errors.push(located);
+                if !all_errors || fatal {
+                    return errors;
                 }
             }
-            Ok(())
-        })()
-        .map_err(|e| locate_type(e, &p.loc, &p.name))?;
+        }};
+    }
+    for rec in &module.records {
+        record!(
+            (|| -> R<()> {
+                if rec.fields.is_empty() {
+                    return Err(format!("{}: record must have at least one field", rec.name).into());
+                }
+                Ok(())
+            })(),
+            &rec.loc,
+            &rec.name
+        );
+    }
+    for decl in &module.enums {
+        record!(
+            (|| -> R<()> {
+                if decl.variants.is_empty() {
+                    return Err(
+                        format!("{}: enum must have at least one variant", decl.name).into(),
+                    );
+                }
+                Ok(())
+            })(),
+            &decl.loc,
+            &decl.name
+        );
+    }
+    for p in &module.procs {
+        record!(
+            (|| -> R<()> {
+                for effect in &p.effects {
+                    if !registry::is_known_effect(effect) {
+                        return Err(format!("{}: unknown effect {effect}", p.name).into());
+                    }
+                }
+                Ok(())
+            })(),
+            &p.loc,
+            &p.name
+        );
     }
     let ctx = TypeCtx {
         funs: &funs,
@@ -1367,18 +1392,21 @@ fn typecheck_module(module: &Module) -> R<()> {
         enums: &enums,
     };
     for rec in &module.records {
-        (|| -> R<()> {
-            let env: Map<String, Ty> = rec.fields.iter().cloned().collect();
-            for inv in &rec.invariants {
-                if check_expr(inv, &env, &ctx, &Map::new(), false, true, Some(&Ty::Bool))?
-                    != Ty::Bool
-                {
-                    return Err(format!("{}: record invariant must be Bool", rec.name).into());
+        record!(
+            (|| -> R<()> {
+                let env: Map<String, Ty> = rec.fields.iter().cloned().collect();
+                for inv in &rec.invariants {
+                    if check_expr(inv, &env, &ctx, &Map::new(), false, true, Some(&Ty::Bool))?
+                        != Ty::Bool
+                    {
+                        return Err(format!("{}: record invariant must be Bool", rec.name).into());
+                    }
                 }
-            }
-            Ok(())
-        })()
-        .map_err(|e| locate_type(e, &rec.loc, &rec.name))?;
+                Ok(())
+            })(),
+            &rec.loc,
+            &rec.name
+        );
     }
     fn unsupported_entry_ty(t: &Ty) -> bool {
         matches!(
@@ -1393,167 +1421,249 @@ fn typecheck_module(module: &Module) -> R<()> {
         )
     }
     for f in &module.funs {
-        (|| -> R<()> {
-            if f.entry
-                && (unsupported_entry_ty(&f.out)
-                    || f.args.iter().any(|(_, t)| unsupported_entry_ty(t)))
-            {
-                return Err(format!(
-                    "{}: record/enum entry parameters and results are not supported in this slice",
-                    f.name
-                )
-                .into());
-            }
-            let env: Map<String, Ty> = f.args.iter().cloned().collect();
-            if check_expr(&f.p, &env, &ctx, &Map::new(), false, false, Some(&Ty::Bool))? != Ty::Bool
-            {
-                return Err(format!("{}: require must be Bool", f.name).into());
-            }
-            let mut qenv = env.clone();
-            qenv.insert("result".into(), f.out.clone());
-            if check_expr(&f.q, &qenv, &ctx, &Map::new(), false, true, Some(&Ty::Bool))? != Ty::Bool
-            {
-                return Err(format!("{}: ensure must be Bool", f.name).into());
-            }
-            let body = f
-                .body
-                .as_ref()
-                .ok_or_else(|| format!("{}: explicit body required in stage 4", f.name))?;
-            let actual = check_expr(body, &env, &ctx, &Map::new(), false, false, Some(&f.out))?;
-            if !kind_compatible(&actual, &f.out) {
-                return Err(format!("{}: body type mismatch", f.name).into());
-            }
-            if let Some(dec) = &f.decreases
-                && !kind_compatible(
-                    &check_expr(dec, &env, &ctx, &Map::new(), false, false, None)?,
-                    &int_ty(),
-                )
-            {
-                return Err(format!("{}: decreases must be Integer", f.name).into());
-            }
-            Ok(())
-        })()
-        .map_err(|e| locate_type(e, &f.loc, &f.name))?;
-    }
-    for p in &module.procs {
-        (|| -> R<()> {
-            if p.external && p.args.len() > 8 {
-                return Err(format!(
-                    "{}: extern proc supports at most 8 parameters in this slice",
-                    p.name
-                )
-                .into());
-            }
-            if p.external && p.entry {
-                return Err(format!("{}: entry cannot be extern", p.name).into());
-            }
-            if p.entry
-                && (p.out.as_ref().is_some_and(unsupported_entry_ty)
-                    || p.args.iter().any(|(_, t)| unsupported_entry_ty(t)))
-            {
-                return Err(format!(
-                    "{}: record/enum entry parameters and results are not supported in this slice",
-                    p.name
-                )
-                .into());
-            }
-            let env: Map<String, Ty> = p.args.iter().cloned().collect();
-            let array_params: Vec<String> = p
-                .args
-                .iter()
-                .filter(|(_, t)| t.array())
-                .map(|(n, _)| n.clone())
-                .collect();
-            for name in p.reads.iter().chain(&p.modifies) {
-                if !array_params.iter().any(|a| a == name) {
-                    return Err(format!("{}: {name} is not an array parameter", p.name).into());
-                }
-            }
-            for name in &p.modifies {
-                if !array_params.iter().any(|a| a == name) {
-                    return Err(format!("{}: modifies {name} is not an array", p.name).into());
-                }
-            }
-            if let Some(t) = &p.out
-                && t.array()
-            {
-                return Err(
-                    format!("{}: array results are not supported in stage 4", p.name).into(),
-                );
-            }
-            if check_expr(&p.p, &env, &ctx, &Map::new(), false, false, Some(&Ty::Bool))? != Ty::Bool
-            {
-                return Err(format!("{}: require must be Bool", p.name).into());
-            }
-            let mut qenv = env.clone();
-            if let Some(t) = &p.out {
-                qenv.insert("result".into(), t.clone());
-            }
-            if check_expr(&p.q, &qenv, &ctx, &Map::new(), true, true, Some(&Ty::Bool))? != Ty::Bool
-            {
-                return Err(format!("{}: ensure must be Bool", p.name).into());
-            }
-            if let Some(dec) = &p.decreases
-                && !kind_compatible(
-                    &check_expr(dec, &env, &ctx, &Map::new(), false, false, None)?,
-                    &int_ty(),
-                )
-            {
-                return Err(format!("{}: decreases must be Integer", p.name).into());
-            }
-            let mut vars: Map<String, (Ty, bool)> = p
-                .args
-                .iter()
-                .map(|(n, t)| (n.clone(), (t.clone(), false)))
-                .collect();
-            let mut used_arrays = BTreeSet::new();
-            for c in [&p.p, &p.q] {
-                collect_array_names(c, &env, &mut used_arrays);
-                // Expressions may contain array names inside pure function calls;
-                // those arguments are still collected by their leaf names.
-            }
-            if let Some(dec) = &p.decreases {
-                collect_array_names(dec, &env, &mut used_arrays);
-            }
-            let mut used_effects = BTreeSet::new();
-            if !p.external {
-                check_stmts(
-                    &p.body,
-                    &mut vars,
-                    &array_params,
-                    &p.modifies,
-                    &ctx,
-                    &procs,
-                    &mut used_arrays,
-                    &mut used_effects,
-                    p.out.as_ref(),
-                    0,
-                )?;
-            }
-            for name in used_arrays {
-                if array_params.contains(&name)
-                    && !p.reads.contains(&name)
-                    && !p.modifies.contains(&name)
+        record!(
+            (|| -> R<()> {
+                if f.entry
+                    && (unsupported_entry_ty(&f.out)
+                        || f.args.iter().any(|(_, t)| unsupported_entry_ty(t)))
                 {
                     return Err(format!(
+                        "{}: record/enum entry parameters and results are not supported in this slice",
+                        f.name
+                    )
+                    .into());
+                }
+                Ok(())
+            })(),
+            &f.loc,
+            &f.name
+        );
+        let env: Map<String, Ty> = f.args.iter().cloned().collect();
+        record!(
+            (|| -> R<()> {
+                if check_expr(&f.p, &env, &ctx, &Map::new(), false, false, Some(&Ty::Bool))?
+                    != Ty::Bool
+                {
+                    return Err(format!("{}: require must be Bool", f.name).into());
+                }
+                Ok(())
+            })(),
+            &f.loc,
+            &f.name
+        );
+        let mut qenv = env.clone();
+        qenv.insert("result".into(), f.out.clone());
+        record!(
+            (|| -> R<()> {
+                if check_expr(&f.q, &qenv, &ctx, &Map::new(), false, true, Some(&Ty::Bool))?
+                    != Ty::Bool
+                {
+                    return Err(format!("{}: ensure must be Bool", f.name).into());
+                }
+                Ok(())
+            })(),
+            &f.loc,
+            &f.name
+        );
+        match f.body.as_ref() {
+            Some(body) => record!(
+                (|| -> R<()> {
+                    let actual =
+                        check_expr(body, &env, &ctx, &Map::new(), false, false, Some(&f.out))?;
+                    if !kind_compatible(&actual, &f.out) {
+                        return Err(format!("{}: body type mismatch", f.name).into());
+                    }
+                    Ok(())
+                })(),
+                &f.loc,
+                &f.name
+            ),
+            None => record!(
+                Err(format!("{}: explicit body required in stage 4", f.name).into()),
+                &f.loc,
+                &f.name
+            ),
+        }
+        if let Some(dec) = &f.decreases {
+            record!(
+                (|| -> R<()> {
+                    if !kind_compatible(
+                        &check_expr(dec, &env, &ctx, &Map::new(), false, false, None)?,
+                        &int_ty(),
+                    ) {
+                        return Err(format!("{}: decreases must be Integer", f.name).into());
+                    }
+                    Ok(())
+                })(),
+                &f.loc,
+                &f.name
+            );
+        }
+    }
+    for p in &module.procs {
+        record!(
+            (|| -> R<()> {
+                if p.external && p.args.len() > 8 {
+                    return Err(format!(
+                        "{}: extern proc supports at most 8 parameters in this slice",
+                        p.name
+                    )
+                    .into());
+                }
+                if p.external && p.entry {
+                    return Err(format!("{}: entry cannot be extern", p.name).into());
+                }
+                if p.entry
+                    && (p.out.as_ref().is_some_and(unsupported_entry_ty)
+                        || p.args.iter().any(|(_, t)| unsupported_entry_ty(t)))
+                {
+                    return Err(format!(
+                        "{}: record/enum entry parameters and results are not supported in this slice",
+                        p.name
+                    )
+                    .into());
+                }
+                let array_params: Vec<String> = p
+                    .args
+                    .iter()
+                    .filter(|(_, t)| t.array())
+                    .map(|(n, _)| n.clone())
+                    .collect();
+                for name in p.reads.iter().chain(&p.modifies) {
+                    if !array_params.iter().any(|a| a == name) {
+                        return Err(format!("{}: {name} is not an array parameter", p.name).into());
+                    }
+                }
+                for name in &p.modifies {
+                    if !array_params.iter().any(|a| a == name) {
+                        return Err(format!("{}: modifies {name} is not an array", p.name).into());
+                    }
+                }
+                if let Some(t) = &p.out
+                    && t.array()
+                {
+                    return Err(
+                        format!("{}: array results are not supported in stage 4", p.name).into(),
+                    );
+                }
+                Ok(())
+            })(),
+            &p.loc,
+            &p.name
+        );
+        let env: Map<String, Ty> = p.args.iter().cloned().collect();
+        let array_params: Vec<String> = p
+            .args
+            .iter()
+            .filter(|(_, t)| t.array())
+            .map(|(n, _)| n.clone())
+            .collect();
+        record!(
+            (|| -> R<()> {
+                if check_expr(&p.p, &env, &ctx, &Map::new(), false, false, Some(&Ty::Bool))?
+                    != Ty::Bool
+                {
+                    return Err(format!("{}: require must be Bool", p.name).into());
+                }
+                Ok(())
+            })(),
+            &p.loc,
+            &p.name
+        );
+        let mut qenv = env.clone();
+        if let Some(t) = &p.out {
+            qenv.insert("result".into(), t.clone());
+        }
+        record!(
+            (|| -> R<()> {
+                if check_expr(&p.q, &qenv, &ctx, &Map::new(), true, true, Some(&Ty::Bool))?
+                    != Ty::Bool
+                {
+                    return Err(format!("{}: ensure must be Bool", p.name).into());
+                }
+                Ok(())
+            })(),
+            &p.loc,
+            &p.name
+        );
+        if let Some(dec) = &p.decreases {
+            record!(
+                (|| -> R<()> {
+                    if !kind_compatible(
+                        &check_expr(dec, &env, &ctx, &Map::new(), false, false, None)?,
+                        &int_ty(),
+                    ) {
+                        return Err(format!("{}: decreases must be Integer", p.name).into());
+                    }
+                    Ok(())
+                })(),
+                &p.loc,
+                &p.name
+            );
+        }
+        let mut vars: Map<String, (Ty, bool)> = p
+            .args
+            .iter()
+            .map(|(n, t)| (n.clone(), (t.clone(), false)))
+            .collect();
+        let mut used_arrays = BTreeSet::new();
+        for c in [&p.p, &p.q] {
+            collect_array_names(c, &env, &mut used_arrays);
+            // Expressions may contain array names inside pure function calls;
+            // those arguments are still collected by their leaf names.
+        }
+        if let Some(dec) = &p.decreases {
+            collect_array_names(dec, &env, &mut used_arrays);
+        }
+        let mut used_effects = BTreeSet::new();
+        if !p.external {
+            let body_errors = typecheck_proc_body(
+                p,
+                &mut vars,
+                &array_params,
+                &ctx,
+                &procs,
+                &mut used_arrays,
+                &mut used_effects,
+            );
+            if let Err(error) = body_errors {
+                let located = locate_type(error, &p.loc, &p.name);
+                let fatal = matches!(located.kind, Kind::Budget | Kind::Internal);
+                errors.push(located);
+                if !all_errors || fatal {
+                    return errors;
+                }
+            }
+        }
+        for name in used_arrays {
+            if array_params.contains(&name)
+                && !p.reads.contains(&name)
+                && !p.modifies.contains(&name)
+            {
+                record!(
+                    Err(format!(
                         "{}: array {name} must be listed in reads or modifies",
                         p.name
                     )
-                    .into());
-                }
+                    .into()),
+                    &p.loc,
+                    &p.name
+                );
             }
-            for effect in used_effects {
-                if !p.effects.contains(&effect) {
-                    return Err(format!(
+        }
+        for effect in used_effects {
+            if !p.effects.contains(&effect) {
+                record!(
+                    Err(format!(
                         "{}: effect {effect} is used but not declared; add effects {effect}",
                         p.name
                     )
-                    .into());
-                }
+                    .into()),
+                    &p.loc,
+                    &p.name
+                );
             }
-            Ok(())
-        })()
-        .map_err(|e| locate_type(e, &p.loc, &p.name))?;
+        }
     }
     // Self-recursion is allowed only with a decreases measure; mutual
     // recursion cycles are rejected in this slice.
@@ -1577,7 +1687,8 @@ fn typecheck_module(module: &Module) -> R<()> {
         }
     }
     fn collect_expr_calls(x: &E, out: &mut BTreeSet<String>) {
-        if let Some(name) = x.0.strip_prefix('@')
+        let (op, _) = split_node_id(x.0.as_str());
+        if let Some(name) = op.strip_prefix('@')
             && !registry::is_builtin_function(name)
         {
             out.insert(name.to_string());
@@ -1612,11 +1723,11 @@ fn typecheck_module(module: &Module) -> R<()> {
         let mut calls = BTreeSet::new();
         collect_calls(&p.body, &mut calls);
         if calls.contains(&p.name) && p.decreases.is_none() {
-            return Err(locate_type(
-                format!("{}: recursive call requires decreases", p.name).into(),
+            record!(
+                Err(format!("{}: recursive call requires decreases", p.name).into()),
                 &p.loc,
-                &p.name,
-            ));
+                &p.name
+            );
         }
         calls.remove(&p.name);
         graph.insert(p.name.clone(), calls);
@@ -1624,8 +1735,11 @@ fn typecheck_module(module: &Module) -> R<()> {
     let mut visiting = BTreeSet::new();
     let mut done = BTreeSet::new();
     for p in &module.procs {
-        visit(&p.name, &graph, &mut visiting, &mut done)
-            .map_err(|e| locate_type(e, &p.loc, &p.name))?;
+        record!(
+            visit(&p.name, &graph, &mut visiting, &mut done),
+            &p.loc,
+            &p.name
+        );
     }
     let mut fun_graph = Map::new();
     for f in &module.funs {
@@ -1636,11 +1750,11 @@ fn typecheck_module(module: &Module) -> R<()> {
             collect_expr_calls(body, &mut calls);
         }
         if calls.contains(&f.name) && f.decreases.is_none() {
-            return Err(locate_type(
-                format!("{}: recursive call requires decreases", f.name).into(),
+            record!(
+                Err(format!("{}: recursive call requires decreases", f.name).into()),
                 &f.loc,
-                &f.name,
-            ));
+                &f.name
+            );
         }
         calls.remove(&f.name);
         fun_graph.insert(f.name.clone(), calls);
@@ -1648,11 +1762,45 @@ fn typecheck_module(module: &Module) -> R<()> {
     let mut visiting = BTreeSet::new();
     let mut done = BTreeSet::new();
     for f in &module.funs {
-        visit(&f.name, &fun_graph, &mut visiting, &mut done)
-            .map_err(|e| locate_type(e, &f.loc, &f.name))?;
+        record!(
+            visit(&f.name, &fun_graph, &mut visiting, &mut done),
+            &f.loc,
+            &f.name
+        );
     }
-    validate_services(module, &funs, &procs, &records, &enums)?;
-    Ok(())
+    record!(
+        validate_services(module, &funs, &procs, &records, &enums),
+        &Loc::default(),
+        ""
+    );
+    errors
+}
+
+pub(super) fn typecheck_module_errors(module: &Module) -> Vec<Diagnostic> {
+    typecheck_module_collect(module, true)
+}
+
+fn typecheck_proc_body(
+    p: &Proc,
+    vars: &mut Map<String, (Ty, bool)>,
+    array_params: &[String],
+    ctx: &TypeCtx<'_>,
+    procs: &Map<String, Proc>,
+    used_arrays: &mut BTreeSet<String>,
+    used_effects: &mut BTreeSet<String>,
+) -> R<()> {
+    check_stmts(
+        &p.body,
+        vars,
+        array_params,
+        &p.modifies,
+        ctx,
+        procs,
+        used_arrays,
+        used_effects,
+        p.out.as_ref(),
+        0,
+    )
 }
 
 fn service_ty_supported(
@@ -2014,6 +2162,37 @@ struct PendingSite {
     condition: String,
 }
 
+const SHORT_MIN_TEXT: &str = "-4611686018427387904";
+const SHORT_MAX_TEXT: &str = "4611686018427387903";
+
+fn short_range(term: &str) -> String {
+    format!("(and (<= {SHORT_MIN_TEXT} {term}) (<= {term} {SHORT_MAX_TEXT}))")
+}
+
+fn short_range_all(terms: &[&str]) -> String {
+    let mut out = "true".to_string();
+    for term in terms {
+        out = and_s(out, short_range(term));
+    }
+    out
+}
+
+#[derive(Clone)]
+struct PendingProof {
+    node_id: u64,
+    kind: ProofKind,
+    goal: String,
+    guards: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+struct ProofQuery {
+    node_id: u64,
+    kind: ProofKind,
+    assumptions: Vec<String>,
+    goal: String,
+}
+
 #[derive(Default)]
 struct SmtBuilder {
     datatypes: String,
@@ -2084,11 +2263,50 @@ struct Vc<'a> {
     current_measure: Option<String>,
     current_symbol: String,
     pending_sites: Vec<PendingSite>,
+    pending_proofs: Vec<PendingProof>,
+    proof_guards: Vec<String>,
+    proof_queries: Vec<ProofQuery>,
     rec_assumptions: Vec<String>,
     invariant_stack: Vec<String>,
 }
 
 impl Vc<'_> {
+    fn record_short_proof(
+        &mut self,
+        node_id: Option<u64>,
+        bound: &Map<String, SVal>,
+        kind: ProofKind,
+        goal: String,
+    ) {
+        if !bound.is_empty() {
+            return;
+        }
+        let Some(node_id) = node_id else {
+            return;
+        };
+        self.pending_proofs.push(PendingProof {
+            node_id,
+            kind,
+            goal,
+            guards: self.proof_guards.clone(),
+        });
+    }
+
+    fn flush_proofs(&mut self, assumptions: &[String]) {
+        for pending in self.pending_proofs.drain(..) {
+            let mut all = assumptions.to_vec();
+            all.extend(pending.guards);
+            let mut seen = BTreeSet::new();
+            all.retain(|item| seen.insert(item.clone()));
+            self.proof_queries.push(ProofQuery {
+                node_id: pending.node_id,
+                kind: pending.kind,
+                assumptions: all,
+                goal: pending.goal,
+            });
+        }
+    }
+
     fn take_sites(&mut self, goal: &str) -> Vec<(u64, ProofKind)> {
         let mut taken = Vec::new();
         self.pending_sites.retain(|site| {
@@ -2253,7 +2471,7 @@ impl Vc<'_> {
         result: Option<&SVal>,
     ) -> R<Ty> {
         budget::tick()?;
-        let op = x.0.as_str();
+        let (op, _) = split_node_id(x.0.as_str());
         if op == "text_lit" {
             return Ok(Ty::Text);
         }
@@ -2450,7 +2668,7 @@ impl Vc<'_> {
         expected: Option<&Ty>,
     ) -> R<(String, String)> {
         budget::tick()?;
-        let op = x.0.as_str();
+        let (op, node_id) = split_node_id(x.0.as_str());
         if op == "text_lit" {
             if x.1.len() != 1 || !x.1[0].1.is_empty() {
                 return Err("malformed text literal".into());
@@ -2568,6 +2786,13 @@ impl Vc<'_> {
                 let (hi, dhi) = self.encode(&x.1[2], state, old, bound, result)?;
                 let mut def = and_s(and_s(db, dlo), dhi);
                 let bounds = format!("(and (<= 0 {lo}) (<= {lo} {hi}) (<= {hi} (str.len {base})))");
+                if let Some(node_id) = node_id {
+                    self.pending_sites.push(PendingSite {
+                        node_id,
+                        kind: ProofKind::SliceRange,
+                        condition: bounds.clone(),
+                    });
+                }
                 def = and_s(def, bounds);
                 let term = format!("(str.substr {base} {lo} (- {hi} {lo}))");
                 return Ok((term, def));
@@ -2577,6 +2802,13 @@ impl Vc<'_> {
             let (hi, dhi) = self.encode(&x.1[2], state, old, bound, result)?;
             let mut def = and_s(and_s(da, dlo), dhi);
             let bounds = format!("(and (<= 0 {lo}) (<= {lo} {hi}) (<= {hi} {}))", arr.len);
+            if let Some(node_id) = node_id {
+                self.pending_sites.push(PendingSite {
+                    node_id,
+                    kind: ProofKind::SliceRange,
+                    condition: bounds.clone(),
+                });
+            }
             def = and_s(def, bounds);
             let key = arr_key(&arr.elem);
             let data = self.smt.slice_data(&arr.elem, &arr.elems, &lo, &hi)?;
@@ -2710,7 +2942,14 @@ impl Vc<'_> {
         match op {
             "neg" => {
                 let (a, da) = enc(self, &x.1[0])?;
-                Ok((format!("(- {a})"), da))
+                let term = format!("(- {a})");
+                self.record_short_proof(
+                    node_id,
+                    bound,
+                    ProofKind::ShortNeg,
+                    short_range_all(&[&a, &term]),
+                );
+                Ok((term, da))
             }
             "not" => {
                 let (a, da) = enc(self, &x.1[0])?;
@@ -2733,7 +2972,7 @@ impl Vc<'_> {
                 let (idx, di) = enc(self, &x.1[1])?;
                 let bounds = format!("(and (<= 0 {idx}) (< {idx} {}))", arr.len);
                 if matches!(base_ty, Ty::Array(_) | Ty::Slice(_))
-                    && let Some(node_id) = index_node_id(op)
+                    && let Some(node_id) = node_id
                 {
                     self.pending_sites.push(PendingSite {
                         node_id,
@@ -2802,10 +3041,17 @@ impl Vc<'_> {
                         .ok()
                         .or_else(|| self.infer_ty(&x.1[2], state, bound, result).ok())
                 });
-                let (a, da) =
-                    self.encode_typed(&x.1[1], state, old, bound, result, branch_ty.as_ref())?;
-                let (b, db) =
-                    self.encode_typed(&x.1[2], state, old, bound, result, branch_ty.as_ref())?;
+                let saved = self.proof_guards.len();
+                self.proof_guards.push(c.clone());
+                let then_result =
+                    self.encode_typed(&x.1[1], state, old, bound, result, branch_ty.as_ref());
+                self.proof_guards.truncate(saved);
+                let (a, da) = then_result?;
+                self.proof_guards.push(format!("(not {c})"));
+                let else_result =
+                    self.encode_typed(&x.1[2], state, old, bound, result, branch_ty.as_ref());
+                self.proof_guards.truncate(saved);
+                let (b, db) = else_result?;
                 Ok((
                     format!("(ite {c} {a} {b})"),
                     and_s(dc, format!("(ite {c} {da} {db})")),
@@ -2813,7 +3059,11 @@ impl Vc<'_> {
             }
             "and" => {
                 let (a, da) = enc(self, &x.1[0])?;
-                let (b, db) = enc(self, &x.1[1])?;
+                let saved = self.proof_guards.len();
+                self.proof_guards.push(a.clone());
+                let rhs = enc(self, &x.1[1]);
+                self.proof_guards.truncate(saved);
+                let (b, db) = rhs?;
                 Ok((
                     format!("(and {a} {b})"),
                     and_s(da, format!("(=> {a} {db})")),
@@ -2821,7 +3071,11 @@ impl Vc<'_> {
             }
             "or" => {
                 let (a, da) = enc(self, &x.1[0])?;
-                let (b, db) = enc(self, &x.1[1])?;
+                let saved = self.proof_guards.len();
+                self.proof_guards.push(format!("(not {a})"));
+                let rhs = enc(self, &x.1[1]);
+                self.proof_guards.truncate(saved);
+                let (b, db) = rhs?;
                 Ok((
                     format!("(or {a} {b})"),
                     and_s(da, format!("(=> (not {a}) {db})")),
@@ -2836,17 +3090,42 @@ impl Vc<'_> {
                 }
                 let (a, da) = enc(self, &x.1[0])?;
                 let (b, db) = enc(self, &x.1[1])?;
-                Ok((format!("(+ {a} {b})"), and_s(da, db)))
+                let term = format!("(+ {a} {b})");
+                self.record_short_proof(
+                    node_id,
+                    bound,
+                    ProofKind::ShortAdd,
+                    short_range_all(&[&a, &b, &term]),
+                );
+                Ok((term, and_s(da, db)))
             }
-            "-" | "*" | "==" | "!=" => {
+            "-" | "*" => {
                 let (a, da) = enc(self, &x.1[0])?;
                 let (b, db) = enc(self, &x.1[1])?;
-                let s = match op {
-                    "==" => "=",
-                    "!=" => "distinct",
-                    _ => op,
+                let term = format!("({op} {a} {b})");
+                let kind = if op == "-" {
+                    ProofKind::ShortSub
+                } else {
+                    ProofKind::ShortMul
                 };
-                Ok((format!("({s} {a} {b})"), and_s(da, db)))
+                self.record_short_proof(node_id, bound, kind, short_range_all(&[&a, &b, &term]));
+                Ok((term, and_s(da, db)))
+            }
+            "==" | "!=" => {
+                let lty = self.infer_ty(&x.1[0], state, bound, result)?;
+                let (a, da) = enc(self, &x.1[0])?;
+                let (b, db) = enc(self, &x.1[1])?;
+                let s = if op == "==" { "=" } else { "distinct" };
+                let term = format!("({s} {a} {b})");
+                if matches!(lty, Ty::Int(..)) {
+                    self.record_short_proof(
+                        node_id,
+                        bound,
+                        ProofKind::ShortCmp,
+                        short_range_all(&[&a, &b]),
+                    );
+                }
+                Ok((term, and_s(da, db)))
             }
             "<" | "<=" | ">" | ">=" => {
                 let lty = self.infer_ty(&x.1[0], state, bound, result)?;
@@ -2862,6 +3141,14 @@ impl Vc<'_> {
                 } else {
                     format!("({op} {a} {b})")
                 };
+                if matches!(lty, Ty::Int(..)) {
+                    self.record_short_proof(
+                        node_id,
+                        bound,
+                        ProofKind::ShortCmp,
+                        short_range_all(&[&a, &b]),
+                    );
+                }
                 Ok((term, and_s(da, db)))
             }
             "/" | "%" => {
@@ -2875,7 +3162,26 @@ impl Vc<'_> {
                 } else {
                     format!("(- {a} (* {b} {q}))")
                 };
-                Ok((term, and_s(and_s(da, db), format!("(distinct {b} 0)"))))
+                let nonzero = format!("(distinct {b} 0)");
+                if let Some(node_id) = node_id {
+                    self.pending_sites.push(PendingSite {
+                        node_id,
+                        kind: ProofKind::NonZeroDivisor,
+                        condition: nonzero.clone(),
+                    });
+                }
+                let safe_min = format!("(not (and (= {a} {SHORT_MIN_TEXT}) (= {b} -1)))");
+                let condition = and_s(
+                    short_range_all(&[&a, &b, &term]),
+                    and_s(nonzero.clone(), safe_min),
+                );
+                let kind = if op == "/" {
+                    ProofKind::ShortDiv
+                } else {
+                    ProofKind::ShortRem
+                };
+                self.record_short_proof(node_id, bound, kind, condition);
+                Ok((term, and_s(and_s(da, db), nonzero)))
             }
             "field" => {
                 if x.1.len() != 2 || !x.1[1].1.is_empty() {
@@ -3126,7 +3432,7 @@ impl Vc<'_> {
         result: Option<&SVal>,
         expected: Option<&Ty>,
     ) -> R<(String, String)> {
-        let op = x.0.as_str();
+        let (op, _) = split_node_id(x.0.as_str());
         if builtin_id(op) == Some(registry::BuiltinFn::TextIndexOf) {
             if x.1.len() != 2 {
                 return Err("text_index_of expects two arguments".into());
@@ -3472,6 +3778,7 @@ fn check_return(
             check_defined(vc, &ctx, def.clone(), "return value");
             let ctx2 = add_ctx(&ctx, &[def]);
             check_domain(vc, &ctx2, ty, &term, "return result domain")?;
+            vc.flush_proofs(&ctx2);
             let res = SVal {
                 term,
                 ty: ty.clone(),
@@ -3579,6 +3886,7 @@ fn exec_builtin_call(
         arg_terms.push(term);
     }
     let pre_ctx = add_ctx(&ctx, &arg_assumes);
+    vc.flush_proofs(&pre_ctx);
     use registry::BuiltinProc as P;
     match registry::builtin_proc_id(name) {
         Some(P::SleepMs) => {
@@ -3768,6 +4076,7 @@ fn exec_call(
             );
         }
     }
+    vc.flush_proofs(&ctx2);
     let (pterm, pdef) = encode_to_smt(vc, &callee.p, &callee_pre, None)?;
     check_defined(vc, &ctx2, pdef.clone(), "callee precondition definedness");
     check_goal(vc, &add_ctx(&ctx2, &[pdef]), pterm, "callee precondition");
@@ -3991,6 +4300,20 @@ fn exec_while(
         inv_loop_defs.push(d);
     }
     let (cond_term, cond_def) = encode_to_smt(vc, cond, &loop_state, None)?;
+    let mut cond_ctx = base.to_vec();
+    cond_ctx.extend(inv_loop_defs.iter().cloned());
+    cond_ctx.extend(inv_loop_terms.iter().cloned());
+    check_defined(
+        vc,
+        &cond_ctx,
+        cond_def.clone(),
+        "loop condition definedness",
+    );
+    let mut cond_proof_ctx = cond_ctx.clone();
+    if cond_def != "true" {
+        cond_proof_ctx.push(cond_def.clone());
+    }
+    vc.flush_proofs(&cond_proof_ctx);
     let mut head_assume = vec![];
     for d in &inv_loop_defs {
         if d != "true" {
@@ -4105,6 +4428,11 @@ fn exec_stmts(
                     let ctx2 = add_ctx(&ctx, &[def]);
                     check_domain(vc, &ctx2, ty, &term, "local initializer domain")?;
                     let dom = vc.domain(ty, &term)?;
+                    let mut proof_ctx = ctx2.clone();
+                    if dom != "true" {
+                        proof_ctx.push(dom.clone());
+                    }
+                    vc.flush_proofs(&proof_ctx);
                     let mut st = path.state.clone();
                     st.vars.insert(
                         name.clone(),
@@ -4136,6 +4464,11 @@ fn exec_stmts(
                     let ctx2 = add_ctx(&ctx, &[def]);
                     check_domain(vc, &ctx2, &target.ty, &term, "assignment domain")?;
                     let dom = vc.domain(&target.ty, &term)?;
+                    let mut proof_ctx = ctx2.clone();
+                    if dom != "true" {
+                        proof_ctx.push(dom.clone());
+                    }
+                    vc.flush_proofs(&proof_ctx);
                     let mut st = path.state.clone();
                     st.vars.insert(
                         name.clone(),
@@ -4170,7 +4503,7 @@ fn exec_stmts(
                     let (val, dv) = encode_expected(vc, value, &path.state, None, Some(&arr.elem))?;
                     check_defined(vc, &ctx, di.clone(), "array index definedness");
                     check_defined(vc, &ctx, dv.clone(), "array value definedness");
-                    let ctx2 = add_ctx(&ctx, &[di, dv]);
+                    let ctx2 = add_ctx(&ctx, &[di.clone(), dv.clone()]);
                     let bounds = format!("(and (<= 0 {idx}) (< {idx} {}))", arr.len);
                     if *node != 0 {
                         vc.pending_sites.push(PendingSite {
@@ -4181,6 +4514,7 @@ fn exec_stmts(
                     }
                     check_goal(vc, &ctx2, bounds, "array index bounds");
                     check_domain(vc, &ctx2, &arr.elem, &val, "array element domain")?;
+                    vc.flush_proofs(&add_ctx(&ctx, &[di, dv]));
                     let mut st = path.state.clone();
                     let new_elems = format!("(store {} {idx} {val})", arr.elems);
                     st.arrays.insert(
@@ -4197,10 +4531,18 @@ fn exec_stmts(
                         control: Control::Normal,
                     });
                 }
-                Stmt::Assert(cond) => {
+                Stmt::Assert(cond, node) => {
                     let (t, d) = encode_to_smt(vc, cond, &path.state, None)?;
                     check_defined(vc, &ctx, d.clone(), "assert definedness");
-                    let ctx2 = add_ctx(&ctx, &[d]);
+                    let ctx2 = add_ctx(&ctx, std::slice::from_ref(&d));
+                    vc.flush_proofs(&ctx2);
+                    if *node != 0 {
+                        vc.pending_sites.push(PendingSite {
+                            node_id: *node,
+                            kind: ProofKind::AssertTrue,
+                            condition: t.clone(),
+                        });
+                    }
                     check_goal(vc, &ctx2, t.clone(), "assertion");
                     let mut assume = path.assume;
                     assume.push(t);
@@ -4221,6 +4563,7 @@ fn exec_stmts(
                     let (ct, cd) = encode_to_smt(vc, cond, &path.state, None)?;
                     check_defined(vc, &ctx, cd.clone(), "if condition definedness");
                     let cond_ctx = add_ctx(&ctx, &[cd]);
+                    vc.flush_proofs(&cond_ctx);
                     let mut then_ctx = cond_ctx.clone();
                     then_ctx.push(ct.clone());
                     let mut then_path = Path {
@@ -4324,6 +4667,7 @@ fn verify_pure_function(vc: &mut Vc, f: &Fun) -> R<()> {
     let mut base2 = add_ctx(&base, &[bd]);
     base2.extend(vc.rec_assumptions.clone());
     check_domain(vc, &base2, &f.out, &bt, "body result domain")?;
+    vc.flush_proofs(&base2);
     let result = SVal {
         term: bt,
         ty: f.out.clone(),
@@ -4436,7 +4780,131 @@ fn verify_proc(vc: &mut Vc, proc: &Proc) -> R<()> {
     Ok(())
 }
 
-fn run_solver(smt: &SmtBuilder, z3: &str) -> R<()> {
+fn is_fatal_verification_diag(diagnostic: &Diagnostic) -> bool {
+    matches!(
+        diagnostic.kind,
+        Kind::Budget | Kind::Internal | Kind::NotApplicable
+    )
+}
+
+fn solve_one_obligation(
+    smt: &SmtBuilder,
+    prelude: &str,
+    z3: &str,
+    ob: &Check,
+    strict_proofs: bool,
+) -> R<()> {
+    budget::tick()?;
+    if strict_proofs {
+        let variables = smt
+            .decls
+            .iter()
+            .filter_map(|(name, sort)| match sort.as_str() {
+                "Int" => Some((name.clone(), axiom::certificate::VarSort::Int)),
+                "Bool" => Some((name.clone(), axiom::certificate::VarSort::Bool)),
+                _ => None,
+            })
+            .collect();
+        let problem =
+            axiom::certificate::Problem::new(variables, ob.assumptions.clone(), ob.goal.clone());
+        if let Err(error) = axiom::certificate::prove_and_verify(&problem) {
+            return Err(Diagnostic::new(
+                Kind::Unknown,
+                format!("strict proofs: {error} at {}", ob.label),
+            )
+            .with_obligation(ob.obligation.clone()));
+        }
+        return Ok(());
+    }
+    let ms = budget::remaining_ms()?.clamp(100, 5000);
+    let secs = ms.div_ceil(1000).max(1);
+    let mut script = format!(
+        "(set-option :timeout {ms})\n(set-option :memory_max_size {})\n{}",
+        budget::memory_mb(),
+        prelude
+    );
+    script += &format!("; obligation: {}\n", ob.label);
+    for a in &ob.assumptions {
+        script += &format!("(assert {a})\n");
+    }
+    script += &format!("(assert (not {}))\n(check-sat)\n", ob.goal);
+    budget::text(script.len())?;
+    let mut child = Command::new(z3)
+        .args(["-in", "-smt2", &format!("-T:{secs}")])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| Diagnostic::new(Kind::NotApplicable, format!("solver unavailable: {e}")))?;
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(script.as_bytes())
+        .map_err(|e| e.to_string())?;
+    loop {
+        if child.try_wait().map_err(|e| e.to_string())?.is_some() {
+            break;
+        }
+        if let Err(e) = budget::tick() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(e);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    let out = child.wait_with_output().map_err(|e| e.to_string())?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let verdict = stdout.trim();
+    if !stderr.trim().is_empty() || !out.status.success() {
+        if stdout.contains("timeout")
+            || verdict == "unknown"
+            || verdict.contains("timeout")
+            || verdict.is_empty()
+        {
+            return Err(Diagnostic::new(
+                Kind::Unknown,
+                format!("solver timed out at {}", ob.label),
+            )
+            .with_obligation(ob.obligation.clone()));
+        }
+        return Err(Diagnostic::new(
+            Kind::Internal,
+            format!("solver error at {}: {}", ob.label, stderr.trim()),
+        )
+        .with_obligation(ob.obligation.clone()));
+    }
+    match verdict {
+        "unsat" => Ok(()),
+        "sat" => Err(Diagnostic::new(
+            Kind::Refuted(Box::new(Counterexample {
+                obligation: ob.obligation.clone(),
+                inputs: Env::new(),
+                outputs: vec![],
+            })),
+            format!("counterexample: {}", ob.label),
+        )
+        .with_obligation(ob.obligation.clone())),
+        "unknown" | "timeout" => Err(Diagnostic::new(
+            Kind::Unknown,
+            format!("solver returned unknown at {}", ob.label),
+        )
+        .with_obligation(ob.obligation.clone())),
+        other => Err(Diagnostic::new(
+            Kind::Internal,
+            format!("unexpected solver verdict at {}: {other}", ob.label),
+        )
+        .with_obligation(ob.obligation.clone())),
+    }
+}
+
+fn run_solver(
+    smt: &SmtBuilder,
+    z3: &str,
+    all_errors: bool,
+    strict_proofs: bool,
+) -> Vec<Diagnostic> {
     let mut declarations = String::new();
     for (name, sort) in &smt.decls {
         declarations += &format!("(declare-const {name} {sort})\n");
@@ -4446,95 +4914,18 @@ fn run_solver(smt: &SmtBuilder, z3: &str) -> R<()> {
         extra_decls += decl;
         extra_decls.push('\n');
     }
+    let prelude = format!("{}{extra_decls}{declarations}", smt.datatypes);
+    let mut diagnostics = Vec::new();
     for ob in &smt.obligations {
-        budget::tick()?;
-        let ms = budget::remaining_ms()?.clamp(100, 5000);
-        let secs = ms.div_ceil(1000).max(1);
-        let mut script = format!(
-            "(set-option :timeout {ms})\n(set-option :memory_max_size {})\n{}{extra_decls}{declarations}",
-            budget::memory_mb(),
-            smt.datatypes
-        );
-        script += &format!("; obligation: {}\n", ob.label);
-        for a in &ob.assumptions {
-            script += &format!("(assert {a})\n");
-        }
-        script += &format!("(assert (not {}))\n(check-sat)\n", ob.goal);
-        budget::text(script.len())?;
-        let mut child = Command::new(z3)
-            .args(["-in", "-smt2", &format!("-T:{secs}")])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| {
-                Diagnostic::new(Kind::NotApplicable, format!("solver unavailable: {e}"))
-            })?;
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(script.as_bytes())
-            .map_err(|e| e.to_string())?;
-        loop {
-            if child.try_wait().map_err(|e| e.to_string())?.is_some() {
+        if let Err(error) = solve_one_obligation(smt, &prelude, z3, ob, strict_proofs) {
+            let fatal = is_fatal_verification_diag(&error);
+            diagnostics.push(error);
+            if !all_errors || fatal {
                 break;
-            }
-            if let Err(e) = budget::tick() {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(e);
-            }
-            std::thread::sleep(std::time::Duration::from_millis(2));
-        }
-        let out = child.wait_with_output().map_err(|e| e.to_string())?;
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        let verdict = stdout.trim();
-        if !stderr.trim().is_empty() || !out.status.success() {
-            if stdout.contains("timeout") || verdict.is_empty() {
-                return Err(Diagnostic::new(
-                    Kind::Unknown,
-                    format!("solver timed out at {}", ob.label),
-                )
-                .with_obligation(ob.obligation.clone()));
-            }
-            return Err(Diagnostic::new(
-                Kind::Internal,
-                format!("solver error at {}: {}", ob.label, stderr.trim()),
-            )
-            .with_obligation(ob.obligation.clone()));
-        }
-        match verdict {
-            "unsat" => {}
-            "sat" => {
-                return Err(Diagnostic::new(
-                    Kind::Refuted(Box::new(Counterexample {
-                        obligation: ob.obligation.clone(),
-                        inputs: Env::new(),
-                        outputs: vec![],
-                    })),
-                    format!("counterexample: {}", ob.label),
-                )
-                .with_obligation(ob.obligation.clone()));
-            }
-            "unknown" | "timeout" => {
-                return Err(Diagnostic::new(
-                    Kind::Unknown,
-                    format!("solver returned unknown at {}", ob.label),
-                )
-                .with_obligation(ob.obligation.clone()));
-            }
-            other => {
-                return Err(Diagnostic::new(
-                    Kind::Internal,
-                    format!("unexpected solver verdict at {}: {other}", ob.label),
-                )
-                .with_obligation(ob.obligation.clone()));
             }
         }
     }
-    Ok(())
+    diagnostics
 }
 
 fn collect_all_types(
@@ -4878,7 +5269,7 @@ struct DataFeatures {
 }
 
 fn scan_feature_expr(x: &E, features: &mut DataFeatures) {
-    let op = x.0.as_str();
+    let (op, _) = split_node_id(x.0.as_str());
     if is_index_op(op) {
         features.list_ops = true;
     }
@@ -4980,7 +5371,7 @@ fn scan_feature_stmts(stmts: &[Stmt], features: &mut DataFeatures) {
                 }
                 scan_feature_stmts(body, features);
             }
-            Stmt::Assert(expr) => scan_feature_expr(expr, features),
+            Stmt::Assert(expr, _) => scan_feature_expr(expr, features),
             Stmt::Return(Some(value)) => scan_feature_expr(value, features),
             Stmt::Block(body) => scan_feature_stmts(body, features),
             Stmt::Call { args, mode, .. } => {
@@ -5165,7 +5556,131 @@ fn datatype_declarations(
     Ok(out)
 }
 
-fn collect_proven(vc: &Vc, out: &mut Vec<ProvenObligation>) {
+fn solve_proof_queries(
+    smt: &SmtBuilder,
+    queries: &[ProofQuery],
+    z3: &str,
+) -> Vec<(u64, ProofKind)> {
+    if queries.is_empty() || z3.is_empty() {
+        return vec![];
+    }
+    let remaining = match budget::remaining_ms() {
+        Ok(ms) => ms,
+        Err(_) => return vec![],
+    };
+    if remaining < 500 {
+        return vec![];
+    }
+    let mut declarations = String::new();
+    for (name, sort) in &smt.decls {
+        declarations += &format!("(declare-const {name} {sort})\n");
+    }
+    let mut extra_decls = String::new();
+    for decl in &smt.extra_decls {
+        extra_decls += decl;
+        extra_decls.push('\n');
+    }
+    let mut groups: Map<Vec<String>, Vec<usize>> = Map::new();
+    for (index, query) in queries.iter().enumerate() {
+        groups
+            .entry(query.assumptions.clone())
+            .or_default()
+            .push(index);
+    }
+    let mut script = format!(
+        "(set-option :timeout 80)\n(set-option :memory_max_size {})\n{}{extra_decls}{declarations}",
+        budget::memory_mb(),
+        smt.datatypes
+    );
+    let mut ordered = Vec::with_capacity(queries.len());
+    for (assumptions, indices) in groups {
+        script.push_str("(push 1)\n");
+        for assumption in &assumptions {
+            script.push_str(&format!("(assert {assumption})\n"));
+        }
+        for index in indices {
+            let query = &queries[index];
+            script.push_str(&format!(
+                "; proof {} {}\n(push 1)\n(assert (not {}))\n(check-sat)\n(pop 1)\n",
+                query.node_id,
+                query.kind.as_str(),
+                query.goal
+            ));
+            ordered.push(index);
+        }
+        script.push_str("(pop 1)\n");
+    }
+    let cap_ms = (remaining / 3).clamp(150, 800);
+    let Ok(mut child) = Command::new(z3)
+        .args(["-in", "-smt2"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    else {
+        return vec![];
+    };
+    let Some(mut stdin) = child.stdin.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return vec![];
+    };
+    if stdin.write_all(script.as_bytes()).is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+        return vec![];
+    }
+    drop(stdin);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(cap_ms);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                break;
+            }
+        }
+    }
+    let Ok(output) = child.wait_with_output() else {
+        return vec![];
+    };
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let lines: Vec<&str> = stdout
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    if lines.len() != ordered.len()
+        || lines
+            .iter()
+            .any(|line| !matches!(*line, "sat" | "unsat" | "unknown" | "timeout"))
+    {
+        return vec![];
+    }
+    let mut proven: Map<(u64, ProofKind), bool> = Map::new();
+    for query in queries {
+        proven.entry((query.node_id, query.kind)).or_insert(true);
+    }
+    for (position, index) in ordered.iter().enumerate() {
+        let query = &queries[*index];
+        if lines[position] != "unsat" {
+            proven.insert((query.node_id, query.kind), false);
+        }
+    }
+    proven
+        .into_iter()
+        .filter_map(|((node_id, kind), ok)| ok.then_some((node_id, kind)))
+        .collect()
+}
+
+fn collect_proven(vc: &Vc, z3: &str, out: &mut Vec<ProvenObligation>) {
     for check in &vc.smt.obligations {
         for &(node_id, kind) in &check.sites {
             out.push(ProvenObligation {
@@ -5175,19 +5690,39 @@ fn collect_proven(vc: &Vc, out: &mut Vec<ProvenObligation>) {
             });
         }
     }
+    for (node_id, kind) in solve_proof_queries(&vc.smt, &vc.proof_queries, z3) {
+        out.push(ProvenObligation {
+            symbol: vc.current_symbol.clone(),
+            node_id,
+            kind,
+        });
+    }
 }
 
 pub(super) fn verify_module(
     module: Module,
     z3: Option<&str>,
-) -> R<(Module, Vec<String>, Vec<ProvenObligation>)> {
-    let z3 = z3.ok_or_else(|| {
-        Diagnostic::new(
-            Kind::NotApplicable,
-            "SMT solver required for imperative modules; pass --z3 PATH",
-        )
-    })?;
-    typecheck_module(&module)?;
+    all_errors: bool,
+    strict_proofs: bool,
+) -> Result<(Module, Vec<String>, Vec<ProvenObligation>), Vec<Diagnostic>> {
+    let z3 = if strict_proofs {
+        z3.unwrap_or("")
+    } else {
+        match z3 {
+            Some(z3) => z3,
+            None => {
+                return Err(vec![Diagnostic::new(
+                    Kind::NotApplicable,
+                    "SMT solver required for imperative modules; pass --z3 PATH",
+                )]);
+            }
+        }
+    };
+    let proof_solver = if strict_proofs { "" } else { z3 };
+    let type_errors = typecheck_module_collect(&module, all_errors);
+    if !type_errors.is_empty() {
+        return Err(type_errors);
+    }
     let funs: Map<String, Fun> = module
         .funs
         .iter()
@@ -5200,12 +5735,26 @@ pub(super) fn verify_module(
         .collect();
     let records: Map<String, RecordDecl> = all_records_map(&module);
     let enums: Map<String, EnumDecl> = builtin_enums_map(&module);
-    let datatypes =
-        datatype_declarations(&module, &records, &enums).map_err(|d| d.coerce_kind(Kind::Type))?;
+    let datatypes = match datatype_declarations(&module, &records, &enums)
+        .map_err(|d| d.coerce_kind(Kind::Type))
+    {
+        Ok(datatypes) => datatypes,
+        Err(error) => return Err(vec![error]),
+    };
     let mut lines = vec![];
     let mut proven = vec![];
+    let mut diagnostics: Vec<Diagnostic> = Vec::new();
+    let mut stopped = false;
     for rec in &module.records {
-        budget::phase(format!("{}: record invariant verification", rec.name))?;
+        if stopped {
+            break;
+        }
+        if let Err(error) = budget::phase(format!("{}: record invariant verification", rec.name)) {
+            let located = locate_verify(error, &rec.loc, &rec.name).context(rec.name.clone());
+            diagnostics.push(located);
+            stopped = true;
+            break;
+        }
         let mut vc = Vc {
             funs: &funs,
             procs: &procs,
@@ -5219,50 +5768,79 @@ pub(super) fn verify_module(
             current_measure: None,
             current_symbol: rec.name.clone(),
             pending_sites: vec![],
+            pending_proofs: vec![],
+            proof_guards: vec![],
+            proof_queries: vec![],
             rec_assumptions: vec![],
             invariant_stack: vec![],
         };
-        let mut state = State::default();
-        let mut assumptions = vec![];
-        for (fname, fty) in &rec.fields {
-            let sort = sort_of(fty)?;
-            let sym = vc.smt.fresh_const(&format!("rf_{fname}"), &sort);
-            let dom = vc.domain(fty, &sym)?;
-            if dom != "true" {
-                assumptions.push(dom);
+        let built: R<()> = (|| -> R<()> {
+            let mut state = State::default();
+            let mut assumptions = vec![];
+            for (fname, fty) in &rec.fields {
+                let sort = sort_of(fty)?;
+                let sym = vc.smt.fresh_const(&format!("rf_{fname}"), &sort);
+                let dom = vc.domain(fty, &sym)?;
+                if dom != "true" {
+                    assumptions.push(dom);
+                }
+                state.vars.insert(
+                    fname.clone(),
+                    SVal {
+                        term: sym,
+                        ty: fty.clone(),
+                    },
+                );
             }
-            state.vars.insert(
-                fname.clone(),
-                SVal {
-                    term: sym,
-                    ty: fty.clone(),
-                },
-            );
+            let mut previous = "true".to_string();
+            for inv in &rec.invariants {
+                let (t, d) = vc.encode(inv, &state, None, &Map::new(), None)?;
+                let guarded = if previous == "true" {
+                    d
+                } else {
+                    format!("(=> {previous} {d})")
+                };
+                check_defined(
+                    &mut vc,
+                    &assumptions,
+                    guarded,
+                    "record invariant definedness",
+                );
+                previous = and_s(previous, t);
+            }
+            Ok(())
+        })();
+        if let Err(error) = built {
+            let located = locate_verify(error, &rec.loc, &rec.name).context(rec.name.clone());
+            stopped = try_push_verify_diag(located, all_errors, &mut diagnostics);
+            continue;
         }
-        let mut previous = "true".to_string();
-        for inv in &rec.invariants {
-            let (t, d) = vc.encode(inv, &state, None, &Map::new(), None)?;
-            let guarded = if previous == "true" {
-                d
-            } else {
-                format!("(=> {previous} {d})")
-            };
-            check_defined(
-                &mut vc,
-                &assumptions,
-                guarded,
-                "record invariant definedness",
-            );
-            previous = and_s(previous, t);
+        let mut record_ok = true;
+        for error in run_solver(&vc.smt, z3, all_errors, strict_proofs) {
+            let located = locate_verify(error, &rec.loc, &rec.name).context(rec.name.clone());
+            if try_push_verify_diag(located, all_errors, &mut diagnostics) {
+                stopped = true;
+                record_ok = false;
+                break;
+            }
+            record_ok = false;
         }
-        run_solver(&vc.smt, z3)
-            .map_err(|d| locate_verify(d, &rec.loc, &rec.name).context(rec.name.clone()))?;
-        collect_proven(&vc, &mut proven);
-        lines.push(format!("{}: verified record invariant", rec.name));
+        if record_ok {
+            collect_proven(&vc, proof_solver, &mut proven);
+            lines.push(format!("{}: verified record invariant", rec.name));
+        }
     }
     // Verify pure functions first.
     for f in &module.funs {
-        budget::phase(format!("{}: SMT verification", f.name))?;
+        if stopped {
+            break;
+        }
+        if let Err(error) = budget::phase(format!("{}: SMT verification", f.name)) {
+            let located = locate_verify(error, &f.loc, &f.name).context(f.name.clone());
+            diagnostics.push(located);
+            stopped = true;
+            break;
+        }
         let mut vc = Vc {
             funs: &funs,
             procs: &procs,
@@ -5276,23 +5854,55 @@ pub(super) fn verify_module(
             current_measure: None,
             current_symbol: f.name.clone(),
             pending_sites: vec![],
+            pending_proofs: vec![],
+            proof_guards: vec![],
+            proof_queries: vec![],
             rec_assumptions: vec![],
             invariant_stack: vec![],
         };
-        verify_pure_function(&mut vc, f)
-            .map_err(|d| locate_verify(d, &f.loc, &f.name).context(f.name.clone()))?;
-        run_solver(&vc.smt, z3)
-            .map_err(|d| locate_verify(d, &f.loc, &f.name).context(f.name.clone()))?;
-        collect_proven(&vc, &mut proven);
-        let body = f.body.as_ref().ok_or("missing body")?;
-        lines.push(format!("{}: verified {body}", f.name));
+        if let Err(error) = verify_pure_function(&mut vc, f) {
+            let located = locate_verify(error, &f.loc, &f.name).context(f.name.clone());
+            stopped = try_push_verify_diag(located, all_errors, &mut diagnostics);
+            continue;
+        }
+        let mut verified = true;
+        for error in run_solver(&vc.smt, z3, all_errors, strict_proofs) {
+            let located = locate_verify(error, &f.loc, &f.name).context(f.name.clone());
+            if try_push_verify_diag(located, all_errors, &mut diagnostics) {
+                stopped = true;
+                verified = false;
+                break;
+            }
+            verified = false;
+        }
+        if verified && !stopped {
+            collect_proven(&vc, proof_solver, &mut proven);
+            if let Some(body) = f.body.as_ref() {
+                lines.push(format!("{}: verified {body}", f.name));
+            } else {
+                diagnostics.push(locate_verify(
+                    Diagnostic::new(Kind::Type, format!("{}: explicit body required", f.name)),
+                    &f.loc,
+                    &f.name,
+                ));
+                stopped = true;
+                break;
+            }
+        }
     }
     for p in &module.procs {
+        if stopped {
+            break;
+        }
         if p.external {
             lines.push(format!("{}: external effect proc", p.name));
             continue;
         }
-        budget::phase(format!("{}: SMT verification", p.name))?;
+        if let Err(error) = budget::phase(format!("{}: SMT verification", p.name)) {
+            let located = locate_verify(error, &p.loc, &p.name).context(p.name.clone());
+            diagnostics.push(located);
+            break;
+        }
         let mut vc = Vc {
             funs: &funs,
             procs: &procs,
@@ -5306,15 +5916,44 @@ pub(super) fn verify_module(
             current_measure: None,
             current_symbol: p.name.clone(),
             pending_sites: vec![],
+            pending_proofs: vec![],
+            proof_guards: vec![],
+            proof_queries: vec![],
             rec_assumptions: vec![],
             invariant_stack: vec![],
         };
-        verify_proc(&mut vc, p)
-            .map_err(|d| locate_verify(d, &p.loc, &p.name).context(p.name.clone()))?;
-        run_solver(&vc.smt, z3)
-            .map_err(|d| locate_verify(d, &p.loc, &p.name).context(p.name.clone()))?;
-        collect_proven(&vc, &mut proven);
-        lines.push(format!("{}: verified proc", p.name));
+        if let Err(error) = verify_proc(&mut vc, p) {
+            let located = locate_verify(error, &p.loc, &p.name).context(p.name.clone());
+            stopped = try_push_verify_diag(located, all_errors, &mut diagnostics);
+            continue;
+        }
+        let mut verified = true;
+        for error in run_solver(&vc.smt, z3, all_errors, strict_proofs) {
+            let located = locate_verify(error, &p.loc, &p.name).context(p.name.clone());
+            if try_push_verify_diag(located, all_errors, &mut diagnostics) {
+                stopped = true;
+                verified = false;
+                break;
+            }
+            verified = false;
+        }
+        if verified && !stopped {
+            collect_proven(&vc, proof_solver, &mut proven);
+            lines.push(format!("{}: verified proc", p.name));
+        }
+    }
+    if !diagnostics.is_empty() {
+        return Err(diagnostics);
     }
     Ok((module, lines, proven))
+}
+
+fn try_push_verify_diag(
+    diagnosed: Diagnostic,
+    all_errors: bool,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> bool {
+    let stop = !all_errors || is_fatal_verification_diag(&diagnosed);
+    diagnostics.push(diagnosed);
+    stop
 }

@@ -1144,7 +1144,7 @@ fn collect_calls_stmts(stmts: &[Stmt], out: &mut Vec<String>) {
                 }
                 collect_calls_stmts(body, out);
             }
-            Stmt::Assert(cond) => collect_calls_expr(cond, out),
+            Stmt::Assert(cond, _) => collect_calls_expr(cond, out),
             Stmt::Return(Some(value)) => collect_calls_expr(value, out),
             Stmt::Return(None) | Stmt::Break | Stmt::Continue => {}
             Stmt::Block(body) => collect_calls_stmts(body, out),
