@@ -860,6 +860,220 @@ pub(super) fn builtin_enums_map(module: &Module) -> Map<String, EnumDecl> {
     map
 }
 
+pub(super) struct Keyword {
+    pub name: &'static str,
+    pub docs: &'static str,
+}
+
+/// Reserved words accepted by the lexer and rejected as declaration names.
+/// The parser consults this table directly so the guide cannot drift from it.
+pub(super) const KEYWORDS: &[Keyword] = &[
+    Keyword {
+        name: "fn",
+        docs: "Чистая функция.",
+    },
+    Keyword {
+        name: "proc",
+        docs: "Процедура с блоком операторов.",
+    },
+    Keyword {
+        name: "type",
+        docs: "Псевдоним доменного типа.",
+    },
+    Keyword {
+        name: "entry",
+        docs: "Точка входа программы.",
+    },
+    Keyword {
+        name: "extern",
+        docs: "Объявление внешней процедуры.",
+    },
+    Keyword {
+        name: "Array",
+        docs: "Изменяемый массив фиксированной длины.",
+    },
+    Keyword {
+        name: "Integer",
+        docs: "Точное целое.",
+    },
+    Keyword {
+        name: "Bool",
+        docs: "Логическое значение.",
+    },
+    Keyword {
+        name: "Text",
+        docs: "Текст UTF-8.",
+    },
+    Keyword {
+        name: "String",
+        docs: "Синоним Text.",
+    },
+    Keyword {
+        name: "Slice",
+        docs: "Снимок элементов массива.",
+    },
+    Keyword {
+        name: "Option",
+        docs: "Some(x) или None.",
+    },
+    Keyword {
+        name: "Result",
+        docs: "Ok(x) или Err(e).",
+    },
+    Keyword {
+        name: "true",
+        docs: "Истина.",
+    },
+    Keyword {
+        name: "false",
+        docs: "Ложь.",
+    },
+    Keyword {
+        name: "if",
+        docs: "Ветвление-выражение.",
+    },
+    Keyword {
+        name: "then",
+        docs: "Ветвь if.",
+    },
+    Keyword {
+        name: "else",
+        docs: "Альтернативная ветвь if.",
+    },
+    Keyword {
+        name: "not",
+        docs: "Отрицание.",
+    },
+    Keyword {
+        name: "and",
+        docs: "Конъюнкция с коротким замыканием.",
+    },
+    Keyword {
+        name: "or",
+        docs: "Дизъюнкция с коротким замыканием.",
+    },
+    Keyword {
+        name: "in",
+        docs: "Проверка принадлежности конечному множеству.",
+    },
+    Keyword {
+        name: "result",
+        docs: "Результат вызова в постусловии.",
+    },
+    Keyword {
+        name: "require",
+        docs: "Предусловие.",
+    },
+    Keyword {
+        name: "requires",
+        docs: "Синоним require.",
+    },
+    Keyword {
+        name: "ensure",
+        docs: "Постусловие.",
+    },
+    Keyword {
+        name: "ensures",
+        docs: "Синоним ensure.",
+    },
+    Keyword {
+        name: "var",
+        docs: "Изменяемая локальная переменная.",
+    },
+    Keyword {
+        name: "let",
+        docs: "Неизменяемая локальная привязка.",
+    },
+    Keyword {
+        name: "while",
+        docs: "Цикл с инвариантами.",
+    },
+    Keyword {
+        name: "invariant",
+        docs: "Инвариант записи или цикла.",
+    },
+    Keyword {
+        name: "decreases",
+        docs: "Мера завершения.",
+    },
+    Keyword {
+        name: "assert",
+        docs: "Утверждение процедуры.",
+    },
+    Keyword {
+        name: "return",
+        docs: "Возврат из процедуры.",
+    },
+    Keyword {
+        name: "reads",
+        docs: "Множество чтения процедуры.",
+    },
+    Keyword {
+        name: "modifies",
+        docs: "Множество изменения процедуры.",
+    },
+    Keyword {
+        name: "effects",
+        docs: "Список эффектов процедуры.",
+    },
+    Keyword {
+        name: "forall",
+        docs: "Квантор всеобщности.",
+    },
+    Keyword {
+        name: "exists",
+        docs: "Квантор существования.",
+    },
+    Keyword {
+        name: "old",
+        docs: "Значение до вызова или итерации.",
+    },
+    Keyword {
+        name: "length",
+        docs: "Встроенная длина.",
+    },
+    Keyword {
+        name: "call",
+        docs: "Вызов процедуры.",
+    },
+    Keyword {
+        name: "break",
+        docs: "Выход из цикла.",
+    },
+    Keyword {
+        name: "continue",
+        docs: "Переход к следующей итерации.",
+    },
+    Keyword {
+        name: "record",
+        docs: "Запись.",
+    },
+    Keyword {
+        name: "enum",
+        docs: "Перечисление.",
+    },
+    Keyword {
+        name: "match",
+        docs: "Сопоставление с образцом.",
+    },
+    Keyword {
+        name: "import",
+        docs: "Импорт модуля.",
+    },
+    Keyword {
+        name: "as",
+        docs: "Псевдоним импорта.",
+    },
+    Keyword {
+        name: "const",
+        docs: "Именованная константа.",
+    },
+];
+
+pub(super) fn is_reserved_word(name: &str) -> bool {
+    KEYWORDS.iter().any(|keyword| keyword.name == name)
+}
+
 pub(super) fn find_builtin(name: &str) -> Option<&'static Builtin> {
     BUILTINS.iter().find(|b| b.name == name)
 }
