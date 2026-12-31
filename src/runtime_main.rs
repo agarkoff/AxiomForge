@@ -25,6 +25,7 @@ struct ArrayAlloc {
 struct Arena {
     bigs: Vec<*mut Big>,
     texts: Vec<*mut String>,
+    bytes: Vec<*mut Vec<u8>>,
     arrays: Vec<ArrayAlloc>,
     raws: Vec<RawAlloc>,
 }
@@ -36,6 +37,11 @@ impl Arena {
             }
         }
         for ptr in self.texts.drain(..) {
+            unsafe {
+                drop(Box::from_raw(ptr));
+            }
+        }
+        for ptr in self.bytes.drain(..) {
             unsafe {
                 drop(Box::from_raw(ptr));
             }
@@ -58,7 +64,11 @@ impl Arena {
         }
     }
     fn live(&self) -> usize {
-        self.bigs.len() + self.texts.len() + self.arrays.len() + self.raws.len()
+        self.bigs.len()
+            + self.texts.len()
+            + self.bytes.len()
+            + self.arrays.len()
+            + self.raws.len()
     }
 }
 #[derive(Clone, Copy)]
@@ -126,6 +136,15 @@ fn alloc_text_box(value: String) -> u64 {
     with_arena(|m| {
         let id = m.target();
         m.arenas[id].texts.push(ptr);
+        m.note_alloc();
+    });
+    ptr as u64
+}
+fn alloc_bytes_box(value: Vec<u8>) -> u64 {
+    let ptr = Box::into_raw(Box::new(value));
+    with_arena(|m| {
+        let id = m.target();
+        m.arenas[id].bytes.push(ptr);
         m.note_alloc();
     });
     ptr as u64
@@ -727,6 +746,15 @@ fn text_ref(ptr: u64) -> &'static str {
         fault("invalid text value");
     }
     unsafe { (*(ptr as *const String)).as_str() }
+}
+fn make_bytes(value: Vec<u8>) -> u64 {
+    alloc_bytes_box(value)
+}
+fn bytes_ref(ptr: u64) -> &'static [u8] {
+    if ptr == 0 {
+        fault("invalid bytes value");
+    }
+    unsafe { (*(ptr as *const Vec<u8>)).as_slice() }
 }
 fn encode_count(n: usize) -> u64 {
     if n <= SMALL_MAX as usize {
@@ -1682,6 +1710,283 @@ pub extern "C" fn axiom_json_encode(value: u64) -> u64 {
     make_text(out)
 }
 
+fn make_record(fields: Vec<u64>) -> u64 {
+    let ptr = alloc_raw_words(fields.len());
+    for (index, value) in fields.into_iter().enumerate() {
+        unsafe {
+            *ptr.add(index) = value;
+        }
+    }
+    ptr as u64
+}
+
+fn record_fields(value: u64, count: usize) -> Vec<u64> {
+    if value == 0 {
+        fault("invalid record value");
+    }
+    let ptr = value as *const u64;
+    (0..count).map(|index| unsafe { *ptr.add(index) }).collect()
+}
+
+fn map_pairs(map: u64) -> Vec<(String, String)> {
+    let arr = array_ref(map);
+    let len = arr.len as usize;
+    if len % 2 != 0 {
+        fault("corrupt map value");
+    }
+    let mut pairs = Vec::with_capacity(len / 2);
+    for pair in (0..len).step_by(2) {
+        let key = text_ref(unsafe { *arr.data.add(pair) }).to_string();
+        let value = text_ref(unsafe { *arr.data.add(pair + 1) }).to_string();
+        pairs.push((key, value));
+    }
+    pairs
+}
+
+fn make_map_from_pairs(pairs: &[(String, String)]) -> u64 {
+    let mut values = Vec::with_capacity(pairs.len() * 2);
+    for (key, value) in pairs {
+        values.push(make_text(key.clone()));
+        values.push(make_text(value.clone()));
+    }
+    make_array(values)
+}
+
+fn url_value(parts: protocol_codec::UrlParts) -> u64 {
+    make_record(vec![
+        make_text(parts.scheme),
+        make_text(parts.host),
+        encode_small(parts.port),
+        make_text(parts.path),
+        make_text(parts.query),
+        make_text(parts.fragment),
+    ])
+}
+
+fn url_from_record(value: u64) -> protocol_codec::UrlParts {
+    let fields = record_fields(value, 6);
+    protocol_codec::UrlParts {
+        scheme: text_ref(fields[0]).to_string(),
+        host: text_ref(fields[1]).to_string(),
+        port: decode_index(fields[2]) as i64,
+        path: text_ref(fields[3]).to_string(),
+        query: text_ref(fields[4]).to_string(),
+        fragment: text_ref(fields[5]).to_string(),
+    }
+}
+
+fn http_request_value(parts: protocol_codec::HttpRequestParts) -> u64 {
+    make_record(vec![
+        make_text(parts.method),
+        make_text(parts.path),
+        make_text(parts.query),
+        make_map_from_pairs(&parts.headers),
+        make_bytes(parts.body),
+    ])
+}
+
+fn http_response_value(parts: protocol_codec::HttpResponseParts) -> u64 {
+    make_record(vec![
+        encode_small(parts.status),
+        make_map_from_pairs(&parts.headers),
+        make_bytes(parts.body),
+    ])
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_text_to_bytes(text: u64) -> u64 {
+    make_bytes(text_ref(text).as_bytes().to_vec())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_bytes_to_text(data: u64) -> u64 {
+    match std::str::from_utf8(bytes_ref(data)) {
+        Ok(text) => make_tagged(0, make_text(text.to_string())),
+        Err(error) => make_tagged(
+            1,
+            make_text(format!(
+                "invalid UTF-8 at byte {}",
+                error.valid_up_to()
+            )),
+        ),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_bytes_len(ptr: u64) -> u64 {
+    encode_count(bytes_ref(ptr).len())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_bytes_slice(ptr: u64, lo: u64, hi: u64) -> u64 {
+    let lower = decode_index(lo);
+    let upper = decode_index(hi);
+    let data = bytes_ref(ptr);
+    if lower > upper || upper > data.len() {
+        fault("bytes slice out of bounds");
+    }
+    make_bytes(data[lower..upper].to_vec())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_bytes_slice_unchecked(ptr: u64, lo: u64, hi: u64) -> u64 {
+    let lower = decode_small(lo) as usize;
+    let upper = decode_small(hi) as usize;
+    let data = bytes_ref(ptr);
+    make_bytes(data[lower..upper].to_vec())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_bytes_concat(a: u64, b: u64) -> u64 {
+    let mut out = bytes_ref(a).to_vec();
+    out.extend_from_slice(bytes_ref(b));
+    make_bytes(out)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_bytes_eq(a: u64, b: u64) -> u64 {
+    bool_value(bytes_ref(a) == bytes_ref(b))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_bytes_ne(a: u64, b: u64) -> u64 {
+    bool_value(bytes_ref(a) != bytes_ref(b))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_bytes_to_hex(data: u64) -> u64 {
+    make_text(protocol_codec::hex_encode(bytes_ref(data)))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_bytes_from_hex(text: u64) -> u64 {
+    match protocol_codec::hex_decode(text_ref(text)) {
+        Ok(bytes) => make_tagged(0, make_bytes(bytes)),
+        Err(message) => make_tagged(1, make_text(message)),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_bytes_to_base64(data: u64) -> u64 {
+    make_text(protocol_codec::base64_encode(bytes_ref(data)))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_bytes_from_base64(text: u64) -> u64 {
+    match protocol_codec::base64_decode(text_ref(text)) {
+        Ok(bytes) => make_tagged(0, make_bytes(bytes)),
+        Err(message) => make_tagged(1, make_text(message)),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_percent_encode(text: u64) -> u64 {
+    make_text(protocol_codec::percent_encode(text_ref(text)))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_percent_decode(text: u64) -> u64 {
+    match protocol_codec::percent_decode(text_ref(text)) {
+        Ok(decoded) => make_tagged(0, make_text(decoded)),
+        Err(message) => make_tagged(1, make_text(message)),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_url_parse(text: u64) -> u64 {
+    match protocol_codec::url_parse(text_ref(text)) {
+        Ok(parts) => make_tagged(0, url_value(parts)),
+        Err(message) => make_tagged(1, make_text(message)),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_url_format(url: u64) -> u64 {
+    make_text(protocol_codec::url_format(&url_from_record(url)))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_url_parse_query(query: u64) -> u64 {
+    match protocol_codec::query_parse(text_ref(query)) {
+        Ok(pairs) => make_tagged(0, make_map_from_pairs(&pairs)),
+        Err(message) => make_tagged(1, make_text(message)),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_url_format_query(params: u64) -> u64 {
+    let pairs = map_pairs(params);
+    match protocol_codec::query_format(&pairs) {
+        Ok(text) => make_tagged(0, make_text(text)),
+        Err(message) => make_tagged(1, make_text(message)),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_http_parse_request(wire: u64) -> u64 {
+    match protocol_codec::http_parse_request(bytes_ref(wire)) {
+        Ok(parts) => make_tagged(0, http_request_value(parts)),
+        Err(message) => make_tagged(1, make_text(message)),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_http_format_request(request: u64) -> u64 {
+    let fields = record_fields(request, 5);
+    let method = text_ref(fields[0]).to_string();
+    let path = text_ref(fields[1]).to_string();
+    let query = text_ref(fields[2]).to_string();
+    let headers = map_pairs(fields[3]);
+    let body = bytes_ref(fields[4]);
+    match protocol_codec::http_format_request(&method, &path, &query, &headers, body) {
+        Ok(wire) => make_tagged(0, make_bytes(wire)),
+        Err(message) => make_tagged(1, make_text(message)),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_http_parse_response(wire: u64) -> u64 {
+    match protocol_codec::http_parse_response(bytes_ref(wire)) {
+        Ok(parts) => make_tagged(0, http_response_value(parts)),
+        Err(message) => make_tagged(1, make_text(message)),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_http_format_response(response: u64) -> u64 {
+    let fields = record_fields(response, 3);
+    let status = decode_index(fields[0]) as i64;
+    let headers = map_pairs(fields[1]);
+    let body = bytes_ref(fields[2]);
+    match protocol_codec::http_format_response(status, &headers, body) {
+        Ok(wire) => make_tagged(0, make_bytes(wire)),
+        Err(message) => make_tagged(1, make_text(message)),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_http_header_get(headers: u64, name: u64) -> u64 {
+    let pairs = map_pairs(headers);
+    match protocol_codec::header_get(&pairs, text_ref(name)) {
+        Some(value) => make_tagged(1, make_text(value)),
+        None => make_tagged(0, 0),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_http_header_put(headers: u64, name: u64, value: u64) -> u64 {
+    let pairs = map_pairs(headers);
+    let updated = protocol_codec::header_put_pairs(&pairs, text_ref(name), text_ref(value));
+    make_map_from_pairs(&updated)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_http_header_remove(headers: u64, name: u64) -> u64 {
+    let pairs = map_pairs(headers);
+    let updated = protocol_codec::header_remove_pairs(&pairs, text_ref(name));
+    make_map_from_pairs(&updated)
+}
+
 struct AxiomDesc {
     kind: u8,
     a: u32,
@@ -1829,6 +2134,7 @@ fn deep_copy(desc_id: u32, value: u64) -> u64 {
             }
             alloc_array_values(values)
         }
+        10 => alloc_bytes_box(bytes_ref(value).to_vec()),
         _ => fault("invalid type descriptor kind"),
     }
 }
@@ -2248,6 +2554,7 @@ fn value_to_json(desc_id: u32, value: u64) -> JVal {
         0 => JVal::Bool(value != 0),
         1 => JVal::Num(int_text(value)),
         2 => JVal::Str(text_ref(value).to_string()),
+        10 => JVal::Str(protocol_codec::base64_encode(bytes_ref(value))),
         3 | 8 => {
             let arr = array_ref(value);
             let mut items = Vec::with_capacity(arr.len as usize);
@@ -2362,6 +2669,13 @@ fn json_to_value(desc_id: u32, value: &JVal) -> u64 {
         2 => match value {
             JVal::Str(text) => make_text(text.clone()),
             _ => fault("external effect expected Text"),
+        },
+        10 => match value {
+            JVal::Str(text) => match protocol_codec::base64_decode(text) {
+                Ok(bytes) => make_bytes(bytes),
+                Err(error) => fault(&format!("external effect returned invalid base64 Bytes: {error}")),
+            },
+            _ => fault("external effect expected base64 string for Bytes"),
         },
         3 | 8 => match value {
             JVal::Arr(items) => {
@@ -2571,6 +2885,10 @@ fn run() -> Result<(), (i32, String)> {
             2 => values.push(parse_array_int(text, min, max)?),
             3 => values.push(parse_array_bool(text)?),
             4 => values.push(make_text(text.clone())),
+            5 => match protocol_codec::hex_decode(text) {
+                Ok(bytes) => values.push(make_bytes(bytes)),
+                Err(error) => return Err((2, format!("invalid hex Bytes argument: {error}"))),
+            },
             _ => {
                 let value =
                     Big::parse(text).map_err(|e| (2, format!("invalid integer {text:?}: {e}")))?;
@@ -2594,6 +2912,7 @@ fn run() -> Result<(), (i32, String)> {
             _ => return Err((4, "invalid boolean result".into())),
         },
         4 => println!("{}", text_ref(out)),
+        5 => println!("{}", protocol_codec::hex_encode(bytes_ref(out))),
         _ if is_small(out) => println!("{}", decode_small(out)),
         _ if out == 0 => return Err((4, "invalid integer result".into())),
         _ => {

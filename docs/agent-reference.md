@@ -18,7 +18,7 @@
 | `x := expr;` — присваивание; `==` — сравнение | `=` для сравнения или присваивания | `:=` меняет только `var`. |
 | `if c then a else b` — выражение | тернарный `c ? a : b` | `if` возвращает значение. |
 | `match x { Some(v) => ..., None => ... }` | неполный `switch`, `?:` на `Option` | `match` исчерпывающий. |
-| `Integer`, `Integer[lo..hi]`, `Bool`, `Text`, `Array<T>`, `List<T>`, `Map<K,V>` | `i32`, `u64`, `String`, `Vec<T>` | Целые точные; домены с включёнными границами. |
+| `Integer`, `Integer[lo..hi]`, `Bool`, `Text`, `Bytes`, `Array<T>`, `List<T>`, `Map<K,V>` | `i32`, `u64`, `String`, `Vec<T>` | Целые точные; домены с включёнными границами. |
 | `proc p(...) effects console { ... }` и вызов `call p(...)` | неявный вывод ввода-вывода | Эффект объявляется в сигнатуре. |
 | `import name as alias`, обращение `alias.f(...)` | глобальные имена без импорта | Импорт только квалифицированно. |
 | `// комментарий` | `/* ... */` | Строчные комментарии. |
@@ -37,6 +37,7 @@
 | `Bool` | Логическое значение. |
 | `Text` | Текст UTF-8. |
 | `String` | Синоним Text. |
+| `Bytes` | Бинарная последовательность байтов. |
 | `Slice` | Снимок элементов массива. |
 | `Option` | Some(x) или None. |
 | `Result` | Ok(x) или Err(e). |
@@ -96,6 +97,7 @@ entry fn inc(x: Integer) -> Integer
 | `Bool` | `Bool` | Логическое значение true/false. | — | 0.2 |
 | `Text` | `Text` | Текст UTF-8; длина и индексы в символах Unicode. | Равенство поддерживается для Text. | 6a |
 | `String` | `String = Text` | Синоним Text. | — | 6a |
+| `Bytes` | `Bytes` | Бинарная последовательность байтов; length, slice и concat работают по байтам. | Поддерживается равенство ==/!=; сравнение порядка не поддерживается. На JSON-границе сервисов кодируется base64-строкой. | 6a.2 |
 | `Array` | `Array<T>` | Изменяемый массив фиксированной длины; индексация требует доказанных границ. | Элементом не может быть Slice. | 4 |
 | `Slice` | `Slice<T>` | Срез массива; в текущем рантайме неизменяемый снимок элементов. | Элементом не может быть Slice. | 4 |
 | `Option` | `Option<T>` | Вариант Some(x) или None. | — | 6a |
@@ -103,10 +105,11 @@ entry fn inc(x: Integer) -> Integer
 | `List` | `List<T>` | Неизменяемая последовательность; доступ по индексу с доказанной границей. | Равенство и сравнение List пока не поддерживаются. | 6a.2 |
 | `Map` | `Map<K, V>` | Неизменяемое отображение ключей в значения. | Ключ только Bool, Integer или Text; равенство Map пока не поддерживается. | 6a.2 |
 | `Json` | `Json ::= Null \| Bool(Bool) \| Int(Integer) \| Text(Text) \| Array(List<Json>) \| Object(Map<Text, Json>)` | Встроенное перечисление JSON-значений. | JSON-числа в текущем срезе только целые. | 6a.2 |
-| `HttpRequest` | `HttpRequest { method: Text, path: Text, query: Text, headers: Map<Text, Text>, body: Text }` | Встроенная запись HTTP-запроса с инвариантом непустых method и path. | — | 6a.2 |
-| `HttpResponse` | `HttpResponse { status: Integer, headers: Map<Text, Text>, body: Text }` | Встроенная запись HTTP-ответа с инвариантом 100 <= status <= 599. | — | 6a.2 |
+| `HttpRequest` | `HttpRequest { method: Text, path: Text, query: Text, headers: Map<Text, Text>, body: Bytes }` | Встроенная запись HTTP-запроса с инвариантом непустых method и path. | Тело — байты; HTTP wire-формат разбирают http_parse_request/http_format_request. | 6a.2 |
+| `HttpResponse` | `HttpResponse { status: Integer, headers: Map<Text, Text>, body: Bytes }` | Встроенная запись HTTP-ответа с инвариантом 100 <= status <= 599. | Тело — байты; HTTP wire-формат разбирают http_parse_response/http_format_response. | 6a.2 |
+| `Url` | `Url { scheme: Text, host: Text, port: Integer, path: Text, query: Text, fragment: Text }` | Встроенная запись разобранного абсолютного URL; port == 0 означает отсутствие порта, query и fragment без ведущих ? и #. | Создаётся url_parse; лимит 4096 байт, userinfo не поддерживается. | 6a.2 |
 
-Целые точные (`Integer`); диапазоны `Integer[lo..hi]` включают обе границы. `Text` — UTF-8, длина и индексы в символах Unicode. `Option`/`Result` и `match` исчерпывающие; конструкторы `Some(x)`, `None`, `Ok(x)`, `Err(e)` — синтаксис, а не встроенные функции.
+Целые точные (`Integer`); диапазоны `Integer[lo..hi]` включают обе границы. `Text` — UTF-8, длина и индексы в символах Unicode. `Bytes` — бинарная строка байтов: `length`, `slice`, `concat` и `==`/`!=` работают по байтам; `HttpRequest`/`HttpResponse` хранят тело как `Bytes`, `Url` — разобранный абсолютный URL. `Option`/`Result` и `match` исчерпывающие; конструкторы `Some(x)`, `None`, `Ok(x)`, `Err(e)` — синтаксис, а не встроенные функции.
 
 ## 3. Контракты и обязательства
 
@@ -149,14 +152,14 @@ entry fn inc(x: Integer) -> Integer
 Сигнатуры сгенерированы из таблицы `registry::BUILTINS` (та же таблица, что использует типизатор). Формат: вид, сигнатура, эффект, контракты, описание, ограничения, срез. `Option`/`Result`-конструкторы и `match` — синтаксис языка, не функции.
 
 ### Текст и срезы
-- fn `length(value: Text | Array<T> | Slice<T> | List<T>) -> Integer` — Длина текста в символах Unicode, массива, среза или списка. Срез: 6a. Контракты: `0 <= result`. Ограничения: Для Text длина считается в символах Unicode, а не в байтах UTF-8.
-- fn `slice(value: Text | Array<T> | Slice<T>, lo: Integer, hi: Integer) -> Text | Slice<T>` — Срез текста либо снимок элементов массива в полуинтервале [lo, hi). Срез: 6a. Контракты: `0 <= lo <= hi <= length(value)`. Ограничения: Срез массива в текущем рантайме является неизменяемым снимком.
+- fn `length(value: Text | Bytes | Array<T> | Slice<T> | List<T>) -> Integer` — Длина текста в символах Unicode, Bytes в байтах, массива, среза или списка. Срез: 6a. Контракты: `0 <= result`. Ограничения: Для Text длина считается в символах Unicode, для Bytes — в байтах UTF-8.
+- fn `slice(value: Text | Bytes | Array<T> | Slice<T>, lo: Integer, hi: Integer) -> Text | Bytes | Slice<T>` — Срез текста (в символах Unicode), срез Bytes (в байтах) либо снимок элементов массива в полуинтервале [lo, hi). Срез: 6a. Контракты: `0 <= lo <= hi <= length(value)`. Ограничения: Срез массива в текущем рантайме является неизменяемым снимком.
 - fn `starts_with(text: Text, prefix: Text) -> Bool` — Проверяет, начинается ли текст с данного префикса. Срез: 6a.
 - fn `ends_with(text: Text, suffix: Text) -> Bool` — Проверяет, заканчивается ли текст данным суффиксом. Срез: 6a.2.
 - fn `text_index_of(text: Text, pattern: Text) -> Integer` — Индекс первого вхождения подстроки в символах Unicode или -1; пустая подстрока находится в позиции 0. Срез: 6a.2. Контракты: `result >= -1`, `result <= length(text)`.
 - fn `split(text: Text, separator: Text) -> List<Text>` — Разбивает текст по разделителю; для пустого разделителя возвращает одноэлементный список. Срез: 6a.2. Контракты: `length(result) >= 1`. Ограничения: В SMT-модели функция аксиоматизирована, конкретное поведение даёт рантайм.
 - fn `join(parts: List<Text>, separator: Text) -> Text` — Склеивает список текстов через разделитель. Срез: 6a.2. Контракты: `join(split(text, separator), separator) == text`. Ограничения: В SMT-модели функция аксиоматизирована, конкретное поведение даёт рантайм.
-- fn `concat(left: Text, right: Text) -> Text` — Конкатенация двух текстов (то же, что оператор + для Text). Срез: 6a.
+- fn `concat(left: Text | Bytes, right: Text | Bytes) -> Text | Bytes` — Конкатенация двух текстов (то же, что оператор + для Text) или двух Bytes. Срез: 6a.
 - fn `trim(text: Text) -> Text` — Удаляет пробельные символы по краям текста. Срез: 6a.
 ### Разбор и преобразование
 - fn `int_to_text(value: Integer) -> Text` — Десятичное представление точного целого. Срез: 6a.
@@ -176,6 +179,28 @@ entry fn inc(x: Integer) -> Integer
 ### JSON
 - fn `json_parse(text: Text) -> Result<Json, Text>` — Разбирает JSON в значение Json или возвращает текст ошибки. Срез: 6a.2. Ограничения: JSON-числа только целые; в SMT функция аксиоматизирована, нативный парсер — доверенная часть рантайма.
 - fn `json_encode(value: Json) -> Text` — Сериализует значение Json в компактный JSON. Срез: 6a.2. Контракты: `json_parse(json_encode(value)) == Ok(value)`. Ограничения: В SMT функция аксиоматизирована, нативный энкодер — доверенная часть рантайма.
+### Bytes и кодеки
+- fn `text_to_bytes(text: Text) -> Bytes` — Кодирует текст UTF-8 в байты. Срез: 6a.2.
+- fn `bytes_to_text(data: Bytes) -> Result<Text, Text>` — Декодирует байты как строгий UTF-8; при ошибке возвращает непустой текст ошибки. Обратность text_to_bytes гарантируется рантаймом. Срез: 6a.2. Ограничения: Отдельные байты (в том числе невалидный UTF-8) декодируются через bytes_to_hex/bytes_from_hex и base64; в SMT функция не интерпретируется, кроме непустоты Err.
+- fn `bytes_to_hex(data: Bytes) -> Text` — Кодирует байты в hex-строку строчными буквами. Срез: 6a.2. Контракты: `length(bytes_to_hex(data)) == 2 * length(data)`.
+- fn `bytes_from_hex(text: Text) -> Result<Bytes, Text>` — Разбирает hex-строку (регистр букв любой) в байты; нечётная длина или неверный символ — Err. Срез: 6a.2. Контракты: `bytes_from_hex(bytes_to_hex(data)) == Ok(data)`.
+- fn `bytes_to_base64(data: Bytes) -> Text` — Кодирует байты в стандартный base64 (RFC 4648, алфавит +/, с =). Срез: 6a.2.
+- fn `bytes_from_base64(text: Text) -> Result<Bytes, Text>` — Разбирает канонический base64 с обязательным выравниванием; ошибка алфавита/длины/паддинга — Err. Срез: 6a.2. Контракты: `bytes_from_base64(bytes_to_base64(data)) == Ok(data)`.
+- fn `percent_encode(text: Text) -> Text` — Percent-кодирует UTF-8 байты текста по RFC 3986: незакодированы только A-Z a-z 0-9 - _ . ~. Срез: 6a.2. Ограничения: Пробел кодируется как %20, не как +.
+- fn `percent_decode(text: Text) -> Result<Text, Text>` — Декодирует %XX-последовательности и требует валидный UTF-8; + остаётся плюсом (формальные запросы разбирает url_parse_query). Обратность percent_encode гарантируется рантаймом. Срез: 6a.2. Ограничения: В SMT функция не интерпретируется, кроме непустоты Err.
+### URL и query
+- fn `url_parse(text: Text) -> Result<Url, Text>` — Разбирает абсолютный URL scheme://host[:port]/path?query#fragment; scheme и host приводятся к нижнему регистру, пустой path становится /, port 0 означает отсутствие порта. Срез: 6a.2. Ограничения: Лимит 4096 байт; userinfo и нестандартный синтаксис отклоняются.
+- fn `url_format(url: Url) -> Text` — Форматирует Url обратно в абсолютный URL; пустой path заменяется на /, port 0 опускается. Срез: 6a.2.
+- fn `url_parse_query(query: Text) -> Result<Map<Text, Text>, Text>` — Разбирает query string (без ведущего ? или с ним): пары key=value через &, percent-decoding с + = пробел, дубликаты ключа — последнее значение. Срез: 6a.2. Ограничения: Лимит 4096 байт и 256 параметров; пустое имя ключа и некорректный percent/UTF-8 — Err.
+- fn `url_format_query(params: Map<Text, Text>) -> Result<Text, Text>` — Форматирует параметры в каноническую query string, отсортированную по ключу, с percent-кодированием. Срез: 6a.2. Ограничения: Лимит 4096 байт и 256 параметров; пустое имя ключа — Err.
+### HTTP wire-кодек и заголовки
+- fn `http_parse_request(wire: Bytes) -> Result<HttpRequest, Text>` — Разбирает HTTP/1.0-1.1 запрос: request line, заголовки с регистронезависимой нормализацией имён в нижний регистр, Content-Length, chunked body, Host для HTTP/1.1; тело возвращается как Bytes. Срез: 6a.2. Ограничения: Лимиты: 65536 байт wire, 100 заголовков, имя 256, значение 8192, 1024 chunk-ов; допускается только origin-form path.
+- fn `http_format_request(req: HttpRequest) -> Result<Bytes, Text>` — Сериализует запрос в HTTP/1.1 wire-формат: нижний регистр имён заголовков, сортировка по имени, вычисляемый Content-Length, без Transfer-Encoding. Срез: 6a.2. Ограничения: Требует валидный method, path, отсутствие управляющих символов и заголовок Host.
+- fn `http_parse_response(wire: Bytes) -> Result<HttpResponse, Text>` — Разбирает HTTP/1.0-1.1 ответ: статусную строку, заголовки с нормализацией имён, Content-Length или chunked body; без длины тело читается до конца входа. Срез: 6a.2. Ограничения: Статус 100..599; лимиты те же, что у http_parse_request.
+- fn `http_format_response(resp: HttpResponse) -> Result<Bytes, Text>` — Сериализует ответ в HTTP/1.1 wire-формат с канонической причиной статуса, отсортированными заголовками и вычисляемым Content-Length. Срез: 6a.2.
+- fn `http_header_get(headers: Map<Text, Text>, name: Text) -> Option<Text>` — Регистронезависимый поиск HTTP-заголовка; точное совпадение с ключом в нижнем регистре имеет приоритет. Срез: 6a.2.
+- fn `http_header_put(headers: Map<Text, Text>, name: Text, value: Text) -> Map<Text, Text>` — Заменяет все регистровые варианты заголовка и записывает имя в нижнем регистре. Срез: 6a.2. Контракты: `http_header_get(http_header_put(headers, name, value), name) == Some(value)`.
+- fn `http_header_remove(headers: Map<Text, Text>, name: Text) -> Map<Text, Text>` — Удаляет все регистровые варианты HTTP-заголовка. Срез: 6a.2. Контракты: `http_header_get(http_header_remove(headers, name), name) == None`.
 ### Специальные формы
 - специальная форма `old(expr: T) -> T` — Значение выражения до вызова или в начале итерации; допустим только в ensure и постусловиях. Срез: 6a. Ограничения: Запрещён в инвариантах цикла и в обычных выражениях; в SMT подставляется состояние до вызова.
 ### Консоль
@@ -205,6 +230,8 @@ entry fn inc(x: Integer) -> Integer
 - JSON-числа в текущем срезе только целые; равенство и сравнение `List`/`Map`/`Json` не поддерживаются (используйте явные операции и `match`); ключи `Map` — только `Bool`/`Integer`/`Text`; вложенные шаблоны `match` не поддерживаются.
 - `Text` и срезы: `length` и индексы считаются в символах Unicode; срез массива `slice` — неизменяемый снимок. Равенство `Array`/`Slice` не поддерживается.
 - `parse_int`, `parse_bool`, `json_parse` и файловые/консольные операции — доверенная часть рантайма; ошибка ввода-вывода завершает программу кодом 4, ошибка разбора возвращает `Result::Err`.
+- `Bytes`, `HttpRequest`/`HttpResponse` (тело `Bytes`) и `Url` — значения рантайма; `text_to_bytes`/`bytes_to_text`, `percent_encode`/`percent_decode`, `url_*` и `http_*` в SMT аксиоматизированы частично (непустота `Err`, инварианты разобранных HTTP-записей, `bytes_from_hex`/`bytes_from_base64`-roundtrip, длина hex/slice/concat). Обратность `text_to_bytes`/`bytes_to_text` и `percent_encode`/`percent_decode` гарантируется рантаймом и тестами, а не SMT-аксиомами. Лимиты HTTP: 65536 байт wire, 100 заголовков, имя 256, значение 8192, 1024 chunk-а; URL/query — 4096 байт, 256 параметров.
+- `Bytes` в JSON-границе сервисов (`extern proc`/эффекты) кодируется base64-строкой; `HttpRequest.body`/`HttpResponse.body` — `Bytes`.
 - Монотонность `now_ms()` проверяется рантайм-тестами, а не отдельным SMT-доказательством; `random_bounded` воспроизводим через `AXIOM_RANDOM_SEED`.
 - Сертификаты Z3 пока не проверяются; ответы решателя входят в доверенную базу. `--no-synth` — совместимый синоним явного режима; автоматического синтеза тел нет.
 - Не используйте недоказанные допущения: отказ SMT, тайм-аут и `unknown` блокируют сборку и не считаются доказательством. `compile --release` (срез E/S1) снимает только заранее доказанные проверки границ массивов; по умолчанию проверки остаются.
@@ -297,4 +324,4 @@ proc announce(value: Option<Integer>)
 2. `axiom show --docs SYM` — описание, ограничения и срез символа; `axiom map PATH --outline` — объявления проекта.
 3. `axiom search <kw>` (офлайн-поиск по встроенным/std/проекту) появится в срезе G5; до него используйте `axiom map --sig`/`--kind`.
 
-В стандартной библиотеке уже есть `Text`/`List`/`Map`/`Option`/`Result`/JSON/файлы/консоль/часы/случайность/планировщик; переписывать их в проекте не нужно.
+В стандартной библиотеке уже есть `Text`/`Bytes`/`List`/`Map`/`Option`/`Result`/JSON/URL/HTTP-кодеки/файлы/консоль/часы/случайность/планировщик; переписывать их в проекте не нужно.

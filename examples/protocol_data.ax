@@ -235,15 +235,19 @@ entry proc main()
         path: "/deposits/1",
         query: "",
         headers: map_empty(),
-        body: ""
+        body: text_to_bytes("")
     };
     call println("request=" + req.method + " " + req.path);
     let resp: HttpResponse = HttpResponse {
         status: 200,
         headers: map_put(map_empty(), "Content-Type", "application/json"),
-        body: encoded
+        body: text_to_bytes(encoded)
     };
-    call println("response=" + int_to_text(resp.status) + " " + resp.body);
+    let resp_body: Text = match bytes_to_text(resp.body) {
+        Ok(text) => text,
+        Err(_) => "invalid"
+    };
+    call println("response=" + int_to_text(resp.status) + " " + resp_body);
 
     let d: Deposit = Deposit { id: 7, owner: "alice" };
     let djson: Json = call deposit_to_json(d);

@@ -255,6 +255,7 @@ enum Val {
     Int(N),
     Bool(bool),
     Text(String),
+    Bytes(Vec<u8>),
     Enum(String, String, Vec<Val>),
     Record(String, Map<String, Val>),
     List(Vec<Val>),
@@ -270,6 +271,7 @@ impl PartialEq for Val {
             (Self::Int(a), Self::Int(b)) => a == b,
             (Self::Bool(a), Self::Bool(b)) => a == b,
             (Self::Text(a), Self::Text(b)) => a == b,
+            (Self::Bytes(a), Self::Bytes(b)) => a == b,
             (Self::Enum(a, b, c), Self::Enum(d, e, f)) => a == d && b == e && c == f,
             (Self::Record(a, b), Self::Record(c, d)) => a == c && b == d,
             (Self::List(a), Self::List(b)) => a == b,
@@ -313,12 +315,144 @@ impl Val {
             _ => Err(Fault::Internal("expected Text".into())),
         }
     }
+    fn as_bytes(&self) -> Result<&[u8], Fault> {
+        match self {
+            Val::Bytes(data) => Ok(data),
+            _ => Err(Fault::Internal("expected Bytes".into())),
+        }
+    }
     fn as_handle(&self) -> Result<usize, Fault> {
         match self {
             Val::Handle(id) => Ok(*id),
             _ => Err(Fault::Internal("expected provider handle".into())),
         }
     }
+}
+
+fn val_record(name: &str, fields: Vec<(&str, Val)>) -> Val {
+    let mut map = Map::new();
+    for (key, value) in fields {
+        map.insert(key.to_string(), value);
+    }
+    Val::Record(name.to_string(), map)
+}
+
+fn record_get<'a>(value: &'a Val, name: &str, field: &str) -> Result<&'a Val, Fault> {
+    match value {
+        Val::Record(record_name, fields) if record_name == name => fields
+            .get(field)
+            .ok_or_else(|| Fault::Internal(format!("{name} is missing field {field}"))),
+        _ => Err(Fault::Internal(format!("expected {name} record"))),
+    }
+}
+
+fn val_map_from_pairs(pairs: &[(String, String)]) -> Val {
+    let mut map = Map::new();
+    for (key, value) in pairs {
+        map.insert(MapKey::Text(key.clone()), Val::Text(value.clone()));
+    }
+    Val::Map(map)
+}
+
+fn val_map_to_pairs(value: &Val) -> Result<Vec<(String, String)>, Fault> {
+    let Val::Map(map) = value else {
+        return Err(Fault::Internal("expected Map<Text, Text>".into()));
+    };
+    let mut pairs = Vec::with_capacity(map.len());
+    for (key, value) in map {
+        let MapKey::Text(key) = key else {
+            return Err(Fault::Internal("expected Text map key".into()));
+        };
+        pairs.push((key.clone(), value.as_text()?.to_string()));
+    }
+    Ok(pairs)
+}
+
+fn val_from_url_parts(parts: crate::protocol_codec::UrlParts) -> Val {
+    val_record(
+        "Url",
+        vec![
+            ("scheme", Val::Text(parts.scheme)),
+            ("host", Val::Text(parts.host)),
+            ("port", Val::Int(N::from(parts.port))),
+            ("path", Val::Text(parts.path)),
+            ("query", Val::Text(parts.query)),
+            ("fragment", Val::Text(parts.fragment)),
+        ],
+    )
+}
+
+fn url_parts_from_val(value: &Val) -> Result<crate::protocol_codec::UrlParts, Fault> {
+    Ok(crate::protocol_codec::UrlParts {
+        scheme: record_get(value, "Url", "scheme")?.as_text()?.to_string(),
+        host: record_get(value, "Url", "host")?.as_text()?.to_string(),
+        port: record_get(value, "Url", "port")?
+            .as_int()?
+            .to_str_radix(10)
+            .parse::<i64>()
+            .map_err(|_| Fault::Internal("invalid Url.port".into()))?,
+        path: record_get(value, "Url", "path")?.as_text()?.to_string(),
+        query: record_get(value, "Url", "query")?.as_text()?.to_string(),
+        fragment: record_get(value, "Url", "fragment")?.as_text()?.to_string(),
+    })
+}
+
+fn val_from_http_request(parts: crate::protocol_codec::HttpRequestParts) -> Val {
+    val_record(
+        "HttpRequest",
+        vec![
+            ("method", Val::Text(parts.method)),
+            ("path", Val::Text(parts.path)),
+            ("query", Val::Text(parts.query)),
+            ("headers", val_map_from_pairs(&parts.headers)),
+            ("body", Val::Bytes(parts.body)),
+        ],
+    )
+}
+
+fn http_request_from_val(
+    value: &Val,
+) -> Result<(String, String, String, Vec<(String, String)>, Vec<u8>), Fault> {
+    Ok((
+        record_get(value, "HttpRequest", "method")?
+            .as_text()?
+            .to_string(),
+        record_get(value, "HttpRequest", "path")?
+            .as_text()?
+            .to_string(),
+        record_get(value, "HttpRequest", "query")?
+            .as_text()?
+            .to_string(),
+        val_map_to_pairs(record_get(value, "HttpRequest", "headers")?)?,
+        record_get(value, "HttpRequest", "body")?
+            .as_bytes()?
+            .to_vec(),
+    ))
+}
+
+fn val_from_http_response(parts: crate::protocol_codec::HttpResponseParts) -> Val {
+    val_record(
+        "HttpResponse",
+        vec![
+            ("status", Val::Int(N::from(parts.status))),
+            ("headers", val_map_from_pairs(&parts.headers)),
+            ("body", Val::Bytes(parts.body)),
+        ],
+    )
+}
+
+fn http_response_from_val(value: &Val) -> Result<(i64, Vec<(String, String)>, Vec<u8>), Fault> {
+    Ok((
+        record_get(value, "HttpResponse", "status")?
+            .as_int()?
+            .to_str_radix(10)
+            .parse::<i64>()
+            .map_err(|_| Fault::Internal("invalid HttpResponse.status".into()))?,
+        val_map_to_pairs(record_get(value, "HttpResponse", "headers")?)?,
+        record_get(value, "HttpResponse", "body")?
+            .as_bytes()?
+            .to_vec(),
+    ))
 }
 
 #[derive(Clone, Debug)]
@@ -795,6 +929,7 @@ impl Eval {
                 .ok_or_else(|| Fault::Internal("old expects one argument".into()))?),
             B::Length => match args.first() {
                 Some(Val::Text(text)) => Ok(Val::Int(N::from(text.chars().count()))),
+                Some(Val::Bytes(data)) => Ok(Val::Int(N::from(data.len()))),
                 Some(Val::List(items)) => Ok(Val::Int(N::from(items.len()))),
                 Some(Val::Array(items)) => Ok(Val::Int(N::from(items.borrow().len()))),
                 Some(Val::Slice(items)) => Ok(Val::Int(N::from(items.len()))),
@@ -826,6 +961,12 @@ impl Eval {
                             return Err(Fault::Internal("slice index out of bounds".into()));
                         }
                         Ok(Val::Text(chars[s..e].iter().collect()))
+                    }
+                    Val::Bytes(data) => {
+                        if e > data.len() {
+                            return Err(Fault::Internal("slice index out of bounds".into()));
+                        }
+                        Ok(Val::Bytes(data[s..e].to_vec()))
                     }
                     Val::List(items) => {
                         if e > items.len() {
@@ -891,11 +1032,17 @@ impl Eval {
                 }
                 Ok(Val::Text(parts.join(sep)))
             }
-            B::Concat => {
-                let a = args[0].as_text()?;
-                let b = args[1].as_text()?;
-                Ok(Val::Text(format!("{a}{b}")))
-            }
+            B::Concat => match (&args[0], &args[1]) {
+                (Val::Text(a), Val::Text(b)) => Ok(Val::Text(format!("{a}{b}"))),
+                (Val::Bytes(a), Val::Bytes(b)) => {
+                    let mut out = a.clone();
+                    out.extend_from_slice(b);
+                    Ok(Val::Bytes(out))
+                }
+                _ => Err(Fault::Internal(
+                    "concat expects two Text or two Bytes".into(),
+                )),
+            },
             B::Trim => Ok(Val::Text(args[0].as_text()?.trim().to_string())),
             B::IntToText => Ok(Val::Text(args[0].as_int()?.to_string())),
             B::ParseInt => {
@@ -976,6 +1123,105 @@ impl Eval {
                 Ok(json) => Ok(Val::Text(json.to_json())),
                 Err(message) => Err(Fault::Internal(message)),
             },
+            B::TextToBytes => Ok(Val::Bytes(args[0].as_text()?.as_bytes().to_vec())),
+            B::BytesToText => match String::from_utf8(args[0].as_bytes()?.to_vec()) {
+                Ok(text) => Ok(Val::ok(Val::Text(text))),
+                Err(error) => Ok(Val::err(Val::Text(format!(
+                    "invalid UTF-8 at byte {}",
+                    error.utf8_error().valid_up_to()
+                )))),
+            },
+            B::BytesToHex => Ok(Val::Text(crate::protocol_codec::hex_encode(
+                args[0].as_bytes()?,
+            ))),
+            B::BytesFromHex => match crate::protocol_codec::hex_decode(args[0].as_text()?) {
+                Ok(bytes) => Ok(Val::ok(Val::Bytes(bytes))),
+                Err(message) => Ok(Val::err(Val::Text(message))),
+            },
+            B::BytesToBase64 => Ok(Val::Text(crate::protocol_codec::base64_encode(
+                args[0].as_bytes()?,
+            ))),
+            B::BytesFromBase64 => match crate::protocol_codec::base64_decode(args[0].as_text()?) {
+                Ok(bytes) => Ok(Val::ok(Val::Bytes(bytes))),
+                Err(message) => Ok(Val::err(Val::Text(message))),
+            },
+            B::PercentEncode => Ok(Val::Text(crate::protocol_codec::percent_encode(
+                args[0].as_text()?,
+            ))),
+            B::PercentDecode => match crate::protocol_codec::percent_decode(args[0].as_text()?) {
+                Ok(text) => Ok(Val::ok(Val::Text(text))),
+                Err(message) => Ok(Val::err(Val::Text(message))),
+            },
+            B::UrlParse => match crate::protocol_codec::url_parse(args[0].as_text()?) {
+                Ok(parts) => Ok(Val::ok(val_from_url_parts(parts))),
+                Err(message) => Ok(Val::err(Val::Text(message))),
+            },
+            B::UrlFormat => {
+                let parts = url_parts_from_val(&args[0])?;
+                Ok(Val::Text(crate::protocol_codec::url_format(&parts)))
+            }
+            B::UrlParseQuery => match crate::protocol_codec::query_parse(args[0].as_text()?) {
+                Ok(pairs) => Ok(Val::ok(val_map_from_pairs(&pairs))),
+                Err(message) => Ok(Val::err(Val::Text(message))),
+            },
+            B::UrlFormatQuery => {
+                let pairs = val_map_to_pairs(&args[0])?;
+                match crate::protocol_codec::query_format(&pairs) {
+                    Ok(text) => Ok(Val::ok(Val::Text(text))),
+                    Err(message) => Ok(Val::err(Val::Text(message))),
+                }
+            }
+            B::HttpParseRequest => {
+                match crate::protocol_codec::http_parse_request(args[0].as_bytes()?) {
+                    Ok(parts) => Ok(Val::ok(val_from_http_request(parts))),
+                    Err(message) => Ok(Val::err(Val::Text(message))),
+                }
+            }
+            B::HttpFormatRequest => {
+                let (method, path, query, headers, body) = http_request_from_val(&args[0])?;
+                match crate::protocol_codec::http_format_request(
+                    &method, &path, &query, &headers, &body,
+                ) {
+                    Ok(wire) => Ok(Val::ok(Val::Bytes(wire))),
+                    Err(message) => Ok(Val::err(Val::Text(message))),
+                }
+            }
+            B::HttpParseResponse => {
+                match crate::protocol_codec::http_parse_response(args[0].as_bytes()?) {
+                    Ok(parts) => Ok(Val::ok(val_from_http_response(parts))),
+                    Err(message) => Ok(Val::err(Val::Text(message))),
+                }
+            }
+            B::HttpFormatResponse => {
+                let (status, headers, body) = http_response_from_val(&args[0])?;
+                match crate::protocol_codec::http_format_response(status, &headers, &body) {
+                    Ok(wire) => Ok(Val::ok(Val::Bytes(wire))),
+                    Err(message) => Ok(Val::err(Val::Text(message))),
+                }
+            }
+            B::HttpHeaderGet => {
+                let pairs = val_map_to_pairs(&args[0])?;
+                let name = args[1].as_text()?;
+                match crate::protocol_codec::header_get(&pairs, name) {
+                    Some(value) => Ok(Val::some(Val::Text(value))),
+                    None => Ok(Val::none()),
+                }
+            }
+            B::HttpHeaderPut => {
+                let pairs = val_map_to_pairs(&args[0])?;
+                let name = args[1].as_text()?;
+                let value = args[2].as_text()?;
+                Ok(val_map_from_pairs(
+                    &crate::protocol_codec::header_put_pairs(&pairs, name, value),
+                ))
+            }
+            B::HttpHeaderRemove => {
+                let pairs = val_map_to_pairs(&args[0])?;
+                let name = args[1].as_text()?;
+                Ok(val_map_from_pairs(
+                    &crate::protocol_codec::header_remove_pairs(&pairs, name),
+                ))
+            }
         }
     }
 
@@ -1857,6 +2103,20 @@ fn decode_json_typed(
             Some(("Text", [Val::Text(text)])) => Ok(Val::Text(text.clone())),
             _ => Ok(Val::Text(value.as_text()?.to_string())),
         },
+        Ty::Bytes => match value {
+            Val::Bytes(data) => Ok(Val::Bytes(data.clone())),
+            Val::Text(text) => crate::protocol_codec::base64_decode(text)
+                .map(Val::Bytes)
+                .map_err(|message| Fault::Internal(format!("invalid Bytes base64: {message}"))),
+            _ => match json {
+                Some(("Text", [Val::Text(text)])) => crate::protocol_codec::base64_decode(text)
+                    .map(Val::Bytes)
+                    .map_err(|message| Fault::Internal(format!("invalid Bytes base64: {message}"))),
+                _ => Err(Fault::Internal(
+                    "external effect expects Bytes base64 string".into(),
+                )),
+            },
+        },
         Ty::Record(name) => {
             let (fields_json, map) = match json {
                 Some(("Object", [Val::Map(map)])) => (Some(map), None),
@@ -2019,6 +2279,7 @@ fn val_to_text(value: &Val) -> String {
         Val::Int(n) => n.to_string(),
         Val::Bool(b) => b.to_string(),
         Val::Text(s) => s.clone(),
+        Val::Bytes(data) => crate::protocol_codec::hex_encode(data),
         Val::Enum(name, variant, payload) => {
             if payload.is_empty() {
                 format!("{name}::{variant}")
@@ -2242,6 +2503,11 @@ impl InputGen {
                 }
                 Ok(Val::Text(text))
             }
+            Ty::Bytes => {
+                let len = self.next_below(8) as usize;
+                let data = (0..len).map(|_| (self.next_u64() & 0xff) as u8).collect();
+                Ok(Val::Bytes(data))
+            }
             Ty::Enum(name) => {
                 let decl = eval
                     .enums
@@ -2325,6 +2591,12 @@ fn typed_input_json(ty: &Ty, value: &Val) -> Json {
         Ty::Int(..) => Json::String(value.as_int().map(|n| n.to_string()).unwrap_or_default()),
         Ty::Bool => Json::String(value.as_bool().map(|b| b.to_string()).unwrap_or_default()),
         Ty::Text => Json::String(val_to_text(value)),
+        Ty::Bytes => Json::String(
+            value
+                .as_bytes()
+                .map(crate::protocol_codec::hex_encode)
+                .unwrap_or_default(),
+        ),
         _ => val_to_generic_json(value),
     }
 }
@@ -2334,6 +2606,7 @@ fn val_to_generic_json(value: &Val) -> Json {
         Val::Int(n) => Json::String(n.to_string()),
         Val::Bool(b) => Json::String(b.to_string()),
         Val::Text(s) => Json::String(s.clone()),
+        Val::Bytes(data) => Json::String(crate::protocol_codec::hex_encode(data)),
         Val::Enum(_, variant, payload) => {
             if payload.len() == 1 {
                 Json::object([(variant.as_str(), val_to_generic_json(&payload[0]))])
@@ -2406,6 +2679,12 @@ fn json_to_typed_input(
         Ty::Text => match json {
             Json::String(s) => Ok(Val::Text(s.clone())),
             _ => Err("text input must be a JSON string".into()),
+        },
+        Ty::Bytes => match json {
+            Json::String(s) => crate::protocol_codec::hex_decode(s)
+                .map(Val::Bytes)
+                .map_err(|message| format!("invalid hex Bytes input: {message}")),
+            _ => Err("bytes input must be a hex string".into()),
         },
         Ty::Option(inner) => match json {
             Json::Null => Ok(Val::none()),
@@ -3086,6 +3365,7 @@ fn default_value(ty: &Ty) -> Val {
         Ty::Bool => Val::Bool(false),
         Ty::Int(lo, _) => Val::Int(lo.clone().unwrap_or_else(|| N::from(0))),
         Ty::Text => Val::Text(String::new()),
+        Ty::Bytes => Val::Bytes(Vec::new()),
         Ty::Option(_) => Val::none(),
         Ty::Result(ok, _) => Val::ok(default_value(ok)),
         Ty::Enum(name) => Val::Enum(name.clone(), "".into(), vec![]),
@@ -4872,6 +5152,7 @@ fn boundary_value(ty: &Ty, eval: &mut Eval) -> Option<Val> {
             }
         }
         Ty::Text => Some(Val::Text(String::new())),
+        Ty::Bytes => Some(Val::Bytes(Vec::new())),
         Ty::Option(_) => Some(Val::none()),
         Ty::Result(ok, err) => Some(Val::ok(
             boundary_value(ok, eval).or_else(|| boundary_value(err, eval))?,

@@ -89,7 +89,7 @@ fn section_syntax() -> String {
     out.push_str("| `x := expr;` — присваивание; `==` — сравнение | `=` для сравнения или присваивания | `:=` меняет только `var`. |\n");
     out.push_str("| `if c then a else b` — выражение | тернарный `c ? a : b` | `if` возвращает значение. |\n");
     out.push_str("| `match x { Some(v) => ..., None => ... }` | неполный `switch`, `?:` на `Option` | `match` исчерпывающий. |\n");
-    out.push_str("| `Integer`, `Integer[lo..hi]`, `Bool`, `Text`, `Array<T>`, `List<T>`, `Map<K,V>` | `i32`, `u64`, `String`, `Vec<T>` | Целые точные; домены с включёнными границами. |\n");
+    out.push_str("| `Integer`, `Integer[lo..hi]`, `Bool`, `Text`, `Bytes`, `Array<T>`, `List<T>`, `Map<K,V>` | `i32`, `u64`, `String`, `Vec<T>` | Целые точные; домены с включёнными границами. |\n");
     out.push_str("| `proc p(...) effects console { ... }` и вызов `call p(...)` | неявный вывод ввода-вывода | Эффект объявляется в сигнатуре. |\n");
     out.push_str("| `import name as alias`, обращение `alias.f(...)` | глобальные имена без импорта | Импорт только квалифицированно. |\n");
     out.push_str("| `// комментарий` | `/* ... */` | Строчные комментарии. |\n\n");
@@ -126,7 +126,7 @@ fn section_types() -> String {
             ty.since
         );
     }
-    out.push_str("\nЦелые точные (`Integer`); диапазоны `Integer[lo..hi]` включают обе границы. `Text` — UTF-8, длина и индексы в символах Unicode. `Option`/`Result` и `match` исчерпывающие; конструкторы `Some(x)`, `None`, `Ok(x)`, `Err(e)` — синтаксис, а не встроенные функции.\n\n");
+    out.push_str("\nЦелые точные (`Integer`); диапазоны `Integer[lo..hi]` включают обе границы. `Text` — UTF-8, длина и индексы в символах Unicode. `Bytes` — бинарная строка байтов: `length`, `slice`, `concat` и `==`/`!=` работают по байтам; `HttpRequest`/`HttpResponse` хранят тело как `Bytes`, `Url` — разобранный абсолютный URL. `Option`/`Result` и `match` исчерпывающие; конструкторы `Some(x)`, `None`, `Ok(x)`, `Err(e)` — синтаксис, а не встроенные функции.\n\n");
     out
 }
 
@@ -209,6 +209,18 @@ fn builtin_group(b: &Builtin) -> &'static str {
             "map_empty" | "map_put" | "map_get" | "map_contains" | "map_size" => "Отображения",
             "json_parse" | "json_encode" => "JSON",
             "int_to_text" | "parse_int" | "parse_bool" => "Разбор и преобразование",
+            "text_to_bytes" | "bytes_to_text" | "bytes_to_hex" | "bytes_from_hex"
+            | "bytes_to_base64" | "bytes_from_base64" | "percent_encode" | "percent_decode" => {
+                "Bytes и кодеки"
+            }
+            "url_parse" | "url_format" | "url_parse_query" | "url_format_query" => "URL и query",
+            "http_parse_request"
+            | "http_format_request"
+            | "http_parse_response"
+            | "http_format_response"
+            | "http_header_get"
+            | "http_header_put"
+            | "http_header_remove" => "HTTP wire-кодек и заголовки",
             _ => "Текст и срезы",
         },
     }
@@ -274,6 +286,8 @@ fn section_limits() -> String {
 - JSON-числа в текущем срезе только целые; равенство и сравнение `List`/`Map`/`Json` не поддерживаются (используйте явные операции и `match`); ключи `Map` — только `Bool`/`Integer`/`Text`; вложенные шаблоны `match` не поддерживаются.\n\
 - `Text` и срезы: `length` и индексы считаются в символах Unicode; срез массива `slice` — неизменяемый снимок. Равенство `Array`/`Slice` не поддерживается.\n\
 - `parse_int`, `parse_bool`, `json_parse` и файловые/консольные операции — доверенная часть рантайма; ошибка ввода-вывода завершает программу кодом 4, ошибка разбора возвращает `Result::Err`.\n\
+- `Bytes`, `HttpRequest`/`HttpResponse` (тело `Bytes`) и `Url` — значения рантайма; `text_to_bytes`/`bytes_to_text`, `percent_encode`/`percent_decode`, `url_*` и `http_*` в SMT аксиоматизированы частично (непустота `Err`, инварианты разобранных HTTP-записей, `bytes_from_hex`/`bytes_from_base64`-roundtrip, длина hex/slice/concat). Обратность `text_to_bytes`/`bytes_to_text` и `percent_encode`/`percent_decode` гарантируется рантаймом и тестами, а не SMT-аксиомами. Лимиты HTTP: 65536 байт wire, 100 заголовков, имя 256, значение 8192, 1024 chunk-а; URL/query — 4096 байт, 256 параметров.\n\
+- `Bytes` в JSON-границе сервисов (`extern proc`/эффекты) кодируется base64-строкой; `HttpRequest.body`/`HttpResponse.body` — `Bytes`.\n\
 - Монотонность `now_ms()` проверяется рантайм-тестами, а не отдельным SMT-доказательством; `random_bounded` воспроизводим через `AXIOM_RANDOM_SEED`.\n\
 - Сертификаты Z3 пока не проверяются; ответы решателя входят в доверенную базу. `--no-synth` — совместимый синоним явного режима; автоматического синтеза тел нет.\n\
 - Не используйте недоказанные допущения: отказ SMT, тайм-аут и `unknown` блокируют сборку и не считаются доказательством. `compile --release` (срез E/S1) снимает только заранее доказанные проверки границ массивов; по умолчанию проверки остаются.\n\
@@ -322,7 +336,7 @@ fn section_search_checklist() -> String {
 1. `axiom guide builtins` или `axiom map --sig 'Text.*'` — точные сигнатуры встроенных функций (офлайн, без Z3).\n\
 2. `axiom show --docs SYM` — описание, ограничения и срез символа; `axiom map PATH --outline` — объявления проекта.\n\
 3. `axiom search <kw>` (офлайн-поиск по встроенным/std/проекту) появится в срезе G5; до него используйте `axiom map --sig`/`--kind`.\n\n\
-В стандартной библиотеке уже есть `Text`/`List`/`Map`/`Option`/`Result`/JSON/файлы/консоль/часы/случайность/планировщик; переписывать их в проекте не нужно.\n",
+В стандартной библиотеке уже есть `Text`/`Bytes`/`List`/`Map`/`Option`/`Result`/JSON/URL/HTTP-кодеки/файлы/консоль/часы/случайность/планировщик; переписывать их в проекте не нужно.\n",
     )
 }
 

@@ -97,7 +97,7 @@ fn map_signature_pattern_and_show_signature_match_registry() {
     assert!(show.status.success(), "{}", stderr_text(&show));
     assert_eq!(
         stdout_text(&show),
-        "fn length(value: Text | Array<T> | Slice<T> | List<T>) -> Integer"
+        "fn length(value: Text | Bytes | Array<T> | Slice<T> | List<T>) -> Integer"
     );
 
     let proc = cli(&["show", "--sig", "read_file"]);

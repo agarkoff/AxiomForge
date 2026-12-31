@@ -291,7 +291,7 @@ fn guide_generates_deterministic_markdown_and_detects_drift() {
         assert!(document.contains(marker), "missing marker {marker}");
     }
     assert!(
-        document.lines().count() <= 300,
+        document.lines().count() <= 350,
         "agent reference is {} lines",
         document.lines().count()
     );
@@ -377,6 +377,8 @@ fn guide_topics_json_and_errors_follow_cli_contract() {
     let builtins = stdout_text(&cli(&["guide", "builtins"]));
     assert!(builtins.contains("length(value:"));
     assert!(builtins.contains("json_parse(text: Text)"));
+    assert!(builtins.contains("text_to_bytes(text: Text)"));
+    assert!(builtins.contains("http_parse_request(wire: Bytes)"));
 
     let unknown = cli(&["guide", "nope"]);
     assert_eq!(unknown.status.code(), Some(1));
@@ -413,7 +415,7 @@ fn document_signatures_match_registry_and_commands() {
         assert_success(&show, name);
         assert_eq!(stdout_text(&show), line, "show --sig mismatch for {name}");
     }
-    assert_eq!(builtin_lines, 39, "expected 24 functions + 15 procedures");
+    assert_eq!(builtin_lines, 58, "expected 43 functions + 15 procedures");
 
     let text_map = cli(&["map", "--sig", "Text.*"]);
     assert_success(&text_map, "map Text.*");

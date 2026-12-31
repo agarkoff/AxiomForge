@@ -99,6 +99,7 @@ fn kind_compatible(actual: &Ty, expected: &Ty) -> bool {
         (Ty::Bool, Ty::Bool) => true,
         (Ty::Int(..), Ty::Int(..)) => true,
         (Ty::Text, Ty::Text) => true,
+        (Ty::Bytes, Ty::Bytes) => true,
         (Ty::Array(a), Ty::Array(b)) => kind_compatible(a, b),
         (Ty::Slice(a), Ty::Slice(b)) => kind_compatible(a, b),
         (Ty::Record(a), Ty::Record(b)) => a == b,
@@ -116,6 +117,7 @@ fn join_types(a: &Ty, b: &Ty) -> Option<Ty> {
         (Ty::Bool, Ty::Bool) => Some(Ty::Bool),
         (Ty::Int(..), Ty::Int(..)) => Some(int_ty()),
         (Ty::Text, Ty::Text) => Some(Ty::Text),
+        (Ty::Bytes, Ty::Bytes) => Some(Ty::Bytes),
         (Ty::Array(x), Ty::Array(y)) => join_types(x, y).map(|t| Ty::Array(Box::new(t))),
         (Ty::Slice(x), Ty::Slice(y)) => join_types(x, y).map(|t| Ty::Slice(Box::new(t))),
         (Ty::Record(x), Ty::Record(y)) if x == y => Some(Ty::Record(x.clone())),
@@ -321,7 +323,8 @@ fn check_expr(
         "==" | "!=" => {
             let a = arg(0)?;
             let b = arg(1)?;
-            if kind_compatible(&a, &b) && matches!(a, Ty::Bool | Ty::Int(..) | Ty::Text) {
+            if kind_compatible(&a, &b) && matches!(a, Ty::Bool | Ty::Int(..) | Ty::Text | Ty::Bytes)
+            {
                 Ok(Ty::Bool)
             } else {
                 Err("equality expects matching scalar types".into())
@@ -446,8 +449,8 @@ fn check_expr(
                 return Err("length expects one argument".into());
             }
             match arg(0)? {
-                Ty::Array(_) | Ty::Slice(_) | Ty::Text | Ty::List(_) => Ok(int_ty()),
-                _ => Err("length expects an array, slice, List or Text".into()),
+                Ty::Array(_) | Ty::Slice(_) | Ty::Text | Ty::Bytes | Ty::List(_) => Ok(int_ty()),
+                _ => Err("length expects an array, slice, List, Text or Bytes".into()),
             }
         }
         _ if bfn == Some(registry::BuiltinFn::Slice) => {
@@ -460,8 +463,9 @@ fn check_expr(
             }
             match base {
                 Ty::Text => Ok(Ty::Text),
+                Ty::Bytes => Ok(Ty::Bytes),
                 Ty::Array(elem) | Ty::Slice(elem) => Ok(Ty::Slice(elem)),
-                _ => Err("slice expects Text or an array".into()),
+                _ => Err("slice expects Text, Bytes or an array".into()),
             }
         }
         _ if matches!(
@@ -503,12 +507,16 @@ fn check_expr(
         }
         _ if bfn == Some(registry::BuiltinFn::Concat) => {
             if x.1.len() != 2 {
-                return Err("concat expects two texts".into());
+                return Err("concat expects two values".into());
             }
-            if arg(0)? == Ty::Text && arg(1)? == Ty::Text {
+            let left = arg(0)?;
+            let right = arg(1)?;
+            if left == Ty::Text && right == Ty::Text {
                 Ok(Ty::Text)
+            } else if left == Ty::Bytes && right == Ty::Bytes {
+                Ok(Ty::Bytes)
             } else {
-                Err("concat expects Text".into())
+                Err("concat expects two Text or two Bytes".into())
             }
         }
         _ if bfn == Some(registry::BuiltinFn::Trim) => {
@@ -678,6 +686,147 @@ fn check_expr(
                 return Err("json_encode expects Json".into());
             }
             Ok(Ty::Text)
+        }
+        _ if bfn == Some(registry::BuiltinFn::TextToBytes) => {
+            if x.1.len() != 1 || arg(0)? != Ty::Text {
+                return Err("text_to_bytes expects Text".into());
+            }
+            Ok(Ty::Bytes)
+        }
+        _ if bfn == Some(registry::BuiltinFn::BytesToText) => {
+            if x.1.len() != 1 || arg(0)? != Ty::Bytes {
+                return Err("bytes_to_text expects Bytes".into());
+            }
+            Ok(Ty::Result(Box::new(Ty::Text), Box::new(Ty::Text)))
+        }
+        _ if matches!(
+            bfn,
+            Some(registry::BuiltinFn::BytesToHex | registry::BuiltinFn::BytesToBase64)
+        ) =>
+        {
+            if x.1.len() != 1 || arg(0)? != Ty::Bytes {
+                return Err(format!("{op} expects Bytes").into());
+            }
+            Ok(Ty::Text)
+        }
+        _ if matches!(
+            bfn,
+            Some(registry::BuiltinFn::BytesFromHex | registry::BuiltinFn::BytesFromBase64)
+        ) =>
+        {
+            if x.1.len() != 1 || arg(0)? != Ty::Text {
+                return Err(format!("{op} expects Text").into());
+            }
+            Ok(Ty::Result(Box::new(Ty::Bytes), Box::new(Ty::Text)))
+        }
+        _ if bfn == Some(registry::BuiltinFn::PercentEncode) => {
+            if x.1.len() != 1 || arg(0)? != Ty::Text {
+                return Err("percent_encode expects Text".into());
+            }
+            Ok(Ty::Text)
+        }
+        _ if bfn == Some(registry::BuiltinFn::PercentDecode) => {
+            if x.1.len() != 1 || arg(0)? != Ty::Text {
+                return Err("percent_decode expects Text".into());
+            }
+            Ok(Ty::Result(Box::new(Ty::Text), Box::new(Ty::Text)))
+        }
+        _ if bfn == Some(registry::BuiltinFn::UrlParse) => {
+            if x.1.len() != 1 || arg(0)? != Ty::Text {
+                return Err("url_parse expects Text".into());
+            }
+            Ok(Ty::Result(
+                Box::new(Ty::Record("Url".into())),
+                Box::new(Ty::Text),
+            ))
+        }
+        _ if bfn == Some(registry::BuiltinFn::UrlFormat) => {
+            let url_ty = Ty::Record("Url".into());
+            if x.1.len() != 1 || check_arg(0, Some(&url_ty))? != url_ty {
+                return Err("url_format expects Url".into());
+            }
+            Ok(Ty::Text)
+        }
+        _ if bfn == Some(registry::BuiltinFn::UrlParseQuery) => {
+            if x.1.len() != 1 || arg(0)? != Ty::Text {
+                return Err("url_parse_query expects Text".into());
+            }
+            Ok(Ty::Result(
+                Box::new(Ty::Map(Box::new(Ty::Text), Box::new(Ty::Text))),
+                Box::new(Ty::Text),
+            ))
+        }
+        _ if bfn == Some(registry::BuiltinFn::UrlFormatQuery) => {
+            let params_ty = Ty::Map(Box::new(Ty::Text), Box::new(Ty::Text));
+            if x.1.len() != 1 || check_arg(0, Some(&params_ty))? != params_ty {
+                return Err("url_format_query expects Map<Text, Text>".into());
+            }
+            Ok(Ty::Result(Box::new(Ty::Text), Box::new(Ty::Text)))
+        }
+        _ if matches!(
+            bfn,
+            Some(registry::BuiltinFn::HttpParseRequest | registry::BuiltinFn::HttpParseResponse)
+        ) =>
+        {
+            if x.1.len() != 1 || arg(0)? != Ty::Bytes {
+                return Err(format!("{op} expects Bytes").into());
+            }
+            let record = if bfn == Some(registry::BuiltinFn::HttpParseRequest) {
+                "HttpRequest"
+            } else {
+                "HttpResponse"
+            };
+            Ok(Ty::Result(
+                Box::new(Ty::Record(record.into())),
+                Box::new(Ty::Text),
+            ))
+        }
+        _ if matches!(
+            bfn,
+            Some(registry::BuiltinFn::HttpFormatRequest | registry::BuiltinFn::HttpFormatResponse)
+        ) =>
+        {
+            let record = if bfn == Some(registry::BuiltinFn::HttpFormatRequest) {
+                "HttpRequest"
+            } else {
+                "HttpResponse"
+            };
+            let record_ty = Ty::Record(record.into());
+            if x.1.len() != 1 || check_arg(0, Some(&record_ty))? != record_ty {
+                return Err(format!("{op} expects {record}").into());
+            }
+            Ok(Ty::Result(Box::new(Ty::Bytes), Box::new(Ty::Text)))
+        }
+        _ if bfn == Some(registry::BuiltinFn::HttpHeaderGet) => {
+            let headers_ty = Ty::Map(Box::new(Ty::Text), Box::new(Ty::Text));
+            if x.1.len() != 2
+                || check_arg(0, Some(&headers_ty))? != headers_ty
+                || check_arg(1, Some(&Ty::Text))? != Ty::Text
+            {
+                return Err("http_header_get expects Map<Text, Text> and Text".into());
+            }
+            Ok(Ty::Option(Box::new(Ty::Text)))
+        }
+        _ if bfn == Some(registry::BuiltinFn::HttpHeaderPut) => {
+            let headers_ty = Ty::Map(Box::new(Ty::Text), Box::new(Ty::Text));
+            if x.1.len() != 3
+                || check_arg(0, Some(&headers_ty))? != headers_ty
+                || check_arg(1, Some(&Ty::Text))? != Ty::Text
+                || check_arg(2, Some(&Ty::Text))? != Ty::Text
+            {
+                return Err("http_header_put expects Map<Text, Text>, Text and Text".into());
+            }
+            Ok(headers_ty)
+        }
+        _ if bfn == Some(registry::BuiltinFn::HttpHeaderRemove) => {
+            let headers_ty = Ty::Map(Box::new(Ty::Text), Box::new(Ty::Text));
+            if x.1.len() != 2
+                || check_arg(0, Some(&headers_ty))? != headers_ty
+                || check_arg(1, Some(&Ty::Text))? != Ty::Text
+            {
+                return Err("http_header_remove expects Map<Text, Text> and Text".into());
+            }
+            Ok(headers_ty)
         }
         "field" => {
             if x.1.len() != 2 || !x.1[1].1.is_empty() {
@@ -1938,7 +2087,7 @@ fn service_ty_supported(
     seen: &mut BTreeSet<String>,
 ) -> bool {
     match ty {
-        Ty::Bool | Ty::Int(..) | Ty::Text => true,
+        Ty::Bool | Ty::Int(..) | Ty::Text | Ty::Bytes => true,
         Ty::Array(_) | Ty::Slice(_) => false,
         Ty::Record(name) => {
             let key = format!("r:{name}");
@@ -2156,6 +2305,7 @@ fn ty_key(ty: &Ty) -> String {
         Ty::Bool => "b".into(),
         Ty::Int(..) => "i".into(),
         Ty::Text => "s".into(),
+        Ty::Bytes => "y".into(),
         Ty::Array(elem) | Ty::Slice(elem) => format!("a_{}", ty_key(elem)),
         Ty::Record(name) => format!("r_{name}"),
         Ty::Enum(name) => format!("e_{name}"),
@@ -2212,6 +2362,7 @@ fn sort_of(ty: &Ty) -> R<String> {
         Ty::Bool => Ok("Bool".into()),
         Ty::Int(..) => Ok("Int".into()),
         Ty::Text => Ok("String".into()),
+        Ty::Bytes => Ok("Bytes".into()),
         Ty::Record(name) => Ok(format!("R_{name}")),
         Ty::Enum(name) => Ok(format!("E_{name}")),
         Ty::Array(elem) | Ty::Slice(elem) => Ok(format!("Arr_{}", arr_key(elem))),
@@ -2479,7 +2630,7 @@ impl Vc<'_> {
 
     fn domain(&mut self, ty: &Ty, term: &str) -> R<String> {
         match ty {
-            Ty::Bool | Ty::Text => Ok("true".into()),
+            Ty::Bool | Ty::Text | Ty::Bytes => Ok("true".into()),
             Ty::Int(..) => Ok(domain_smt(ty, term)),
             Ty::Array(elem) | Ty::Slice(elem) => {
                 let key = arr_key(elem);
@@ -2648,7 +2799,42 @@ impl Vc<'_> {
                 B::Length | B::TextIndexOf | B::MapSize => Ok(int_ty()),
                 B::StartsWith | B::EndsWith | B::MapContains => Ok(Ty::Bool),
                 B::Split => Ok(Ty::List(Box::new(Ty::Text))),
-                B::Join | B::JsonEncode | B::IntToText | B::Trim | B::Concat => Ok(Ty::Text),
+                B::Join | B::JsonEncode | B::IntToText | B::Trim => Ok(Ty::Text),
+                B::Concat => match x.1.first().map(|a| self.infer_ty(a, state, bound, result)) {
+                    Some(Ok(Ty::Bytes)) => Ok(Ty::Bytes),
+                    _ => Ok(Ty::Text),
+                },
+                B::TextToBytes => Ok(Ty::Bytes),
+                B::BytesToText | B::PercentDecode | B::UrlFormatQuery => {
+                    Ok(Ty::Result(Box::new(Ty::Text), Box::new(Ty::Text)))
+                }
+                B::BytesToHex | B::BytesToBase64 | B::PercentEncode | B::UrlFormat => Ok(Ty::Text),
+                B::BytesFromHex | B::BytesFromBase64 => {
+                    Ok(Ty::Result(Box::new(Ty::Bytes), Box::new(Ty::Text)))
+                }
+                B::UrlParse => Ok(Ty::Result(
+                    Box::new(Ty::Record("Url".into())),
+                    Box::new(Ty::Text),
+                )),
+                B::UrlParseQuery => Ok(Ty::Result(
+                    Box::new(Ty::Map(Box::new(Ty::Text), Box::new(Ty::Text))),
+                    Box::new(Ty::Text),
+                )),
+                B::HttpParseRequest => Ok(Ty::Result(
+                    Box::new(Ty::Record("HttpRequest".into())),
+                    Box::new(Ty::Text),
+                )),
+                B::HttpParseResponse => Ok(Ty::Result(
+                    Box::new(Ty::Record("HttpResponse".into())),
+                    Box::new(Ty::Text),
+                )),
+                B::HttpFormatRequest | B::HttpFormatResponse => {
+                    Ok(Ty::Result(Box::new(Ty::Bytes), Box::new(Ty::Text)))
+                }
+                B::HttpHeaderGet => Ok(Ty::Option(Box::new(Ty::Text))),
+                B::HttpHeaderPut | B::HttpHeaderRemove => {
+                    Ok(Ty::Map(Box::new(Ty::Text), Box::new(Ty::Text)))
+                }
                 B::ListSingleton => {
                     let inner = self.infer_ty(&x.1[0], state, bound, result)?;
                     Ok(Ty::List(Box::new(inner)))
@@ -2670,8 +2856,9 @@ impl Vc<'_> {
                     let base = self.infer_ty(&x.1[0], state, bound, result)?;
                     match base {
                         Ty::Text => Ok(Ty::Text),
+                        Ty::Bytes => Ok(Ty::Bytes),
                         Ty::Array(elem) | Ty::Slice(elem) => Ok(Ty::Slice(elem)),
-                        _ => Err("slice expects Text or an array".into()),
+                        _ => Err("slice expects Text, Bytes or an array".into()),
                     }
                 }
                 B::ParseInt => Ok(Ty::Result(Box::new(int_ty()), Box::new(Ty::Text))),
@@ -2897,6 +3084,14 @@ impl Vc<'_> {
                 let (t, d) = self.encode(&x.1[0], state, old, bound, result)?;
                 return Ok((format!("(str.len {t})"), d));
             }
+            if ty == Ty::Bytes {
+                if let Some(length) = literal_text_bytes_len(&x.1[0]) {
+                    return Ok((length.to_string(), "true".into()));
+                }
+                let (t, d) =
+                    self.encode_typed(&x.1[0], state, old, bound, result, Some(&Ty::Bytes))?;
+                return Ok((format!("(ax_bytes_len {t})"), d));
+            }
             if let Ty::List(elem) = &ty {
                 let (t, d) = self.encode_typed(&x.1[0], state, old, bound, result, Some(&ty))?;
                 return Ok((format!("({} {t})", list_fn("len", elem)), d));
@@ -2924,6 +3119,28 @@ impl Vc<'_> {
                 }
                 def = and_s(def, bounds);
                 let term = format!("(str.substr {base} {lo} (- {hi} {lo}))");
+                return Ok((term, def));
+            }
+            if base_ty == Ty::Bytes {
+                let (base, db) =
+                    self.encode_typed(&x.1[0], state, old, bound, result, Some(&Ty::Bytes))?;
+                let (lo, dlo) = self.encode(&x.1[1], state, old, bound, result)?;
+                let (hi, dhi) = self.encode(&x.1[2], state, old, bound, result)?;
+                let mut def = and_s(and_s(db, dlo), dhi);
+                let base_len = match literal_text_bytes_len(&x.1[0]) {
+                    Some(length) => length.to_string(),
+                    None => format!("(ax_bytes_len {base})"),
+                };
+                let bounds = format!("(and (<= 0 {lo}) (<= {lo} {hi}) (<= {hi} {base_len}))");
+                if let Some(node_id) = node_id {
+                    self.pending_sites.push(PendingSite {
+                        node_id,
+                        kind: ProofKind::SliceRange,
+                        condition: bounds.clone(),
+                    });
+                }
+                def = and_s(def, bounds);
+                let term = format!("(ax_bytes_slice {base} {lo} {hi})");
                 return Ok((term, def));
             }
             let (arr, da) = self.array_val(&x.1[0], state, old, bound)?;
@@ -2954,7 +3171,15 @@ impl Vc<'_> {
         }
         if builtin_id(op) == Some(registry::BuiltinFn::Concat) {
             if x.1.len() != 2 {
-                return Err("concat expects two texts".into());
+                return Err("concat expects two values".into());
+            }
+            let left_ty = self.infer_ty(&x.1[0], state, bound, result)?;
+            if left_ty == Ty::Bytes {
+                let (a, da) =
+                    self.encode_typed(&x.1[0], state, old, bound, result, Some(&Ty::Bytes))?;
+                let (b, db) =
+                    self.encode_typed(&x.1[1], state, old, bound, result, Some(&Ty::Bytes))?;
+                return Ok((format!("(ax_bytes_concat {a} {b})"), and_s(da, db)));
             }
             let (a, da) = self.encode(&x.1[0], state, old, bound, result)?;
             let (b, db) = self.encode(&x.1[1], state, old, bound, result)?;
@@ -3737,7 +3962,144 @@ impl Vc<'_> {
             let (a, da) = self.encode_typed(&x.1[0], state, old, bound, result, Some(&json_ty))?;
             return Ok((format!("(ax_json_encode {a})"), da));
         }
+        let bfn = builtin_id(op);
+        if matches!(
+            bfn,
+            Some(
+                registry::BuiltinFn::TextToBytes
+                    | registry::BuiltinFn::BytesToText
+                    | registry::BuiltinFn::BytesToHex
+                    | registry::BuiltinFn::BytesFromHex
+                    | registry::BuiltinFn::BytesToBase64
+                    | registry::BuiltinFn::BytesFromBase64
+                    | registry::BuiltinFn::PercentEncode
+                    | registry::BuiltinFn::PercentDecode
+                    | registry::BuiltinFn::UrlParse
+                    | registry::BuiltinFn::UrlParseQuery
+            )
+        ) {
+            if x.1.len() != 1 {
+                return Err(format!("{op} expects one argument").into());
+            }
+            let (arg_ty, smt_name) = match bfn {
+                Some(registry::BuiltinFn::TextToBytes) => (Ty::Text, "ax_text_to_bytes"),
+                Some(registry::BuiltinFn::BytesToText) => (Ty::Bytes, "ax_bytes_to_text"),
+                Some(registry::BuiltinFn::BytesToHex) => (Ty::Bytes, "ax_bytes_to_hex"),
+                Some(registry::BuiltinFn::BytesFromHex) => (Ty::Text, "ax_bytes_from_hex"),
+                Some(registry::BuiltinFn::BytesToBase64) => (Ty::Bytes, "ax_bytes_to_base64"),
+                Some(registry::BuiltinFn::BytesFromBase64) => (Ty::Text, "ax_bytes_from_base64"),
+                Some(registry::BuiltinFn::PercentEncode) => (Ty::Text, "ax_percent_encode"),
+                Some(registry::BuiltinFn::PercentDecode) => (Ty::Text, "ax_percent_decode"),
+                Some(registry::BuiltinFn::UrlParse) => (Ty::Text, "ax_url_parse"),
+                Some(registry::BuiltinFn::UrlParseQuery) => (Ty::Text, "ax_url_parse_query"),
+                _ => unreachable!(),
+            };
+            let (a, da) = self.encode_typed(&x.1[0], state, old, bound, result, Some(&arg_ty))?;
+            return Ok((format!("({smt_name} {a})"), da));
+        }
+        if builtin_id(op) == Some(registry::BuiltinFn::UrlFormat) {
+            if x.1.len() != 1 {
+                return Err("url_format expects one argument".into());
+            }
+            let url_ty = Ty::Record("Url".into());
+            let (a, da) = self.encode_typed(&x.1[0], state, old, bound, result, Some(&url_ty))?;
+            return Ok((format!("(ax_url_format {a})"), da));
+        }
+        if builtin_id(op) == Some(registry::BuiltinFn::UrlFormatQuery) {
+            if x.1.len() != 1 {
+                return Err("url_format_query expects one argument".into());
+            }
+            let map_ty = Ty::Map(Box::new(Ty::Text), Box::new(Ty::Text));
+            let (a, da) = self.encode_typed(&x.1[0], state, old, bound, result, Some(&map_ty))?;
+            return Ok((format!("(ax_url_format_query {a})"), da));
+        }
+        if matches!(
+            bfn,
+            Some(registry::BuiltinFn::HttpParseRequest | registry::BuiltinFn::HttpParseResponse)
+        ) {
+            if x.1.len() != 1 {
+                return Err(format!("{op} expects one argument").into());
+            }
+            let (a, da) =
+                self.encode_typed(&x.1[0], state, old, bound, result, Some(&Ty::Bytes))?;
+            let smt_name = if bfn == Some(registry::BuiltinFn::HttpParseRequest) {
+                "ax_http_parse_request"
+            } else {
+                "ax_http_parse_response"
+            };
+            return Ok((format!("({smt_name} {a})"), da));
+        }
+        if matches!(
+            bfn,
+            Some(registry::BuiltinFn::HttpFormatRequest | registry::BuiltinFn::HttpFormatResponse)
+        ) {
+            if x.1.len() != 1 {
+                return Err(format!("{op} expects one argument").into());
+            }
+            let (record, smt_name) = if bfn == Some(registry::BuiltinFn::HttpFormatRequest) {
+                ("HttpRequest", "ax_http_format_request")
+            } else {
+                ("HttpResponse", "ax_http_format_response")
+            };
+            let record_ty = Ty::Record(record.into());
+            let (a, da) =
+                self.encode_typed(&x.1[0], state, old, bound, result, Some(&record_ty))?;
+            return Ok((format!("({smt_name} {a})"), da));
+        }
+        if matches!(
+            bfn,
+            Some(
+                registry::BuiltinFn::HttpHeaderGet
+                    | registry::BuiltinFn::HttpHeaderPut
+                    | registry::BuiltinFn::HttpHeaderRemove
+            )
+        ) {
+            let expected_len = if bfn == Some(registry::BuiltinFn::HttpHeaderPut) {
+                3
+            } else {
+                2
+            };
+            if x.1.len() != expected_len {
+                return Err(format!("{op} expects {expected_len} arguments").into());
+            }
+            let map_ty = Ty::Map(Box::new(Ty::Text), Box::new(Ty::Text));
+            let (map, dm) = self.encode_typed(&x.1[0], state, old, bound, result, Some(&map_ty))?;
+            let (name, dn) = self.encode_header_name_arg(&x.1[1], state, old, bound, result)?;
+            if bfn == Some(registry::BuiltinFn::HttpHeaderPut) {
+                let (value, dv) =
+                    self.encode_typed(&x.1[2], state, old, bound, result, Some(&Ty::Text))?;
+                return Ok((
+                    format!("(ax_http_header_put {map} {name} {value})"),
+                    and_s(and_s(dm, dn), dv),
+                ));
+            }
+            let smt_name = if bfn == Some(registry::BuiltinFn::HttpHeaderGet) {
+                "ax_http_header_get"
+            } else {
+                "ax_http_header_remove"
+            };
+            return Ok((format!("({smt_name} {map} {name})"), and_s(dm, dn)));
+        }
         Err(format!("unsupported data builtin {op}").into())
+    }
+
+    fn encode_header_name_arg(
+        &mut self,
+        x: &E,
+        state: &State,
+        old: Option<&State>,
+        bound: &Map<String, SVal>,
+        result: Option<&SVal>,
+    ) -> R<(String, String)> {
+        let (op, _) = split_node_id(x.0.as_str());
+        if op == "text_lit"
+            && let Some(child) = x.1.first()
+            && child.1.is_empty()
+        {
+            return Ok((smt_string(&child.0.to_ascii_lowercase()), "true".into()));
+        }
+        let (term, def) = self.encode_typed(x, state, old, bound, result, Some(&Ty::Text))?;
+        Ok((format!("(ax_http_lower {term})"), def))
     }
 
     fn array_from_term(&self, elem: &Ty, term: &str) -> ArrVal {
@@ -3784,6 +4146,21 @@ impl Vc<'_> {
             _ => Err("array expression must be an array or slice".into()),
         }
     }
+}
+
+/// Exact UTF-8 length of `length(text_to_bytes("literal"))`, which keeps
+/// literal slice bounds provable without a quantified string-length axiom.
+fn literal_text_bytes_len(x: &E) -> Option<usize> {
+    let (op, _) = split_node_id(x.0.as_str());
+    if builtin_id(op) != Some(registry::BuiltinFn::TextToBytes) || x.1.len() != 1 {
+        return None;
+    }
+    let (inner_op, _) = split_node_id(x.1[0].0.as_str());
+    if inner_op != "text_lit" {
+        return None;
+    }
+    let child = x.1[0].1.first()?;
+    child.1.is_empty().then_some(child.0.len())
 }
 
 fn is_data_builtin(op: &str) -> bool {
@@ -3847,6 +4224,7 @@ fn make_initial_state(vc: &mut Vc, args: &[(String, Ty)]) -> R<(State, Vec<Strin
             Ty::Bool
             | Ty::Int(..)
             | Ty::Text
+            | Ty::Bytes
             | Ty::Slice(_)
             | Ty::Record(_)
             | Ty::Enum(_)
@@ -5331,7 +5709,7 @@ fn collect_all_types(
     }
     out.push(ty.clone());
     match ty {
-        Ty::Bool | Ty::Int(..) | Ty::Text => {}
+        Ty::Bool | Ty::Int(..) | Ty::Text | Ty::Bytes => {}
         Ty::Array(elem) | Ty::Slice(elem) | Ty::Option(elem) | Ty::List(elem) => {
             collect_all_types(elem, records, enums, seen, out)?;
         }
@@ -5479,7 +5857,7 @@ fn emit_datatype(
     out: &mut String,
 ) -> R<()> {
     match ty {
-        Ty::Bool | Ty::Int(..) | Ty::Text => Ok(()),
+        Ty::Bool | Ty::Int(..) | Ty::Text | Ty::Bytes => Ok(()),
         Ty::Record(name) => {
             let key = format!("R_{name}");
             if !emitted.insert(key) {
@@ -5656,6 +6034,14 @@ struct DataFeatures {
     map_ops: bool,
     split_join: bool,
     text_find: bool,
+    bytes: bool,
+    bytes_type: bool,
+    url: bool,
+    url_type: bool,
+    url_query: bool,
+    http: bool,
+    http_type: bool,
+    http_headers: bool,
 }
 
 fn scan_feature_expr(x: &E, features: &mut DataFeatures) {
@@ -5693,6 +6079,35 @@ fn scan_feature_expr(x: &E, features: &mut DataFeatures) {
         }
         Some(registry::BuiltinFn::Length) => features.list_ops = true,
         Some(registry::BuiltinFn::TextIndexOf) => features.text_find = true,
+        Some(
+            registry::BuiltinFn::TextToBytes
+            | registry::BuiltinFn::BytesToText
+            | registry::BuiltinFn::BytesToHex
+            | registry::BuiltinFn::BytesFromHex
+            | registry::BuiltinFn::BytesToBase64
+            | registry::BuiltinFn::BytesFromBase64,
+        ) => features.bytes = true,
+        Some(registry::BuiltinFn::PercentEncode | registry::BuiltinFn::PercentDecode) => {
+            features.bytes = true;
+        }
+        Some(registry::BuiltinFn::UrlParse | registry::BuiltinFn::UrlFormat) => {
+            features.url = true;
+        }
+        Some(registry::BuiltinFn::UrlParseQuery | registry::BuiltinFn::UrlFormatQuery) => {
+            features.url_query = true;
+            features.url = true;
+        }
+        Some(
+            registry::BuiltinFn::HttpParseRequest
+            | registry::BuiltinFn::HttpFormatRequest
+            | registry::BuiltinFn::HttpParseResponse
+            | registry::BuiltinFn::HttpFormatResponse,
+        ) => features.http = true,
+        Some(
+            registry::BuiltinFn::HttpHeaderGet
+            | registry::BuiltinFn::HttpHeaderPut
+            | registry::BuiltinFn::HttpHeaderRemove,
+        ) => features.http_headers = true,
         _ => {
             if op.starts_with("enum_new:Json:") {
                 features.json = true;
@@ -5706,6 +6121,12 @@ fn scan_feature_expr(x: &E, features: &mut DataFeatures) {
 
 fn scan_feature_ty(ty: &Ty, features: &mut DataFeatures) {
     match ty {
+        Ty::Bytes => features.bytes_type = true,
+        Ty::Record(name) if name == "Url" => features.url_type = true,
+        Ty::Record(name) if name == "HttpRequest" || name == "HttpResponse" => {
+            features.http_type = true;
+            features.bytes_type = true;
+        }
         Ty::List(inner) => {
             features.list = true;
             scan_feature_ty(inner, features);
@@ -5872,11 +6293,59 @@ fn datatype_declarations(
             Box::new(Ty::Text),
         ));
     }
+    let map_text_text = Ty::Map(Box::new(Ty::Text), Box::new(Ty::Text));
+    let result_text_text = Ty::Result(Box::new(Ty::Text), Box::new(Ty::Text));
+    if features.bytes || features.http {
+        roots.push(Ty::Bytes);
+        roots.push(Ty::Result(Box::new(Ty::Bytes), Box::new(Ty::Text)));
+        roots.push(result_text_text.clone());
+    }
+    if features.url || features.url_type {
+        roots.push(Ty::Record("Url".into()));
+    }
+    if features.url {
+        roots.push(Ty::Result(
+            Box::new(Ty::Record("Url".into())),
+            Box::new(Ty::Text),
+        ));
+        roots.push(result_text_text.clone());
+    }
+    if features.url_query {
+        roots.push(map_text_text.clone());
+        roots.push(Ty::Result(
+            Box::new(map_text_text.clone()),
+            Box::new(Ty::Text),
+        ));
+        roots.push(result_text_text.clone());
+    }
+    if features.http || features.http_type {
+        roots.push(Ty::Record("HttpRequest".into()));
+        roots.push(Ty::Record("HttpResponse".into()));
+    }
+    if features.http {
+        roots.push(Ty::Result(
+            Box::new(Ty::Record("HttpRequest".into())),
+            Box::new(Ty::Text),
+        ));
+        roots.push(Ty::Result(
+            Box::new(Ty::Record("HttpResponse".into())),
+            Box::new(Ty::Text),
+        ));
+        roots.push(map_text_text.clone());
+        roots.push(result_text_text.clone());
+    }
+    if features.http_headers {
+        roots.push(map_text_text.clone());
+        roots.push(result_text_text.clone());
+    }
     for ty in &roots {
         collect_all_types(ty, records, enums, &mut seen, &mut types)?;
     }
 
     let mut sort_decls = BTreeSet::new();
+    if features.bytes || features.http || features.bytes_type || features.http_type {
+        sort_decls.insert("(declare-sort Bytes 0)".to_string());
+    }
     for ty in &types {
         match ty {
             Ty::List(elem) => {
@@ -5942,6 +6411,68 @@ fn datatype_declarations(
         out.push_str("(declare-fun ax_json_encode (E_Json) String)\n");
         out.push_str("(assert (forall ((j E_Json)) (= (ax_json_parse (ax_json_encode j)) (ok_e_Json_s j))))\n");
         out.push_str("(assert (forall ((s String)) (=> ((_ is err_e_Json_s) (ax_json_parse s)) (> (str.len (ax_err_e_Json_s (ax_json_parse s))) 0))))\n");
+    }
+    if features.bytes || features.http {
+        out.push_str(concat!(
+            "(declare-fun ax_bytes_len (Bytes) Int)\n",
+            "(declare-fun ax_bytes_slice (Bytes Int Int) Bytes)\n",
+            "(declare-fun ax_bytes_concat (Bytes Bytes) Bytes)\n",
+            "(declare-fun ax_text_to_bytes (String) Bytes)\n",
+            "(declare-fun ax_bytes_to_text (Bytes) Res_s_s)\n",
+            "(declare-fun ax_bytes_to_hex (Bytes) String)\n",
+            "(declare-fun ax_bytes_from_hex (String) Res_y_s)\n",
+            "(declare-fun ax_bytes_to_base64 (Bytes) String)\n",
+            "(declare-fun ax_bytes_from_base64 (String) Res_y_s)\n",
+            "(declare-fun ax_percent_encode (String) String)\n",
+            "(declare-fun ax_percent_decode (String) Res_s_s)\n",
+            "(assert (forall ((b Bytes)) (>= (ax_bytes_len b) 0)))\n",
+            "(assert (forall ((b Bytes) (lo Int) (hi Int)) (! (=> (and (<= 0 lo) (<= lo hi) (<= hi (ax_bytes_len b))) (= (ax_bytes_len (ax_bytes_slice b lo hi)) (- hi lo))) :pattern ((ax_bytes_slice b lo hi)))))\n",
+            "(assert (forall ((a Bytes) (b Bytes)) (! (= (ax_bytes_len (ax_bytes_concat a b)) (+ (ax_bytes_len a) (ax_bytes_len b))) :pattern ((ax_bytes_concat a b)))))\n",
+            "(assert (forall ((b Bytes)) (! (=> ((_ is err_s_s) (ax_bytes_to_text b)) (> (str.len (ax_err_s_s (ax_bytes_to_text b))) 0)) :pattern ((ax_bytes_to_text b)))))\n",
+            "(assert (forall ((b Bytes)) (! (= (ax_bytes_from_hex (ax_bytes_to_hex b)) (ok_y_s b)) :pattern ((ax_bytes_to_hex b)))))\n",
+            "(assert (forall ((b Bytes)) (! (= (ax_bytes_from_base64 (ax_bytes_to_base64 b)) (ok_y_s b)) :pattern ((ax_bytes_to_base64 b)))))\n",
+            "(assert (forall ((s String)) (! (=> ((_ is err_y_s) (ax_bytes_from_hex s)) (> (str.len (ax_err_y_s (ax_bytes_from_hex s))) 0)) :pattern ((ax_bytes_from_hex s)))))\n",
+            "(assert (forall ((s String)) (! (=> ((_ is err_y_s) (ax_bytes_from_base64 s)) (> (str.len (ax_err_y_s (ax_bytes_from_base64 s))) 0)) :pattern ((ax_bytes_from_base64 s)))))\n",
+            "(assert (forall ((s String)) (! (=> ((_ is err_s_s) (ax_percent_decode s)) (> (str.len (ax_err_s_s (ax_percent_decode s))) 0)) :pattern ((ax_percent_decode s)))))\n",
+            "(assert (forall ((b Bytes)) (! (= (str.len (ax_bytes_to_hex b)) (* 2 (ax_bytes_len b))) :pattern ((ax_bytes_to_hex b)))))\n",
+        ));
+    }
+    if features.url {
+        out.push_str("(declare-fun ax_url_parse (String) Res_r_Url_s)\n");
+        out.push_str("(declare-fun ax_url_format (R_Url) String)\n");
+        out.push_str("(assert (forall ((s String)) (! (=> ((_ is err_r_Url_s) (ax_url_parse s)) (> (str.len (ax_err_r_Url_s (ax_url_parse s))) 0)) :pattern ((ax_url_parse s)))))\n");
+    }
+    if features.url_query {
+        out.push_str("(declare-fun ax_url_parse_query (String) Res_m_s_s_s)\n");
+        out.push_str("(declare-fun ax_url_format_query (Map_s_s) Res_s_s)\n");
+        out.push_str("(assert (forall ((s String)) (! (=> ((_ is err_m_s_s_s) (ax_url_parse_query s)) (> (str.len (ax_err_m_s_s_s (ax_url_parse_query s))) 0)) :pattern ((ax_url_parse_query s)))))\n");
+        out.push_str("(assert (forall ((m Map_s_s)) (! (=> ((_ is err_s_s) (ax_url_format_query m)) (> (str.len (ax_err_s_s (ax_url_format_query m))) 0)) :pattern ((ax_url_format_query m)))))\n");
+    }
+    if features.http || features.http_headers {
+        out.push_str(concat!(
+            "(declare-fun ax_http_lower (String) String)\n",
+            "(declare-fun ax_http_header_get (Map_s_s String) Opt_s)\n",
+            "(declare-fun ax_http_header_put (Map_s_s String String) Map_s_s)\n",
+            "(declare-fun ax_http_header_remove (Map_s_s String) Map_s_s)\n",
+            "(assert (forall ((m Map_s_s) (k String) (v String)) (! (= (ax_http_header_get (ax_http_header_put m k v) k) (some_s v)) :pattern ((ax_http_header_put m k v)))))\n",
+            "(assert (forall ((m Map_s_s) (k1 String) (k2 String) (v String)) (! (=> (not (= k1 k2)) (= (ax_http_header_get (ax_http_header_put m k1 v) k2) (ax_http_header_get m k2))) :pattern ((ax_http_header_put m k1 v) (ax_http_header_get m k2)))))\n",
+            "(assert (forall ((m Map_s_s) (k String)) (! (= (ax_http_header_get (ax_http_header_remove m k) k) none_s) :pattern ((ax_http_header_remove m k)))))\n",
+            "(assert (forall ((m Map_s_s) (k1 String) (k2 String)) (! (=> (not (= k1 k2)) (= (ax_http_header_get (ax_http_header_remove m k1) k2) (ax_http_header_get m k2))) :pattern ((ax_http_header_remove m k1) (ax_http_header_get m k2)))))\n",
+        ));
+    }
+    if features.http {
+        out.push_str(concat!(
+            "(declare-fun ax_http_parse_request (Bytes) Res_r_HttpRequest_s)\n",
+            "(declare-fun ax_http_format_request (R_HttpRequest) Res_y_s)\n",
+            "(declare-fun ax_http_parse_response (Bytes) Res_r_HttpResponse_s)\n",
+            "(declare-fun ax_http_format_response (R_HttpResponse) Res_y_s)\n",
+            "(assert (forall ((b Bytes)) (! (=> ((_ is err_r_HttpRequest_s) (ax_http_parse_request b)) (> (str.len (ax_err_r_HttpRequest_s (ax_http_parse_request b))) 0)) :pattern ((ax_http_parse_request b)))))\n",
+            "(assert (forall ((b Bytes)) (! (=> ((_ is err_r_HttpResponse_s) (ax_http_parse_response b)) (> (str.len (ax_err_r_HttpResponse_s (ax_http_parse_response b))) 0)) :pattern ((ax_http_parse_response b)))))\n",
+            "(assert (forall ((r R_HttpRequest)) (! (=> ((_ is err_y_s) (ax_http_format_request r)) (> (str.len (ax_err_y_s (ax_http_format_request r))) 0)) :pattern ((ax_http_format_request r)))))\n",
+            "(assert (forall ((r R_HttpResponse)) (! (=> ((_ is err_y_s) (ax_http_format_response r)) (> (str.len (ax_err_y_s (ax_http_format_response r))) 0)) :pattern ((ax_http_format_response r)))))\n",
+            "(assert (forall ((b Bytes)) (! (and (> (str.len (f_HttpRequest$method (ax_ok_r_HttpRequest_s (ax_http_parse_request b)))) 0) (> (str.len (f_HttpRequest$path (ax_ok_r_HttpRequest_s (ax_http_parse_request b)))) 0)) :pattern ((ax_http_parse_request b)))))\n",
+            "(assert (forall ((b Bytes)) (! (and (>= (f_HttpResponse$status (ax_ok_r_HttpResponse_s (ax_http_parse_response b))) 100) (<= (f_HttpResponse$status (ax_ok_r_HttpResponse_s (ax_http_parse_response b))) 599)) :pattern ((ax_http_parse_response b)))))\n",
+        ));
     }
     Ok(out)
 }

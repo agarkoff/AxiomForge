@@ -95,6 +95,12 @@ fn validate_json(desc_id: u32, value: &JVal) -> Result<(), String> {
             JVal::Str(_) => Ok(()),
             _ => Err("expected Text".into()),
         },
+        10 => match value {
+            JVal::Str(text) => protocol_codec::base64_decode(text)
+                .map(|_| ())
+                .map_err(|error| format!("invalid base64 Bytes: {error}")),
+            _ => Err("expected base64 string for Bytes".into()),
+        },
         3 | 8 => match value {
             JVal::Arr(items) => {
                 for item in items {
