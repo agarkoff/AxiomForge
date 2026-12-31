@@ -496,6 +496,10 @@ impl CacheSession {
         self.counters.hits = self.counters.hits.saturating_add(1);
     }
 
+    pub fn record_reused_refuted(&mut self) {
+        self.counters.reused_refuted = self.counters.reused_refuted.saturating_add(1);
+    }
+
     pub fn record_miss(&mut self) {
         self.counters.misses = self.counters.misses.saturating_add(1);
     }

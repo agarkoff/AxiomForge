@@ -1027,6 +1027,214 @@ fn solver_metadata_avoids_reinvoking_binary_on_warm_runs() {
     assert!(inventory(&dir).metadata >= 1);
 }
 
+fn cache_entry_documents(dir: &Path) -> Vec<(PathBuf, Json)> {
+    files_in(dir)
+        .into_iter()
+        .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+        .filter_map(|path| {
+            let text = fs::read_to_string(&path).ok()?;
+            let doc = Json::parse(&text).ok()?;
+            let object = doc.as_object().ok()?;
+            let schema = object.get("schema")?.as_str().ok()?;
+            (schema == SCHEMA).then_some((path, doc))
+        })
+        .collect()
+}
+
+fn json_get<'a>(value: &'a Json, key: &str) -> &'a Json {
+    value
+        .as_object()
+        .unwrap_or_else(|_| panic!("expected JSON object for {key}"))
+        .get(key)
+        .unwrap_or_else(|| panic!("missing JSON field {key}"))
+}
+
+const REFUTED_SOURCE: &str = "\
+fn cost(x: Integer) -> Integer
+    ensure result > 0
+    body x
+";
+
+#[test]
+fn confirmed_sat_witness_is_cached_reused_and_verified() {
+    let Some(z3) = z3() else { return };
+    let temp = Temp::new();
+    let source = temp.path().join("refuted.ax");
+    fs::write(&source, REFUTED_SOURCE).unwrap();
+    let cache = temp.path().join("cache");
+    let cache_text = cache.to_string_lossy().into_owned();
+    let args = cache_check_args(&temp, &source, &z3, &cache_text, &[]);
+    let args_ref: Vec<&str> = args.iter().map(String::as_str).collect();
+
+    let (out, cold) = axiom_json(&args_ref);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let diagnostics = field(&cold, "diagnostics").as_array().unwrap();
+    assert_eq!(diagnostics.len(), 1, "{cold:?}");
+    let diagnostic = &diagnostics[0];
+    assert_eq!(str_value(field(diagnostic, "code")), "AX4101");
+    assert_eq!(str_value(field(diagnostic, "kind")), "Refuted");
+    assert_eq!(str_value(field(diagnostic, "obligation")), "Postcondition");
+    assert_eq!(str_value(field(diagnostic, "symbol")), "cost");
+    let inputs = field(field(diagnostic, "counterexample"), "inputs");
+    assert!(
+        str_value(field(inputs, "x")).parse::<i128>().is_ok(),
+        "counterexample input must be a decimal string: {cold:?}"
+    );
+    assert!(cache_num(&cold, "misses") > 0);
+    assert_eq!(cache_num(&cold, "writes"), cache_num(&cold, "misses"));
+    assert_eq!(cache_num(&cold, "reused_refuted"), 0);
+
+    let entries = cache_entry_documents(&cache);
+    let mut sat_entries: Vec<(PathBuf, Json)> = entries
+        .into_iter()
+        .filter(|(_, doc)| str_value(json_get(doc, "verdict")) == "sat")
+        .collect();
+    assert_eq!(sat_entries.len(), 1, "expected one confirmed sat entry");
+    let (sat_path, sat_doc) = sat_entries.remove(0);
+    assert!(matches!(json_get(&sat_doc, "confirmed"), Json::Bool(true)));
+    let witness = json_get(&sat_doc, "witness");
+    assert!(witness != &Json::Null);
+    let witness_inputs = json_get(witness, "inputs");
+    assert!(
+        str_value(field(witness_inputs, "x"))
+            .parse::<i128>()
+            .is_ok()
+    );
+    let witness_outputs = json_get(witness, "outputs");
+    assert!(
+        str_value(field(witness_outputs, "result"))
+            .parse::<i128>()
+            .is_ok()
+    );
+
+    let (out, warm) = axiom_json(&args_ref);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(field(&warm, "diagnostics"), field(&cold, "diagnostics"));
+    assert_eq!(cache_num(&warm, "hits"), cache_num(&cold, "misses"));
+    assert_eq!(cache_num(&warm, "misses"), 0, "{warm:?}");
+    assert_eq!(cache_num(&warm, "writes"), 0, "{warm:?}");
+    assert!(cache_num(&warm, "reused_refuted") >= 1, "{warm:?}");
+
+    let mut verified_args = args_ref.clone();
+    verified_args.push("--verify-cache");
+    let (out, verified) = axiom_json(&verified_args);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(field(&verified, "diagnostics"), field(&cold, "diagnostics"));
+    assert!(cache_num(&verified, "verified_hits") >= 1, "{verified:?}");
+    assert!(cache_num(&verified, "reused_refuted") >= 1, "{verified:?}");
+
+    let mut tampered = CacheEntry::from_json(&fs::read_to_string(&sat_path).unwrap()).unwrap();
+    tampered.witness = Some(Json::object([
+        ("inputs", Json::object([("x", Json::String("100".into()))])),
+        (
+            "outputs",
+            Json::object([("result", Json::String("100".into()))]),
+        ),
+    ]));
+    tampered.seal();
+    let store = CacheStore::new(&cache);
+    store.put(&tampered).unwrap();
+
+    let (out, recovered) = axiom_json(&args_ref);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        field(&recovered, "diagnostics"),
+        field(&cold, "diagnostics")
+    );
+    assert!(cache_num(&recovered, "misses") >= 1, "{recovered:?}");
+
+    store.put(&tampered).unwrap();
+    let (out, mismatch) = axiom_json(&verified_args);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let mismatch_diag = &field(&mismatch, "diagnostics").as_array().unwrap()[0];
+    assert_eq!(str_value(field(mismatch_diag, "code")), "AX5000");
+    assert_eq!(str_value(field(mismatch_diag, "kind")), "Internal");
+    assert!(
+        str_value(field(mismatch_diag, "message")).contains("cached sat witness"),
+        "{mismatch:?}"
+    );
+}
+
+#[test]
+fn unconfirmed_sat_is_not_cached() {
+    let Some(z3) = z3() else { return };
+    let temp = Temp::new();
+    let source = temp.path().join("unconfirmed.ax");
+    fs::write(
+        &source,
+        "\
+entry fn probe() -> Integer
+    ensure text_index_of(\"abc\", \"z\") == -1
+    body 1
+",
+    )
+    .unwrap();
+    let cache = temp.path().join("cache");
+    let cache_text = cache.to_string_lossy().into_owned();
+    let args = cache_check_args(&temp, &source, &z3, &cache_text, &[]);
+    let args_ref: Vec<&str> = args.iter().map(String::as_str).collect();
+
+    let (out, cold) = axiom_json(&args_ref);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let cold_diagnostics = field(&cold, "diagnostics");
+    assert_eq!(
+        str_value(field(&cold_diagnostics.as_array().unwrap()[0], "kind")),
+        "Refuted"
+    );
+    assert!(
+        cache_entry_documents(&cache)
+            .iter()
+            .all(|(_, doc)| str_value(json_get(doc, "verdict")) == "unsat"),
+        "unconfirmed sat must not be written to cache"
+    );
+
+    let (out, warm) = axiom_json(&args_ref);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(field(&warm, "diagnostics"), cold_diagnostics);
+    assert!(cache_num(&warm, "misses") >= 1, "{warm:?}");
+    assert_eq!(cache_num(&warm, "reused_refuted"), 0);
+    assert!(
+        cache_entry_documents(&cache)
+            .iter()
+            .all(|(_, doc)| str_value(json_get(doc, "verdict")) == "unsat")
+    );
+}
+
 #[test]
 fn baseline_roundtrip_is_atomic_and_preserves_hashes() {
     let temp = Temp::new();

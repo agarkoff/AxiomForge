@@ -5074,6 +5074,23 @@ fn run_z3_script(z3: &str, script: &str, ob: &Check, secs: u64) -> R<SolverVerdi
     }
 }
 
+struct SemanticContext<'a> {
+    module: &'a Module,
+    function: &'a str,
+}
+
+fn refuted_diagnostic(ob: &Check, inputs: Env) -> Diagnostic {
+    Diagnostic::new(
+        Kind::Refuted(Box::new(Counterexample {
+            obligation: ob.obligation.clone(),
+            inputs,
+            outputs: vec![],
+        })),
+        format!("counterexample: {}", ob.label),
+    )
+    .with_obligation(ob.obligation.clone())
+}
+
 fn solve_one_obligation(
     smt: &SmtBuilder,
     prelude: &str,
@@ -5081,6 +5098,7 @@ fn solve_one_obligation(
     ob: &Check,
     strict_proofs: bool,
     cache: &mut axiom::cache::CacheSession,
+    semantic: Option<&SemanticContext<'_>>,
 ) -> R<()> {
     if strict_proofs {
         budget::tick()?;
@@ -5117,6 +5135,8 @@ fn solve_one_obligation(
     }
     script += &format!("(assert (not {}))\n(check-sat)\n", ob.goal);
 
+    let semantic_postcondition = (ob.label == "postcondition").then_some(semantic).flatten();
+
     let mut fingerprint = None;
     if cache.enabled() {
         let solver = cache.solver(z3).map_err(|error| {
@@ -5132,37 +5152,93 @@ fn solve_one_obligation(
     if let Some(fp) = &fingerprint {
         if cache.reads()
             && let Some(entry) = cache.lookup(fp)
-            && entry.verdict == axiom::cache::Verdict::Unsat
             && entry.confirmed
         {
-            cache.record_hit();
-            if cache.verify_hits() {
-                budget::text(script.len())?;
-                match run_z3_script(z3, &script, ob, secs) {
-                    Ok(SolverVerdict::Unsat) => cache.record_verified_hit(),
-                    Ok(SolverVerdict::Sat) => {
-                        return Err(Diagnostic::new(
-                            Kind::Internal,
-                            format!(
-                                "cache verification mismatch at {}: cached unsat, solver returned sat",
-                                ob.label
-                            ),
-                        )
-                        .with_obligation(ob.obligation.clone()));
+            match entry.verdict {
+                axiom::cache::Verdict::Unsat if entry.witness.is_none() => {
+                    cache.record_hit();
+                    if cache.verify_hits() {
+                        budget::text(script.len())?;
+                        match run_z3_script(z3, &script, ob, secs) {
+                            Ok(SolverVerdict::Unsat) => cache.record_verified_hit(),
+                            Ok(SolverVerdict::Sat) => {
+                                return Err(Diagnostic::new(
+                                    Kind::Internal,
+                                    format!(
+                                        "cache verification mismatch at {}: cached unsat, solver returned sat",
+                                        ob.label
+                                    ),
+                                )
+                                .with_obligation(ob.obligation.clone()));
+                            }
+                            Err(error) => {
+                                return Err(Diagnostic::new(
+                                    Kind::Internal,
+                                    format!(
+                                        "cache verification mismatch at {}: cached unsat, fresh verification failed: {error}",
+                                        ob.label
+                                    ),
+                                )
+                                .with_obligation(ob.obligation.clone()));
+                            }
+                        }
                     }
-                    Err(error) => {
+                    return Ok(());
+                }
+                axiom::cache::Verdict::Sat => {
+                    let cached_inputs = semantic_postcondition
+                        .zip(entry.witness.as_ref())
+                        .and_then(|(semantic, witness)| {
+                            crate::testing::confirm_cached_postcondition(
+                                semantic.module,
+                                semantic.function,
+                                witness,
+                            )
+                        });
+                    if let Some(inputs) = cached_inputs {
+                        cache.record_hit();
+                        cache.record_reused_refuted();
+                        if cache.verify_hits() {
+                            budget::text(script.len())?;
+                            match run_z3_script(z3, &script, ob, secs) {
+                                Ok(SolverVerdict::Sat) => cache.record_verified_hit(),
+                                Ok(SolverVerdict::Unsat) => {
+                                    return Err(Diagnostic::new(
+                                        Kind::Internal,
+                                        format!(
+                                            "cache verification mismatch at {}: cached sat, solver returned unsat",
+                                            ob.label
+                                        ),
+                                    )
+                                    .with_obligation(ob.obligation.clone()));
+                                }
+                                Err(error) => {
+                                    return Err(Diagnostic::new(
+                                        Kind::Internal,
+                                        format!(
+                                            "cache verification mismatch at {}: cached sat, fresh verification failed: {error}",
+                                            ob.label
+                                        ),
+                                    )
+                                    .with_obligation(ob.obligation.clone()));
+                                }
+                            }
+                        }
+                        return Err(refuted_diagnostic(ob, inputs));
+                    }
+                    if cache.verify_hits() && semantic_postcondition.is_some() {
                         return Err(Diagnostic::new(
                             Kind::Internal,
                             format!(
-                                "cache verification mismatch at {}: cached unsat, fresh verification failed: {error}",
+                                "cache verification mismatch at {}: cached sat witness failed semantic confirmation",
                                 ob.label
                             ),
                         )
                         .with_obligation(ob.obligation.clone()));
                     }
                 }
+                _ => {}
             }
-            return Ok(());
         }
         cache.record_miss();
     } else if cache.enabled() {
@@ -5185,15 +5261,26 @@ fn solve_one_obligation(
         }
         SolverVerdict::Sat => {
             let inputs = extract_smt_model(z3, &script, &smt.input_bindings, ms, secs);
-            Err(Diagnostic::new(
-                Kind::Refuted(Box::new(Counterexample {
-                    obligation: ob.obligation.clone(),
-                    inputs,
-                    outputs: vec![],
-                })),
-                format!("counterexample: {}", ob.label),
-            )
-            .with_obligation(ob.obligation.clone()))
+            if let Some(semantic) = semantic_postcondition
+                && cache.writes()
+                && let Some(fp) = &fingerprint
+                && let Some(witness) = crate::testing::confirm_postcondition_counterexample(
+                    semantic.module,
+                    semantic.function,
+                    &inputs,
+                )
+            {
+                let entry = axiom::cache::CacheEntry::new(
+                    fp,
+                    axiom::cache::Verdict::Sat,
+                    Some(witness),
+                    true,
+                );
+                if cache.put(&entry).is_ok() {
+                    cache.record_write();
+                }
+            }
+            Err(refuted_diagnostic(ob, inputs))
         }
     }
 }
@@ -5204,6 +5291,7 @@ fn run_solver(
     all_errors: bool,
     strict_proofs: bool,
     cache: &mut axiom::cache::CacheSession,
+    semantic: Option<&SemanticContext<'_>>,
 ) -> Vec<Diagnostic> {
     let mut declarations = String::new();
     for (name, sort) in &smt.decls {
@@ -5217,7 +5305,9 @@ fn run_solver(
     let prelude = format!("{}{extra_decls}{declarations}", smt.datatypes);
     let mut diagnostics = Vec::new();
     for ob in &smt.obligations {
-        if let Err(error) = solve_one_obligation(smt, &prelude, z3, ob, strict_proofs, cache) {
+        if let Err(error) =
+            solve_one_obligation(smt, &prelude, z3, ob, strict_proofs, cache, semantic)
+        {
             let fatal = is_fatal_verification_diag(&error);
             diagnostics.push(error);
             if !all_errors || fatal {
@@ -6227,7 +6317,7 @@ pub(super) fn verify_module(
         let hits_before = cache.counters().hits;
         let misses_before = cache.counters().misses;
         let mut record_ok = true;
-        for error in run_solver(&vc.smt, z3, all_errors, strict_proofs, cache) {
+        for error in run_solver(&vc.smt, z3, all_errors, strict_proofs, cache, None) {
             let located = locate_verify(error, &rec.loc, &rec.name).context(rec.name.clone());
             if try_push_verify_diag(located, all_errors, &mut diagnostics) {
                 stopped = true;
@@ -6284,8 +6374,19 @@ pub(super) fn verify_module(
         }
         let hits_before = cache.counters().hits;
         let misses_before = cache.counters().misses;
+        let semantic = SemanticContext {
+            module: &module,
+            function: &f.name,
+        };
         let mut verified = true;
-        for error in run_solver(&vc.smt, z3, all_errors, strict_proofs, cache) {
+        for error in run_solver(
+            &vc.smt,
+            z3,
+            all_errors,
+            strict_proofs,
+            cache,
+            Some(&semantic),
+        ) {
             let located = locate_verify(error, &f.loc, &f.name).context(f.name.clone());
             if try_push_verify_diag(located, all_errors, &mut diagnostics) {
                 stopped = true;
@@ -6355,7 +6456,7 @@ pub(super) fn verify_module(
         let hits_before = cache.counters().hits;
         let misses_before = cache.counters().misses;
         let mut verified = true;
-        for error in run_solver(&vc.smt, z3, all_errors, strict_proofs, cache) {
+        for error in run_solver(&vc.smt, z3, all_errors, strict_proofs, cache, None) {
             let located = locate_verify(error, &p.loc, &p.name).context(p.name.clone());
             if try_push_verify_diag(located, all_errors, &mut diagnostics) {
                 stopped = true;
