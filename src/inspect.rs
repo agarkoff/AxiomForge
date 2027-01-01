@@ -1579,7 +1579,17 @@ fn run_search(args: &[String]) -> Result<(), ToolError> {
         o.paths.clone()
     };
     if !project_paths.is_empty() {
-        let (_, entries) = load_project(&project_paths)?;
+        let entries = if o.paths.is_empty() {
+            let mut entries = Vec::new();
+            for path in &project_paths {
+                if let Ok((_, parsed)) = load_project(std::slice::from_ref(path)) {
+                    entries.extend(parsed);
+                }
+            }
+            entries
+        } else {
+            load_project(&project_paths)?.1
+        };
         for entry in entries {
             if search_matches(&entry, &query_lower)
                 && search_kind_matches(&entry, false, o.kind.as_deref())
