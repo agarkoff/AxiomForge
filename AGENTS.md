@@ -4,6 +4,7 @@
 
 - Перед написанием кода на AxiomForge читайте сгенерированный [docs/agent-reference.md](docs/agent-reference.md): синтаксис «пиши / не пиши», типы, эффекты, точные сигнатуры и ограничения текущего среза. Он генерируется из таблиц компилятора (`src/registry.rs`, `src/outcome.rs`) и проверяется на дрейф в CI.
 - Точечно и офлайн, без Z3: `axiom guide <topic>` (`syntax|types|contracts|effects|modules|builtins|limits`), `axiom map --sig '<шаблон>'`, `axiom map PATH --outline|--deps`, `axiom show --sig|--docs|--expanded|--callers SYM`.
+- Перед написанием нового helper'а (даже маленького) проверяйте существующее: `axiom search <kw>` (`--kind`, `--format=json`) ищет по встроенным/std и модулям проекта офлайн и без Z3; затем `axiom map --sig`/`axiom show --docs`.
 - После изменения таблиц встроенных функций/типов/эффектов/ключевых слов перегенерируйте документ: `cargo run -- guide --emit-markdown > docs/agent-reference.md`; гейт — `cargo run -- guide --check docs/agent-reference.md`. План среза — [docs/agent-reference-plan.md](docs/agent-reference-plan.md).
 
 ## Цель — полноценный язык

@@ -35,6 +35,14 @@ fn cli(args: &[&str]) -> Output {
         .unwrap()
 }
 
+fn cli_in(dir: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_axiom"))
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .unwrap()
+}
+
 fn stdout_text(out: &Output) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
@@ -456,6 +464,14 @@ fn generated_examples_parse_and_check() {
         document.contains("proc announce(value: Option<Integer>)"),
         "console/match example missing"
     );
+    assert!(
+        document.contains("`axiom search <kw>`"),
+        "search checklist entry missing"
+    );
+    assert!(
+        !document.contains("появится в срезе G5"),
+        "search checklist still marks search as planned"
+    );
     let z3 = z3();
     let temp = Temp::new();
     for (index, block) in blocks.iter().enumerate() {
@@ -655,6 +671,133 @@ fn navigation_errors_and_json_contract() {
 
 fn main_path() -> &'static str {
     concat!(env!("CARGO_MANIFEST_DIR"), "/examples/modules/main.ax")
+}
+
+#[test]
+fn search_finds_std_and_project_symbols_offline() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let found = cli_in(root, &["search", "split", "--format=json"]);
+    assert_success(&found, "search split json");
+    let found_json = stdout_text(&found);
+    assert!(json_valid(&found_json), "{found_json}");
+    assert!(
+        found_json.contains("\"command\":\"search\""),
+        "{found_json}"
+    );
+    assert!(found_json.contains("\"name\":\"split\""), "{found_json}");
+    assert!(
+        found_json.contains("\"module\":\"registry\""),
+        "{found_json}"
+    );
+    assert!(
+        found_json.contains("\"name\":\"split_nonempty\""),
+        "{found_json}"
+    );
+    assert!(
+        found_json.contains("\"module\":\"protocol_data\""),
+        "{found_json}"
+    );
+    assert_eq!(
+        found_json,
+        stdout_text(&cli_in(root, &["search", "split", "--format=json"]))
+    );
+
+    let upper = cli_in(root, &["search", "SPLIT", "--kind", "fn"]);
+    assert_success(&upper, "search case-insensitive");
+    let upper_text = stdout_text(&upper);
+    assert!(upper_text.contains("fn split(text: Text, separator: Text)"));
+    assert!(upper_text.contains("fn split_nonempty("));
+
+    let builtin = cli_in(
+        root,
+        &["search", "split", "--kind", "builtin", "--format=json"],
+    );
+    assert_success(&builtin, "search builtin filter");
+    let builtin_json = stdout_text(&builtin);
+    assert!(
+        builtin_json.contains("\"name\":\"split\""),
+        "{builtin_json}"
+    );
+    assert!(!builtin_json.contains("split_nonempty"), "{builtin_json}");
+
+    let test_decl = cli_in(
+        root,
+        &["search", "save_note", "--kind", "test", "--format=json"],
+    );
+    assert_success(&test_decl, "search test declarations");
+    let test_json = stdout_text(&test_decl);
+    assert!(test_json.contains("\"kind\":\"test\""), "{test_json}");
+    assert!(
+        test_json.contains("\"name\":\"save_note writes through MemFs and FixedClock\""),
+        "{test_json}"
+    );
+
+    let temp = Temp::new();
+    let project = temp.file("ledger.ax");
+    fs::write(
+        &project,
+        "fn split_amount(total: Integer) -> Integer\n    ensure result >= 0\n    body total\n",
+    )
+    .unwrap();
+    let explicit = cli_in(
+        root,
+        &[
+            "search",
+            "split_amount",
+            project.to_str().unwrap(),
+            "--format=json",
+        ],
+    );
+    assert_success(&explicit, "search explicit project path");
+    let explicit_json = stdout_text(&explicit);
+    assert!(json_valid(&explicit_json), "{explicit_json}");
+    assert!(
+        explicit_json.contains("\"name\":\"split_amount\""),
+        "{explicit_json}"
+    );
+    assert!(
+        explicit_json.contains("\"module\":\"ledger\""),
+        "{explicit_json}"
+    );
+    let only_builtin = cli_in(
+        root,
+        &[
+            "search",
+            "split_amount",
+            project.to_str().unwrap(),
+            "--kind",
+            "builtin",
+        ],
+    );
+    assert_eq!(only_builtin.status.code(), Some(1));
+
+    let none = cli_in(root, &["search", "zzz-no-such-symbol"]);
+    assert_eq!(none.status.code(), Some(1));
+    let none_json = cli_in(root, &["search", "zzz-no-such-symbol", "--format=json"]);
+    assert_eq!(none_json.status.code(), Some(1));
+    let none_text = stdout_text(&none_json);
+    assert!(json_valid(&none_text), "{none_text}");
+    assert!(none_text.contains("\"code\":\"AX5001\""), "{none_text}");
+
+    assert_eq!(cli_in(root, &["search"]).status.code(), Some(2));
+    assert_eq!(
+        cli_in(root, &["search", "split", "--kind", "widget"])
+            .status
+            .code(),
+        Some(2)
+    );
+    assert_eq!(
+        cli_in(root, &["search", "split", "--unknown"])
+            .status
+            .code(),
+        Some(2)
+    );
+    assert_eq!(
+        cli_in(root, &["search", "split", "definitely-missing.ax"])
+            .status
+            .code(),
+        Some(2)
+    );
 }
 
 #[test]
