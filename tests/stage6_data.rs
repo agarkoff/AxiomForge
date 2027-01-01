@@ -308,6 +308,151 @@ entry proc main()
 }
 
 #[test]
+fn set_contracts_runtime_and_loop_copies() {
+    let Some(z3) = z3() else {
+        return;
+    };
+    let temp = Temp::new();
+    let source = "\
+fn set_insert_contains(s: Set<Text>, x: Text) -> Bool
+    ensure result == true
+    body set_contains(set_insert(s, x), x)
+
+fn set_insert_new_size(s: Set<Text>, x: Text) -> Integer
+    require not set_contains(s, x)
+    ensure result == set_size(s) + 1
+    body set_size(set_insert(s, x))
+
+fn set_insert_idempotent_size(s: Set<Integer>, x: Integer) -> Integer
+    ensure result == set_size(set_insert(s, x))
+    body set_size(set_insert(set_insert(s, x), x))
+
+fn set_remove_contains(s: Set<Integer>, x: Integer) -> Bool
+    ensure result == false
+    body set_contains(set_remove(s, x), x)
+
+fn set_remove_preserves_other(s: Set<Integer>, x: Integer, y: Integer) -> Bool
+    require x != y
+    ensure result == true
+    body set_contains(set_remove(s, x), y) == set_contains(s, y)
+
+fn set_remove_size_if_present(s: Set<Integer>, x: Integer) -> Integer
+    require set_contains(s, x)
+    ensure result == set_size(s) - 1
+    body set_size(set_remove(s, x))
+
+fn set_remove_absent_size(s: Set<Text>, x: Text) -> Integer
+    require not set_contains(s, x)
+    ensure result == set_size(s)
+    body set_size(set_remove(s, x))
+
+fn set_bool_key_size(s: Set<Bool>, b: Bool) -> Integer
+    ensure result == set_size(set_insert(s, b))
+    body set_size(set_insert(set_insert(s, b), b))
+
+entry proc main()
+    effects console
+    ensure true
+{
+    let empty: Set<Text> = set_empty();
+    let tags: Set<Text> = set_insert(set_insert(set_insert(empty, \"alpha\"), \"beta\"), \"alpha\");
+    call println_int(set_size(tags));
+    call println_bool(set_contains(tags, \"alpha\"));
+    call println_bool(set_contains(tags, \"gamma\"));
+    let trimmed: Set<Text> = set_remove(tags, \"alpha\");
+    call println_int(set_size(trimmed));
+    call println_bool(set_contains(trimmed, \"alpha\"));
+    call println_bool(set_contains(trimmed, \"beta\"));
+    let untouched: Set<Text> = set_remove(trimmed, \"missing\");
+    call println_int(set_size(untouched));
+
+    let ints: Set<Integer> = set_insert(set_insert(set_empty(), -2), 1);
+    call println_int(set_size(ints));
+    call println_bool(set_contains(ints, -2));
+    call println_bool(set_contains(ints, -1));
+    let ints2: Set<Integer> = set_remove(ints, -2);
+    call println_int(set_size(ints2));
+
+    let bools: Set<Bool> = set_insert(set_insert(set_empty(), true), false);
+    call println_int(set_size(bools));
+    call println_bool(set_contains(bools, false));
+
+    var slot: Set<Integer> := set_insert(set_empty(), 1);
+    var k: Integer := 0;
+    while k < 3
+        invariant set_size(slot) == 1
+        invariant set_contains(slot, 1)
+    {
+        slot := set_insert(slot, 1);
+        k := k + 1;
+    }
+    call println_int(set_size(slot));
+    call println_bool(set_contains(slot, 1));
+}
+";
+    let checked = check_source(&temp, "set_data", source, &z3);
+    assert!(checked.status.success(), "{}", stderr_text(&checked));
+    let summary = stdout_text(&checked);
+    assert!(
+        summary.contains("set_insert_new_size: verified"),
+        "{summary}"
+    );
+    assert!(
+        summary.contains("set_remove_preserves_other: verified"),
+        "{summary}"
+    );
+    let exe = compile_source(&temp, "set_data", source, &z3);
+    let out = run(&exe, &[]);
+    assert!(out.status.success(), "{}", stderr_text(&out));
+    assert_eq!(
+        stdout_text(&out),
+        "2\ntrue\nfalse\n1\nfalse\ntrue\n1\n2\ntrue\nfalse\n1\n2\ntrue\n1\ntrue"
+    );
+
+    let broken = "\
+entry proc bad()
+    effects console
+    ensure true
+{
+    let s: Set<Integer> = set_insert(set_insert(set_empty(), 1), 1);
+    assert set_size(s) == 2;
+    call println_int(set_size(s));
+}
+";
+    let out = check_source(&temp, "broken_set", broken, &z3);
+    assert!(!out.status.success(), "broken Set assertion accepted");
+
+    let test_src = temp.file("set_contracts.ax");
+    fs::write(
+        &test_src,
+        "\
+fn set_insert_contains(s: Set<Text>, x: Text) -> Bool
+    ensure result == true
+    body set_contains(set_insert(s, x), x)
+
+fn set_remove_preserves_other(s: Set<Integer>, x: Integer, y: Integer) -> Bool
+    require x != y
+    ensure result == true
+    body set_contains(set_remove(s, x), y) == set_contains(s, y)
+",
+    )
+    .unwrap();
+    let out = axiom(&[
+        "test",
+        test_src.to_str().unwrap(),
+        "--z3",
+        &z3,
+        "--seed",
+        "7",
+        "--trials",
+        "20",
+    ]);
+    assert!(out.status.success(), "{}", stderr_text(&out));
+    let report = stdout_text(&out);
+    assert!(report.contains("0 refuted"), "{report}");
+}
+
+#[test]
 fn json_contracts_parse_encode_errors_and_protocol_records() {
     let Some(z3) = z3() else {
         return;
@@ -571,6 +716,26 @@ fn type_errors_for_new_data_features() {
             "empty_map_context",
             "entry fn bad() -> Integer\n    ensure result == 0\n    body map_size(map_empty())\n",
             "Map type annotation required for map_empty",
+        ),
+        (
+            "bad_set_element",
+            "entry fn bad(s: Set<List<Integer>>) -> Integer\n    ensure result == set_size(s)\n    body set_size(s)\n",
+            "Set element must be Bool, Integer or Text",
+        ),
+        (
+            "empty_set_context",
+            "entry fn bad() -> Integer\n    ensure result == 0\n    body set_size(set_empty())\n",
+            "Set type annotation required for set_empty",
+        ),
+        (
+            "set_insert_type",
+            "fn bad(s: Set<Integer>) -> Integer\n    ensure result == set_size(s)\n    body set_size(set_insert(s, \"x\"))\n",
+            "set_insert type mismatch",
+        ),
+        (
+            "set_contains_type",
+            "fn bad(s: Set<Integer>) -> Bool\n    ensure result == false\n    body set_contains(s, \"x\")\n",
+            "set_contains element type mismatch",
         ),
         (
             "json_encode_type",

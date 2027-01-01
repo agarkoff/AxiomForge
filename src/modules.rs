@@ -908,6 +908,7 @@ fn resolve_ty(index: usize, ty: &Ty, raws: &[RawInfo], stack: &mut BTreeSet<Stri
             Box::new(resolve_ty(index, key, raws, stack)?),
             Box::new(resolve_ty(index, value, raws, stack)?),
         ),
+        Ty::Set(inner) => Ty::Set(Box::new(resolve_ty(index, inner, raws, stack)?)),
         Ty::Record(name) | Ty::Enum(name) => resolve_named(index, name, raws, stack)?,
     })
 }

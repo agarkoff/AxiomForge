@@ -109,6 +109,7 @@ fn kind_compatible(actual: &Ty, expected: &Ty) -> bool {
         (Ty::Result(a, b), Ty::Result(c, d)) => kind_compatible(a, c) && kind_compatible(b, d),
         (Ty::List(a), Ty::List(b)) => kind_compatible(a, b),
         (Ty::Map(ak, av), Ty::Map(bk, bv)) => kind_compatible(ak, bk) && kind_compatible(av, bv),
+        (Ty::Set(a), Ty::Set(b)) => kind_compatible(a, b),
         _ => false,
     }
 }
@@ -133,6 +134,7 @@ fn join_types(a: &Ty, b: &Ty) -> Option<Ty> {
             Box::new(join_types(ak, bk)?),
             Box::new(join_types(av, bv)?),
         )),
+        (Ty::Set(a), Ty::Set(b)) => join_types(a, b).map(|t| Ty::Set(Box::new(t))),
         _ => None,
     }
 }
@@ -188,6 +190,7 @@ fn value_equality_supported(ty: &Ty, ctx: &TypeCtx) -> bool {
         Ty::Map(key, value) => {
             value_equality_supported(key, ctx) && value_equality_supported(value, ctx)
         }
+        Ty::Set(inner) => value_equality_supported(inner, ctx),
     }
 }
 
@@ -905,6 +908,66 @@ fn check_expr(
                 return Err("map_merge type mismatch".into());
             }
             Ok(expected_map)
+        }
+        _ if bfn == Some(registry::BuiltinFn::SetEmpty) => {
+            if !x.1.is_empty() {
+                return Err("set_empty expects no arguments".into());
+            }
+            match expected {
+                Some(Ty::Set(inner)) => Ok(Ty::Set(inner.clone())),
+                _ => Err("Set type annotation required for set_empty".into()),
+            }
+        }
+        _ if matches!(
+            bfn,
+            Some(registry::BuiltinFn::SetInsert | registry::BuiltinFn::SetRemove)
+        ) =>
+        {
+            let op_name = if bfn == Some(registry::BuiltinFn::SetInsert) {
+                "set_insert"
+            } else {
+                "set_remove"
+            };
+            if x.1.len() != 2 {
+                return Err(format!("{op_name} expects set and element").into());
+            }
+            let set_expected = match expected {
+                Some(t @ Ty::Set(..)) => t.clone(),
+                _ => match arg(0)? {
+                    t @ Ty::Set(..) => t,
+                    _ => return Err(format!("{op_name} expects a Set").into()),
+                },
+            };
+            let Ty::Set(elem_ty) = &set_expected else {
+                unreachable!()
+            };
+            let s = check_arg(0, Some(&set_expected))?;
+            let e = check_arg(1, Some(elem_ty))?;
+            if !kind_compatible(&s, &set_expected) || !kind_compatible(&e, elem_ty) {
+                return Err(format!("{op_name} type mismatch").into());
+            }
+            Ok(set_expected)
+        }
+        _ if bfn == Some(registry::BuiltinFn::SetContains) => {
+            if x.1.len() != 2 {
+                return Err("set_contains expects set and element".into());
+            }
+            let Ty::Set(elem_ty) = arg(0)? else {
+                return Err("set_contains expects a Set".into());
+            };
+            if !kind_compatible(&arg(1)?, &elem_ty) {
+                return Err("set_contains element type mismatch".into());
+            }
+            Ok(Ty::Bool)
+        }
+        _ if bfn == Some(registry::BuiltinFn::SetSize) => {
+            if x.1.len() != 1 {
+                return Err("set_size expects one argument".into());
+            }
+            if !matches!(arg(0)?, Ty::Set(..)) {
+                return Err("set_size expects a Set".into());
+            }
+            Ok(int_ty())
         }
         _ if bfn == Some(registry::BuiltinFn::JsonParse) => {
             if x.1.len() != 1 || arg(0)? != Ty::Text {
@@ -1881,6 +1944,7 @@ fn typecheck_module_collect(
                 | Ty::Slice(_)
                 | Ty::List(_)
                 | Ty::Map(..)
+                | Ty::Set(_)
         )
     }
     for f in &module.funs {
@@ -2365,6 +2429,7 @@ fn service_ty_supported(
             service_ty_supported(key, records, enums, seen)
                 && service_ty_supported(value, records, enums, seen)
         }
+        Ty::Set(inner) => service_ty_supported(inner, records, enums, seen),
     }
 }
 
@@ -2551,6 +2616,7 @@ fn ty_key(ty: &Ty) -> String {
         Ty::Result(ok, err) => format!("q_{}_{}", ty_key(ok), ty_key(err)),
         Ty::List(inner) => format!("l_{}", ty_key(inner)),
         Ty::Map(key, value) => format!("m_{}_{}", ty_key(key), ty_key(value)),
+        Ty::Set(inner) => format!("st_{}", ty_key(inner)),
     }
 }
 
@@ -2560,11 +2626,17 @@ fn list_sort(elem: &Ty) -> String {
 fn map_sort(key: &Ty, value: &Ty) -> String {
     format!("Map_{}_{}", ty_key(key), ty_key(value))
 }
+fn set_sort(elem: &Ty) -> String {
+    format!("Set_{}", ty_key(elem))
+}
 fn list_fn(prefix: &str, elem: &Ty) -> String {
     format!("ax_list_{prefix}_{}", ty_key(elem))
 }
 fn map_fn(prefix: &str, key: &Ty, value: &Ty) -> String {
     format!("ax_map_{prefix}_{}_{}", ty_key(key), ty_key(value))
+}
+fn set_fn(prefix: &str, elem: &Ty) -> String {
+    format!("ax_set_{prefix}_{}", ty_key(elem))
 }
 fn smt_enum_tag(name: &str, variant: &str) -> String {
     format!("v_{name}${variant}")
@@ -2608,6 +2680,7 @@ fn sort_of(ty: &Ty) -> R<String> {
         Ty::Result(ok, err) => Ok(format!("Res_{}", res_key(ok, err))),
         Ty::List(inner) => Ok(list_sort(inner)),
         Ty::Map(key, value) => Ok(map_sort(key, value)),
+        Ty::Set(elem) => Ok(set_sort(elem)),
     }
 }
 
@@ -2664,6 +2737,7 @@ fn emit_cmp_define(
         | Ty::Text
         | Ty::List(_)
         | Ty::Map(_, _)
+        | Ty::Set(_)
         | Ty::Array(_)
         | Ty::Slice(_) => return Ok(()),
         _ => {}
@@ -2804,7 +2878,7 @@ fn mark_cmp_needed(
             mark_cmp_needed(err, records, enums, needed)?;
         }
         Ty::List(elem) => mark_cmp_needed(elem, records, enums, needed)?,
-        Ty::Map(_, _) | Ty::Array(_) | Ty::Slice(_) | Ty::Bytes => {}
+        Ty::Map(_, _) | Ty::Set(_) | Ty::Array(_) | Ty::Slice(_) | Ty::Bytes => {}
         Ty::Bool | Ty::Int(..) | Ty::Text => {}
     }
     Ok(())
@@ -2830,7 +2904,7 @@ fn emit_cmp_prelude(
     for ty in types {
         if needed.contains(&ty_key(ty)) {
             match ty {
-                Ty::List(_) | Ty::Map(_, _) | Ty::Array(_) | Ty::Slice(_) => {
+                Ty::List(_) | Ty::Map(_, _) | Ty::Set(_) | Ty::Array(_) | Ty::Slice(_) => {
                     opaque.entry(ty_key(ty)).or_insert_with(|| ty.clone());
                 }
                 _ => {}
@@ -3188,7 +3262,7 @@ impl Vc<'_> {
                 }
                 Ok(out)
             }
-            Ty::List(_) | Ty::Map(..) => Ok("true".into()),
+            Ty::List(_) | Ty::Map(..) | Ty::Set(_) => Ok("true".into()),
             Ty::Record(name) => {
                 let decl = self
                     .records
@@ -3316,8 +3390,8 @@ impl Vc<'_> {
                         Err("old expects one argument".into())
                     }
                 }
-                B::Length | B::TextIndexOf | B::MapSize => Ok(int_ty()),
-                B::StartsWith | B::EndsWith | B::MapContains => Ok(Ty::Bool),
+                B::Length | B::TextIndexOf | B::MapSize | B::SetSize => Ok(int_ty()),
+                B::StartsWith | B::EndsWith | B::MapContains | B::SetContains => Ok(Ty::Bool),
                 B::Split => Ok(Ty::List(Box::new(Ty::Text))),
                 B::Join | B::JsonEncode | B::IntToText | B::Trim => Ok(Ty::Text),
                 B::Concat => match x.1.first().map(|a| self.infer_ty(a, state, bound, result)) {
@@ -3360,7 +3434,7 @@ impl Vc<'_> {
                     Ok(Ty::List(Box::new(inner)))
                 }
                 B::ListPrepend => self.infer_ty(&x.1[1], state, bound, result),
-                B::ListAppend | B::MapPut | B::MapMerge => {
+                B::ListAppend | B::MapPut | B::MapMerge | B::SetInsert | B::SetRemove => {
                     self.infer_ty(&x.1[0], state, bound, result)
                 }
                 B::ListHead => match self.infer_ty(&x.1[0], state, bound, result)? {
@@ -3416,8 +3490,8 @@ impl Vc<'_> {
                     Box::new(Ty::Enum("Json".into())),
                     Box::new(Ty::Text),
                 )),
-                B::ListEmpty | B::MapEmpty => {
-                    Err(format!("{op} requires List or Map type context").into())
+                B::ListEmpty | B::MapEmpty | B::SetEmpty => {
+                    Err(format!("{op} requires List, Map or Set type context").into())
                 }
                 B::Slice => {
                     let base = self.infer_ty(&x.1[0], state, bound, result)?;
@@ -4704,6 +4778,42 @@ impl Vc<'_> {
                 and_s(and_s(dm, dk), kdom),
             ));
         }
+        if builtin_id(op) == Some(registry::BuiltinFn::SetEmpty) {
+            let Some(Ty::Set(elem)) = expected else {
+                return Err("Set type context required for set_empty".into());
+            };
+            return Ok((set_fn("empty", elem), "true".into()));
+        }
+        if matches!(
+            builtin_id(op),
+            Some(registry::BuiltinFn::SetInsert | registry::BuiltinFn::SetRemove)
+        ) {
+            if x.1.len() != 2 {
+                return Err(format!("{op} expects set and element").into());
+            }
+            let set_ty = match expected {
+                Some(t @ Ty::Set(..)) => t.clone(),
+                _ => match self.infer_ty(&x.1[0], state, bound, result)? {
+                    t @ Ty::Set(..) => t,
+                    _ => return Err(format!("{op} expects a Set").into()),
+                },
+            };
+            let Ty::Set(elem_ty) = &set_ty else {
+                unreachable!()
+            };
+            let (s, ds) = self.encode_typed(&x.1[0], state, old, bound, result, Some(&set_ty))?;
+            let (e, de) = self.encode_typed(&x.1[1], state, old, bound, result, Some(elem_ty))?;
+            let edom = self.domain(elem_ty, &e)?;
+            let prefix = if builtin_id(op) == Some(registry::BuiltinFn::SetInsert) {
+                "insert"
+            } else {
+                "remove"
+            };
+            return Ok((
+                format!("({} {s} {e})", set_fn(prefix, elem_ty)),
+                and_s(and_s(ds, de), edom),
+            ));
+        }
         if matches!(
             builtin_id(op),
             Some(registry::BuiltinFn::MapKeys | registry::BuiltinFn::MapValues)
@@ -4739,6 +4849,31 @@ impl Vc<'_> {
             return Ok((
                 format!("({} {a} {b})", map_fn("merge", key_ty, value_ty)),
                 and_s(da, db),
+            ));
+        }
+        if matches!(
+            builtin_id(op),
+            Some(registry::BuiltinFn::SetContains | registry::BuiltinFn::SetSize)
+        ) {
+            if x.1.is_empty() {
+                return Err(format!("{op} expects arguments").into());
+            }
+            let set_ty = self.infer_ty(&x.1[0], state, bound, result)?;
+            let Ty::Set(elem_ty) = &set_ty else {
+                return Err(format!("{op} expects a Set").into());
+            };
+            let (s, ds) = self.encode_typed(&x.1[0], state, old, bound, result, Some(&set_ty))?;
+            if builtin_id(op) == Some(registry::BuiltinFn::SetSize) {
+                return Ok((format!("({} {s})", set_fn("size", elem_ty)), ds));
+            }
+            if x.1.len() != 2 {
+                return Err(format!("{op} expects two arguments").into());
+            }
+            let (e, de) = self.encode_typed(&x.1[1], state, old, bound, result, Some(elem_ty))?;
+            let edom = self.domain(elem_ty, &e)?;
+            return Ok((
+                format!("({} {s} {e})", set_fn("contains", elem_ty)),
+                and_s(and_s(ds, de), edom),
             ));
         }
         if builtin_id(op) == Some(registry::BuiltinFn::JsonParse) {
@@ -5025,7 +5160,8 @@ fn make_initial_state(vc: &mut Vc, args: &[(String, Ty)]) -> R<(State, Vec<Strin
             | Ty::Option(_)
             | Ty::Result(..)
             | Ty::List(_)
-            | Ty::Map(..) => {
+            | Ty::Map(..)
+            | Ty::Set(_) => {
                 let sort = sort_of(ty)?;
                 let sym = vc.smt.fresh_const(&format!("s_{name}"), &sort);
                 if matches!(ty, Ty::Bool | Ty::Int(..)) {
@@ -6628,6 +6764,9 @@ fn collect_all_types(
             collect_all_types(value, records, enums, seen, out)?;
             collect_all_types(&Ty::Option(value.clone()), records, enums, seen, out)?;
         }
+        Ty::Set(inner) => {
+            collect_all_types(inner, records, enums, seen, out)?;
+        }
         Ty::Record(name) => {
             if let Some(rec) = records.get(name) {
                 for (_, fty) in &rec.fields {
@@ -7002,6 +7141,56 @@ fn emit_map_functions(
     Ok(())
 }
 
+fn emit_set_functions(elem: &Ty, out: &mut String, with_axioms: bool) -> R<()> {
+    let ssort = set_sort(elem);
+    let esort = sort_of(elem)?;
+    let empty = set_fn("empty", elem);
+    let size = set_fn("size", elem);
+    let insert = set_fn("insert", elem);
+    let remove = set_fn("remove", elem);
+    let contains = set_fn("contains", elem);
+    out.push_str(&format!("(declare-fun {empty} () {ssort})\n"));
+    out.push_str(&format!("(declare-fun {size} ({ssort}) Int)\n"));
+    out.push_str(&format!(
+        "(declare-fun {insert} ({ssort} {esort}) {ssort})\n"
+    ));
+    out.push_str(&format!(
+        "(declare-fun {remove} ({ssort} {esort}) {ssort})\n"
+    ));
+    out.push_str(&format!(
+        "(declare-fun {contains} ({ssort} {esort}) Bool)\n"
+    ));
+    if !with_axioms {
+        return Ok(());
+    }
+    out.push_str(&format!(
+        "(assert (forall ((s {ssort})) (>= ({size} s) 0)))\n"
+    ));
+    out.push_str(&format!("(assert (= ({size} {empty}) 0))\n"));
+    out.push_str(&format!(
+        "(assert (forall ((x {esort})) (not ({contains} {empty} x))))\n"
+    ));
+    out.push_str(&format!(
+        "(assert (forall ((s {ssort}) (x {esort})) (= ({contains} ({insert} s x) x) true)))\n"
+    ));
+    out.push_str(&format!(
+        "(assert (forall ((s {ssort}) (x {esort}) (y {esort})) (=> (not (= x y)) (= ({contains} ({insert} s x) y) ({contains} s y)))))\n"
+    ));
+    out.push_str(&format!(
+        "(assert (forall ((s {ssort}) (x {esort})) (= ({size} ({insert} s x)) (ite ({contains} s x) ({size} s) (+ ({size} s) 1)))))\n"
+    ));
+    out.push_str(&format!(
+        "(assert (forall ((s {ssort}) (x {esort})) (= ({contains} ({remove} s x) x) false)))\n"
+    ));
+    out.push_str(&format!(
+        "(assert (forall ((s {ssort}) (x {esort}) (y {esort})) (=> (not (= x y)) (= ({contains} ({remove} s x) y) ({contains} s y)))))\n"
+    ));
+    out.push_str(&format!(
+        "(assert (forall ((s {ssort}) (x {esort})) (= ({size} ({remove} s x)) (ite ({contains} s x) (- ({size} s) 1) ({size} s)))))\n"
+    ));
+    Ok(())
+}
+
 fn emit_datatype(
     ty: &Ty,
     records: &Map<String, RecordDecl>,
@@ -7144,6 +7333,14 @@ fn emit_datatype(
             emit_datatype(value_ty, records, enums, emitted, out)?;
             Ok(())
         }
+        Ty::Set(elem) => {
+            let key = set_sort(elem);
+            if !emitted.insert(key) {
+                return Ok(());
+            }
+            emit_datatype(elem, records, enums, emitted, out)?;
+            Ok(())
+        }
     }
 }
 
@@ -7183,10 +7380,12 @@ struct DataFeatures {
     json: bool,
     list: bool,
     map: bool,
+    set: bool,
     list_ops: bool,
     map_ops: bool,
     list_ext: BTreeSet<&'static str>,
     map_ext: BTreeSet<&'static str>,
+    set_ops: bool,
     split_join: bool,
     text_find: bool,
     network: bool,
@@ -7280,6 +7479,16 @@ fn scan_feature_expr(x: &E, features: &mut DataFeatures) {
             features.list_ops = true;
             features.map_ext.insert(name);
         }
+        Some(registry::BuiltinFn::SetEmpty) => features.set = true,
+        Some(
+            registry::BuiltinFn::SetInsert
+            | registry::BuiltinFn::SetRemove
+            | registry::BuiltinFn::SetContains
+            | registry::BuiltinFn::SetSize,
+        ) => {
+            features.set = true;
+            features.set_ops = true;
+        }
         Some(registry::BuiltinFn::Length) => features.list_ops = true,
         Some(registry::BuiltinFn::TextIndexOf) => features.text_find = true,
         Some(
@@ -7338,6 +7547,10 @@ fn scan_feature_ty(ty: &Ty, features: &mut DataFeatures) {
             features.map = true;
             scan_feature_ty(key, features);
             scan_feature_ty(value, features);
+        }
+        Ty::Set(inner) => {
+            features.set = true;
+            scan_feature_ty(inner, features);
         }
         Ty::Enum(name) if name == "Json" => features.json = true,
         Ty::Array(e) | Ty::Slice(e) | Ty::Option(e) => scan_feature_ty(e, features),
@@ -7617,6 +7830,9 @@ fn datatype_declarations(
                     sort_decls.insert(format!("(declare-sort {} 0)", list_sort(value)));
                 }
             }
+            Ty::Set(elem) => {
+                sort_decls.insert(format!("(declare-sort {} 0)", set_sort(elem)));
+            }
             _ => {}
         }
     }
@@ -7650,6 +7866,7 @@ fn datatype_declarations(
     }
     let mut emitted_lists = BTreeSet::new();
     let mut emitted_maps = BTreeSet::new();
+    let mut emitted_sets = BTreeSet::new();
     for ty in &types {
         match ty {
             Ty::List(elem) if emitted_lists.insert(list_sort(elem)) => {
@@ -7684,6 +7901,9 @@ fn datatype_declarations(
                     features.map_ops,
                     &features.map_ext,
                 )?;
+            }
+            Ty::Set(elem) if emitted_sets.insert(set_sort(elem)) => {
+                emit_set_functions(elem, &mut out, features.set_ops)?;
             }
             _ => {}
         }

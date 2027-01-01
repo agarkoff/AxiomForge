@@ -125,6 +125,11 @@ struct Runtime {
     map_keys: FuncId,
     map_values: FuncId,
     map_merge: FuncId,
+    set_empty: FuncId,
+    set_insert: FuncId,
+    set_remove: FuncId,
+    set_contains: FuncId,
+    set_size: FuncId,
     json_parse: FuncId,
     json_encode: FuncId,
     text_to_bytes: FuncId,
@@ -187,6 +192,7 @@ fn declare_runtime(module: &mut ObjectModule) -> R<Runtime> {
         "axiom_map_size",
         "axiom_map_keys",
         "axiom_map_values",
+        "axiom_set_size",
         "axiom_json_parse",
         "axiom_json_encode",
         "axiom_text_to_bytes",
@@ -270,6 +276,9 @@ fn declare_runtime(module: &mut ObjectModule) -> R<Runtime> {
         "axiom_deep_cmp",
         "axiom_map_remove",
         "axiom_map_merge",
+        "axiom_set_insert",
+        "axiom_set_remove",
+        "axiom_set_contains",
     ];
     let quad = ["axiom_map_put", "axiom_scheduler_schedule"];
     let zeroarg = [
@@ -280,6 +289,7 @@ fn declare_runtime(module: &mut ObjectModule) -> R<Runtime> {
         "axiom_loop_exit_commit",
         "axiom_list_empty",
         "axiom_map_empty",
+        "axiom_set_empty",
     ];
     let mut ids: Map<String, FuncId> = Map::new();
     for name in zeroarg {
@@ -453,6 +463,11 @@ fn declare_runtime(module: &mut ObjectModule) -> R<Runtime> {
         map_keys: ids["axiom_map_keys"],
         map_values: ids["axiom_map_values"],
         map_merge: ids["axiom_map_merge"],
+        set_empty: ids["axiom_set_empty"],
+        set_insert: ids["axiom_set_insert"],
+        set_remove: ids["axiom_set_remove"],
+        set_contains: ids["axiom_set_contains"],
+        set_size: ids["axiom_set_size"],
         json_parse: ids["axiom_json_parse"],
         json_encode: ids["axiom_json_encode"],
         text_to_bytes: ids["axiom_text_to_bytes"],
@@ -742,6 +757,17 @@ impl DescTable {
                 kind: 9,
                 a: self.intern(key, module)?,
                 b: self.intern(value, module)?,
+                fields: vec![],
+                field_names: vec![],
+                variants: vec![],
+                variant_names: vec![],
+            },
+            Ty::Set(elem) => DescDef {
+                lo: String::new(),
+                hi: String::new(),
+                kind: 11,
+                a: self.intern(elem, module)?,
+                b: 0,
                 fields: vec![],
                 field_names: vec![],
                 variants: vec![],
@@ -1118,8 +1144,8 @@ impl Cg<'_> {
             use crate::registry::BuiltinFn as B;
             return match bfn {
                 B::Old => Err("codegen: old is not executable".into()),
-                B::Length | B::TextIndexOf | B::MapSize => Ok(Ty::Int(None, None)),
-                B::StartsWith | B::EndsWith | B::MapContains => Ok(Ty::Bool),
+                B::Length | B::TextIndexOf | B::MapSize | B::SetSize => Ok(Ty::Int(None, None)),
+                B::StartsWith | B::EndsWith | B::MapContains | B::SetContains => Ok(Ty::Bool),
                 B::Trim | B::IntToText | B::Join | B::JsonEncode => Ok(Ty::Text),
                 B::Concat => match x.1.first().map(|a| self.expr_type(a, types)) {
                     Some(Ok(Ty::Bytes)) => Ok(Ty::Bytes),
@@ -1163,9 +1189,8 @@ impl Cg<'_> {
                 )),
                 B::ListSingleton => Ok(Ty::List(Box::new(self.expr_type(&x.1[0], types)?))),
                 B::ListPrepend => self.expr_type(&x.1[1], types),
-                B::ListAppend | B::MapPut | B::MapMerge | B::MapRemove => {
-                    self.expr_type(&x.1[0], types)
-                }
+                B::ListAppend | B::MapPut | B::MapMerge | B::MapRemove | B::SetInsert
+                | B::SetRemove => self.expr_type(&x.1[0], types),
                 B::ListHead => match self.expr_type(&x.1[0], types)? {
                     Ty::List(inner) => Ok(Ty::Option(inner)),
                     _ => Err("codegen: list_head expects a List".into()),
@@ -1203,8 +1228,8 @@ impl Cg<'_> {
                     Ty::Map(_, value) => Ok(Ty::List(value)),
                     _ => Err("codegen: map_values expects a Map".into()),
                 },
-                B::ListEmpty | B::MapEmpty => {
-                    Err("codegen: list_empty/map_empty requires type context".into())
+                B::ListEmpty | B::MapEmpty | B::SetEmpty => {
+                    Err("codegen: list_empty/map_empty/set_empty requires type context".into())
                 }
                 B::ParseInt => Ok(Ty::Result(
                     Box::new(Ty::Int(None, None)),
@@ -1598,6 +1623,32 @@ impl Cg<'_> {
                     let desc = self.key_desc(&key_ty)?;
                     let desc_val = b.ins().iconst(I64, desc as i64);
                     Ok(self.call_rt(b, self.rt.map_merge, &[a, c, desc_val]))
+                }
+                B::SetEmpty => Ok(self.call_rt(b, self.rt.set_empty, &[])),
+                B::SetInsert | B::SetRemove => {
+                    let s = self.emit(b, &x.1[0], vals, types)?;
+                    let k = self.emit(b, &x.1[1], vals, types)?;
+                    let elem_ty = self.expr_type(&x.1[1], types)?;
+                    let desc = self.key_desc(&elem_ty)?;
+                    let desc_val = b.ins().iconst(I64, desc as i64);
+                    let id = if bfn == B::SetInsert {
+                        self.rt.set_insert
+                    } else {
+                        self.rt.set_remove
+                    };
+                    Ok(self.call_rt(b, id, &[s, k, desc_val]))
+                }
+                B::SetContains => {
+                    let s = self.emit(b, &x.1[0], vals, types)?;
+                    let k = self.emit(b, &x.1[1], vals, types)?;
+                    let elem_ty = self.expr_type(&x.1[1], types)?;
+                    let desc = self.key_desc(&elem_ty)?;
+                    let desc_val = b.ins().iconst(I64, desc as i64);
+                    Ok(self.call_rt(b, self.rt.set_contains, &[s, k, desc_val]))
+                }
+                B::SetSize => {
+                    let s = self.emit(b, &x.1[0], vals, types)?;
+                    Ok(self.call_rt(b, self.rt.set_size, &[s]))
                 }
                 B::JsonParse => {
                     let a = self.emit(b, &x.1[0], vals, types)?;
@@ -2889,7 +2940,8 @@ fn param_kind(ty: &Ty) -> u8 {
         | Ty::Result(..)
         | Ty::Slice(_)
         | Ty::List(_)
-        | Ty::Map(..) => 0,
+        | Ty::Map(..)
+        | Ty::Set(_) => 0,
     }
 }
 
@@ -2908,7 +2960,8 @@ fn result_kind(ty: Option<&Ty>) -> u8 {
             | Ty::Result(..)
             | Ty::Slice(_)
             | Ty::List(_)
-            | Ty::Map(..),
+            | Ty::Map(..)
+            | Ty::Set(_),
         ) => 2,
     }
 }

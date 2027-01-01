@@ -1745,6 +1745,63 @@ pub extern "C" fn axiom_map_size(map: u64) -> u64 {
     encode_count((arr.len / 2) as usize)
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_set_empty() -> u64 {
+    make_array(vec![])
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_set_insert(set: u64, key: u64, kind: u64) -> u64 {
+    let arr = array_ref(set);
+    let len = arr.len as usize;
+    let mut values = Vec::with_capacity(len + 1);
+    let mut present = false;
+    for i in 0..len {
+        let candidate = unsafe { *arr.data.add(i) };
+        if map_key_eq(kind, candidate, key) {
+            present = true;
+        }
+        values.push(candidate);
+    }
+    if !present {
+        values.push(key);
+    }
+    make_array(values)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_set_remove(set: u64, key: u64, kind: u64) -> u64 {
+    let arr = array_ref(set);
+    let len = arr.len as usize;
+    let mut values = Vec::with_capacity(len);
+    for i in 0..len {
+        let candidate = unsafe { *arr.data.add(i) };
+        if !map_key_eq(kind, candidate, key) {
+            values.push(candidate);
+        }
+    }
+    make_array(values)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_set_contains(set: u64, key: u64, kind: u64) -> u64 {
+    let arr = array_ref(set);
+    let len = arr.len as usize;
+    for i in 0..len {
+        let candidate = unsafe { *arr.data.add(i) };
+        if map_key_eq(kind, candidate, key) {
+            return 1;
+        }
+    }
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_set_size(set: u64) -> u64 {
+    let arr = array_ref(set);
+    encode_count(arr.len as usize)
+}
+
 fn json_leaf(tag: u64, payload: u64) -> u64 {
     let ptr = alloc_raw_words(2);
     unsafe {
@@ -2515,6 +2572,16 @@ fn deep_copy(desc_id: u32, value: u64) -> u64 {
             alloc_array_values(values)
         }
         10 => alloc_bytes_box(bytes_ref(value).to_vec()),
+        11 => {
+            let arr = array_ref(value);
+            let len = arr.len as usize;
+            let mut values = Vec::with_capacity(len);
+            for i in 0..len {
+                let elem = unsafe { *arr.data.add(i) };
+                values.push(deep_copy(d.a, elem));
+            }
+            alloc_array_values(values)
+        }
         _ => fault("invalid type descriptor kind"),
     }
 }
@@ -2525,6 +2592,7 @@ fn value_eq(desc_id: u32, a: u64, b: u64) -> bool {
         0 => (a != 0) == (b != 0),
         1 => compare(a, b) == Ordering::Equal,
         2 => text_ref(a) == text_ref(b),
+        10 => bytes_ref(a) == bytes_ref(b),
         3 | 8 => {
             let left = array_ref(a);
             let right = array_ref(b);
@@ -2607,35 +2675,61 @@ fn value_eq(desc_id: u32, a: u64, b: u64) -> bool {
             let rv = unsafe { *(b as *const u64).add(1) };
             value_eq(inner, lv, rv)
         }
-        9 => {
+        9 | 11 => {
             let left = array_ref(a);
             let right = array_ref(b);
             if left.len % 2 != 0 || right.len % 2 != 0 {
                 fault("corrupt map value");
             }
-            if left.len != right.len {
+            if d.kind == 9 && left.len != right.len {
                 return false;
             }
-            for i in (0..left.len as usize).step_by(2) {
-                let lk = unsafe { *left.data.add(i) };
-                let lv = unsafe { *left.data.add(i + 1) };
-                let mut found = false;
-                for j in (0..right.len as usize).step_by(2) {
-                    let rk = unsafe { *right.data.add(j) };
-                    if value_eq(d.a, lk, rk) {
-                        let rv = unsafe { *right.data.add(j + 1) };
-                        if !value_eq(d.b, lv, rv) {
-                            return false;
+            let (left_len, right_len, stride, key_desc, value_desc) = if d.kind == 9 {
+                (left.len as usize, right.len as usize, 2usize, d.a, d.b)
+            } else {
+                (left.len as usize, right.len as usize, 1usize, d.a, 0)
+            };
+            if d.kind == 11 && left_len != right_len {
+                return false;
+            }
+            if d.kind == 9 {
+                for i in (0..left_len).step_by(stride) {
+                    let lk = unsafe { *left.data.add(i) };
+                    let lv = unsafe { *left.data.add(i + 1) };
+                    let mut found = false;
+                    for j in (0..right_len).step_by(stride) {
+                        let rk = unsafe { *right.data.add(j) };
+                        if value_eq(key_desc, lk, rk) {
+                            let rv = unsafe { *right.data.add(j + 1) };
+                            if !value_eq(value_desc, lv, rv) {
+                                return false;
+                            }
+                            found = true;
+                            break;
                         }
-                        found = true;
-                        break;
+                    }
+                    if !found {
+                        return false;
                     }
                 }
-                if !found {
-                    return false;
+                true
+            } else {
+                for i in 0..left_len {
+                    let lk = unsafe { *left.data.add(i) };
+                    let mut found = false;
+                    for j in 0..right_len {
+                        let rk = unsafe { *right.data.add(j) };
+                        if value_eq(key_desc, lk, rk) {
+                            found = true;
+                            break;
+                        }
+                    }
+                    if !found {
+                        return false;
+                    }
                 }
+                true
             }
-            true
         }
         _ => fault("invalid type descriptor kind"),
     }
@@ -2817,6 +2911,26 @@ fn deep_cmp(desc_id: u32, a: u64, b: u64) -> i64 {
             sign(left.len.cmp(&right.len))
         }
         10 => sign(bytes_ref(a).cmp(bytes_ref(b))),
+        11 => {
+            let left = array_ref(a);
+            let right = array_ref(b);
+            let mut lv: Vec<u64> = (0..left.len as usize)
+                .map(|i| unsafe { *left.data.add(i) })
+                .collect();
+            let mut rv: Vec<u64> = (0..right.len as usize)
+                .map(|i| unsafe { *right.data.add(i) })
+                .collect();
+            lv.sort_by(|x, y| deep_cmp(d.a, *x, *y).cmp(&0));
+            rv.sort_by(|x, y| deep_cmp(d.a, *x, *y).cmp(&0));
+            let common = lv.len().min(rv.len());
+            for i in 0..common {
+                let c = deep_cmp(d.a, lv[i], rv[i]);
+                if c != 0 {
+                    return c;
+                }
+            }
+            sign(lv.len().cmp(&rv.len()))
+        }
         4 => {
             if a == 0 || b == 0 {
                 fault("invalid record value");
@@ -3374,6 +3488,16 @@ fn value_to_json(desc_id: u32, value: u64) -> JVal {
             }
             JVal::Arr(items)
         }
+        11 => {
+            let arr = array_ref(value);
+            let len = arr.len as usize;
+            let mut items = Vec::with_capacity(len);
+            for i in 0..len {
+                let elem = unsafe { *arr.data.add(i) };
+                items.push(value_to_json(d.a, elem));
+            }
+            JVal::Arr(items)
+        }
         4 => {
             if value == 0 {
                 fault("invalid record value");
@@ -3499,6 +3623,16 @@ fn json_to_value(desc_id: u32, value: &JVal) -> u64 {
                 alloc_array_values(values)
             }
             _ => fault("external effect expected Map array"),
+        },
+        11 => match value {
+            JVal::Arr(items) => {
+                let mut values = Vec::with_capacity(items.len());
+                for item in items {
+                    values.push(json_to_value(d.a, item));
+                }
+                alloc_array_values(values)
+            }
+            _ => fault("external effect expected Set array"),
         },
         4 => match value {
             JVal::Obj(fields) => {

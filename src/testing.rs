@@ -2,7 +2,7 @@
 use super::*;
 use axiom::cache::Json;
 use std::cell::RefCell;
-use std::collections::{BTreeMap as Map, VecDeque};
+use std::collections::{BTreeMap as Map, BTreeSet, VecDeque};
 use std::io::{BufRead, Write};
 use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -363,6 +363,7 @@ enum Val {
     Record(String, Map<String, Val>),
     List(Vec<Val>),
     Map(OrderedMap),
+    Set(Vec<Val>),
     Array(Rc<RefCell<Vec<Val>>>),
     Slice(Vec<Val>),
     Handle(usize),
@@ -379,6 +380,9 @@ impl PartialEq for Val {
             (Self::Record(a, b), Self::Record(c, d)) => a == c && b == d,
             (Self::List(a), Self::List(b)) => a == b,
             (Self::Map(a), Self::Map(b)) => a == b,
+            (Self::Set(a), Self::Set(b)) => {
+                a.len() == b.len() && a.iter().all(|item| b.contains(item))
+            }
             (Self::Array(a), Self::Array(b)) => *a.borrow() == *b.borrow(),
             (Self::Slice(a), Self::Slice(b)) => a == b,
             (Self::Handle(a), Self::Handle(b)) => a == b,
@@ -1647,6 +1651,33 @@ impl Eval {
                 }
                 Ok(Val::Map(merged))
             }
+            B::SetEmpty => Ok(Val::Set(Vec::new())),
+            B::SetInsert => {
+                let Val::Set(mut s) = args[0].clone() else {
+                    return Err(Fault::Internal("set_insert expects Set".into()));
+                };
+                if !s.contains(&args[1]) {
+                    s.push(args[1].clone());
+                }
+                Ok(Val::Set(s))
+            }
+            B::SetRemove => {
+                let Val::Set(mut s) = args[0].clone() else {
+                    return Err(Fault::Internal("set_remove expects Set".into()));
+                };
+                s.retain(|item| item != &args[1]);
+                Ok(Val::Set(s))
+            }
+            B::SetContains => {
+                let Val::Set(s) = &args[0] else {
+                    return Err(Fault::Internal("set_contains expects Set".into()));
+                };
+                Ok(Val::Bool(s.contains(&args[1])))
+            }
+            B::SetSize => match &args[0] {
+                Val::Set(s) => Ok(Val::Int(N::from(s.len()))),
+                _ => Err(Fault::Internal("set_size expects Set".into())),
+            },
             B::JsonParse => {
                 let text = args[0].as_text()?;
                 match Json::parse(text) {
@@ -2910,6 +2941,27 @@ fn decode_json_typed(
                 )),
             },
         },
+        Ty::Set(inner) => {
+            let items: Vec<Val> = match json {
+                Some(("Array", [Val::List(items)])) => items.clone(),
+                _ => match value {
+                    Val::Set(s) => s.clone(),
+                    _ => {
+                        return Err(Fault::Internal(
+                            "external effect expects a set array".into(),
+                        ));
+                    }
+                },
+            };
+            let mut s: Vec<Val> = Vec::new();
+            for item in &items {
+                let decoded = decode_json_typed(item, inner, records)?;
+                if !s.contains(&decoded) {
+                    s.push(decoded);
+                }
+            }
+            Ok(Val::Set(s))
+        }
     }
 }
 
@@ -2971,6 +3023,10 @@ fn val_to_text(value: &Val) -> String {
         Val::Array(items) => {
             let parts: Vec<String> = items.borrow().iter().map(val_to_text).collect();
             format!("[{}]", parts.join(", "))
+        }
+        Val::Set(set) => {
+            let parts: Vec<String> = set.iter().map(val_to_text).collect();
+            format!("{{{}}}", parts.join(", "))
         }
         Val::Handle(id) => format!("<provider:{id}>"),
     }
@@ -3237,6 +3293,17 @@ impl InputGen {
                 }
                 Ok(Val::Map(map))
             }
+            Ty::Set(inner) => {
+                let len = self.next_below(4) as usize;
+                let mut set: Vec<Val> = Vec::new();
+                for _ in 0..len {
+                    let k = self.gen_value(inner, eval, module)?;
+                    if !set.contains(&k) {
+                        set.push(k);
+                    }
+                }
+                Ok(Val::Set(set))
+            }
         }
     }
 }
@@ -3287,6 +3354,7 @@ fn val_to_generic_json(value: &Val) -> Json {
                 .map(|(k, v)| Json::Array(vec![val_to_generic_json(k), val_to_generic_json(v)]))
                 .collect(),
         ),
+        Val::Set(set) => Json::Array(set.iter().map(val_to_generic_json).collect()),
         Val::Handle(id) => Json::String(format!("<provider:{id}>")),
     }
 }
@@ -3431,6 +3499,19 @@ fn json_to_typed_input(
                 Ok(Val::Map(map))
             }
             _ => Err("Map input must be a JSON array of pairs".into()),
+        },
+        Ty::Set(inner) => match json {
+            Json::Array(items) => {
+                let mut set: Vec<Val> = Vec::new();
+                for item in items {
+                    let value = json_to_typed_input(inner, item, records)?;
+                    if !set.contains(&value) {
+                        set.push(value);
+                    }
+                }
+                Ok(Val::Set(set))
+            }
+            _ => Err("Set input must be a JSON array".into()),
         },
     }
 }
@@ -3827,6 +3908,18 @@ fn metric_value(module: &Module, ty: &Ty, value: &Val) -> (N, N, N) {
             }
             (p, s, t)
         }
+        (Ty::Set(inner), Val::Set(set)) => {
+            let mut p = zero.clone();
+            let mut s = N::from(set.len());
+            let mut t = zero.clone();
+            for key in set {
+                let (ip, is, it) = metric_value(module, inner, key);
+                p += ip;
+                s += is;
+                t += it;
+            }
+            (p, s, t)
+        }
         _ => (zero.clone(), zero.clone(), zero),
     }
 }
@@ -3968,6 +4061,24 @@ fn candidate_values(ty: &Ty, value: &Val, eval: &mut Eval) -> Vec<Val> {
                 }
             }
         }
+        (Ty::Set(inner), Val::Set(set)) => {
+            if !set.is_empty() {
+                out.push(Val::Set(Vec::new()));
+                for key in set {
+                    let mut trial: Vec<Val> = set.iter().filter(|x| *x != key).cloned().collect();
+                    if trial != *set {
+                        out.push(Val::Set(trial.clone()));
+                    }
+                    for c in candidate_values(inner, key, eval) {
+                        if !trial.contains(&c) {
+                            let mut trial2 = trial.clone();
+                            trial2.push(c);
+                            out.push(Val::Set(trial2));
+                        }
+                    }
+                }
+            }
+        }
         _ => {}
     }
     out
@@ -4017,6 +4128,7 @@ fn default_value(ty: &Ty) -> Val {
         Ty::Record(name) => Val::Record(name.clone(), Map::new()),
         Ty::List(_) | Ty::Slice(_) | Ty::Array(_) => Val::List(vec![]),
         Ty::Map(_, _) => Val::Map(OrderedMap::new()),
+        Ty::Set(_) => Val::Set(Vec::new()),
     }
 }
 
@@ -5844,5 +5956,6 @@ fn boundary_value(ty: &Ty, eval: &mut Eval) -> Option<Val> {
         Ty::Slice(_) => Some(Val::Slice(vec![])),
         Ty::Array(_) => Some(Val::Array(Rc::new(RefCell::new(vec![])))),
         Ty::Map(_, _) => Some(Val::Map(OrderedMap::new())),
+        Ty::Set(_) => Some(Val::Set(Vec::new())),
     }
 }

@@ -89,7 +89,7 @@ fn section_syntax() -> String {
     out.push_str("| `x := expr;` — присваивание; `==` — сравнение | `=` для сравнения или присваивания | `:=` меняет только `var`. |\n");
     out.push_str("| `if c then a else b` — выражение | тернарный `c ? a : b` | `if` возвращает значение. |\n");
     out.push_str("| `match x { Some(v) => ..., None => ... }` | неполный `switch`, `?:` на `Option` | `match` исчерпывающий. |\n");
-    out.push_str("| `Integer`, `Integer[lo..hi]`, `Bool`, `Text`, `Bytes`, `Array<T>`, `List<T>`, `Map<K,V>` | `i32`, `u64`, `String`, `Vec<T>` | Целые точные; домены с включёнными границами. |\n");
+    out.push_str("| `Integer`, `Integer[lo..hi]`, `Bool`, `Text`, `Bytes`, `Array<T>`, `List<T>`, `Map<K,V>`, `Set<T>` | `i32`, `u64`, `String`, `Vec<T>`, `HashSet<T>` | Целые точные; домены с включёнными границами. |\n");
     out.push_str("| `proc p(...) effects console { ... }` и вызов `call p(...)` | неявный вывод ввода-вывода | Эффект объявляется в сигнатуре. |\n");
     out.push_str("| `import name as alias`, обращение `alias.f(...)` | глобальные имена без импорта | Импорт только квалифицированно. |\n");
     out.push_str("| `// комментарий` | `/* ... */` | Строчные комментарии. |\n\n");
@@ -229,6 +229,7 @@ fn builtin_group(b: &Builtin) -> &'static str {
             | "map_keys"
             | "map_values"
             | "map_merge" => "Отображения",
+            "set_empty" | "set_insert" | "set_remove" | "set_contains" | "set_size" => "Множества",
             "json_parse" | "json_encode" => "JSON",
             "int_to_text" | "parse_int" | "parse_bool" => "Разбор и преобразование",
             "text_to_bytes" | "bytes_to_text" | "bytes_to_hex" | "bytes_from_hex"
@@ -304,9 +305,9 @@ fn section_builtins() -> String {
 fn section_limits() -> String {
     String::from(
         "## 7. Подводные камни и границы доверия\n\n\
-- `json_parse`/`json_encode`, операции `Text`/`List`/`Map` и часть арифметики коллекций аксиоматизированы в SMT, а не доказаны из нативной реализации; конкретное поведение обеспечивает рантайм и тесты. Расширенные операции `List`/`Map` и структурное равенство элементов/ключей в рантайме используют дескрипторы типов; SMT-модель задаёт их аксиомами (длины, индексы, вхождения, порядок `list_sort`, ключи/значения `Map`), поэтому `list_sort`, порядок обхода `Map` и сравнение составных ключей — граница доверия рантайма.\n\
+- `json_parse`/`json_encode`, операции `Text`/`List`/`Map`/`Set` и часть арифметики коллекций аксиоматизированы в SMT, а не доказаны из нативной реализации; конкретное поведение обеспечивает рантайм и тесты. Расширенные операции `List`/`Map`/`Set` и структурное равенство элементов/ключей в рантайме используют дескрипторы типов; SMT-модель задаёт их аксиомами (длины, индексы, вхождения, порядок `list_sort`, ключи/значения `Map`, элементы `Set`), поэтому `list_sort`, порядок обхода `Map` и сравнение составных ключей — граница доверия рантайма.\n\
 - `==`/`!=` и `<`/`<=`/`>`/`>=` поддерживают скаляры и структурные типы (записи, перечисления, `Option`, `Result`, `List`, `Map`, `Json`, HTTP-записи, `Bytes`): записи и коллекции сравниваются лексикографически, `None < Some`, `Ok < Err`, варианты перечислений по порядку объявления, `Map` — по каноническим отсортированным парам; `Array`/`Slice` не сравниваются; вложенные шаблоны `match` не поддерживаются.\n\
-- Ключи `Map` — `Bool`/`Integer`/`Text` или структурный тип без `Array`/`Slice` (записи, перечисления, `Option`/`Result`/`List`/`Map`), а элементы `list_contains`/`list_index_of` — тот же класс типов; `Array`/`Slice` ключами и элементами этих операций не служат. `list_slice` несёт обязательство `0 <= lo <= hi <= length(xs)`; `list_insert`/`list_remove` возвращают `None` вне диапазона, `list_sort` работает только для `List<Integer>`/`List<Text>`, порядок `map_keys`/`map_values` — порядок первого добавления ключа.\n\
+- Ключи `Map` — `Bool`/`Integer`/`Text` или структурный тип без `Array`/`Slice` (записи, перечисления, `Option`/`Result`/`List`/`Map`), а элементы `list_contains`/`list_index_of` — тот же класс типов; `Array`/`Slice` ключами и элементами этих операций не служат. `list_slice` несёт обязательство `0 <= lo <= hi <= length(xs)`; `list_insert`/`list_remove` возвращают `None` вне диапазона, `list_sort` работает только для `List<Integer>`/`List<Text>`, порядок `map_keys`/`map_values` — порядок первого добавления ключа. `Set<T>` поддерживает `set_empty`, `set_insert`, `set_remove`, `set_contains`, `set_size`.\n\
 - `Text` и срезы: `length` и индексы считаются в символах Unicode; срез массива `slice` — неизменяемый снимок. Равенство `Array`/`Slice` не поддерживается.\n\
 - `parse_int`, `parse_bool`, `json_parse` и файловые/консольные операции — доверенная часть рантайма; ошибка ввода-вывода завершает программу кодом 4, ошибка разбора возвращает `Result::Err`.\n\
 - `Bytes`, `HttpRequest`/`HttpResponse` (тело `Bytes`) и `Url` — значения рантайма; `text_to_bytes`/`bytes_to_text`, `percent_encode`/`percent_decode`, `url_*` и `http_*` в SMT аксиоматизированы частично (непустота `Err`, инварианты разобранных HTTP-записей, `bytes_from_hex`/`bytes_from_base64`-roundtrip, длина hex/slice/concat). Обратность `text_to_bytes`/`bytes_to_text` и `percent_encode`/`percent_decode` гарантируется рантаймом и тестами, а не SMT-аксиомами. Лимиты HTTP: 65536 байт wire, 100 заголовков, имя 256, значение 8192, 1024 chunk-а; URL/query — 4096 байт, 256 параметров.\n\
@@ -360,7 +361,7 @@ fn section_search_checklist() -> String {
 1. `axiom guide builtins` или `axiom map --sig 'Text.*'` — точные сигнатуры встроенных функций (офлайн, без Z3).\n\
 2. `axiom show --docs SYM` — описание, ограничения и срез символа; `axiom map PATH --outline` — объявления проекта.\n\
 3. `axiom search <kw>` (офлайн-поиск по встроенным/std/проекту) появится в срезе G5; до него используйте `axiom map --sig`/`--kind`.\n\n\
-В стандартной библиотеке уже есть `Text`/`Bytes`/`List`/`Map`/`Option`/`Result`/JSON/URL/HTTP-кодеки/файлы/консоль/часы/случайность/планировщик; переписывать их в проекте не нужно.\n",
+В стандартной библиотеке уже есть `Text`/`Bytes`/`List`/`Map`/`Set`/`Option`/`Result`/JSON/URL/HTTP-кодеки/файлы/консоль/часы/случайность/планировщик; переписывать их в проекте не нужно.\n",
     )
 }
 

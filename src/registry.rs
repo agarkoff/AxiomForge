@@ -84,6 +84,11 @@ pub(super) enum BuiltinFn {
     MapKeys,
     MapValues,
     MapMerge,
+    SetEmpty,
+    SetInsert,
+    SetRemove,
+    SetContains,
+    SetSize,
     JsonParse,
     JsonEncode,
     TextToBytes,
@@ -541,6 +546,51 @@ pub(super) const BUILTINS: &[Builtin] = &[
         &[],
         "Объединение отображений: значения b заменяют значения a при совпадении ключей.",
         "Новые ключи из b добавляются в конец в порядке b.",
+        "6a.2",
+    ),
+    func(
+        BuiltinFn::SetEmpty,
+        "set_empty",
+        "set_empty() -> Set<T>",
+        &[],
+        "Пустое неизменяемое множество; требует контекста типа Set<T>.",
+        "Элементы Set: Bool, Integer или Text.",
+        "6a.2",
+    ),
+    func(
+        BuiltinFn::SetInsert,
+        "set_insert",
+        "set_insert(s: Set<T>, x: T) -> Set<T>",
+        &[],
+        "Возвращает множество с добавленным элементом; повторное добавление идемпотентно.",
+        "Элементы Set: Bool, Integer или Text.",
+        "6a.2",
+    ),
+    func(
+        BuiltinFn::SetRemove,
+        "set_remove",
+        "set_remove(s: Set<T>, x: T) -> Set<T>",
+        &[],
+        "Возвращает множество без указанного элемента; отсутствие элемента допустимо.",
+        "Элементы Set: Bool, Integer или Text.",
+        "6a.2",
+    ),
+    func(
+        BuiltinFn::SetContains,
+        "set_contains",
+        "set_contains(s: Set<T>, x: T) -> Bool",
+        &[],
+        "Проверяет наличие элемента во множестве.",
+        "",
+        "6a.2",
+    ),
+    func(
+        BuiltinFn::SetSize,
+        "set_size",
+        "set_size(s: Set<T>) -> Integer",
+        &["0 <= result"],
+        "Число элементов множества.",
+        "",
         "6a.2",
     ),
     func(
@@ -1149,6 +1199,13 @@ pub(super) const TYPES: &[BuiltinType] = &[
         since: "6a.2",
     },
     BuiltinType {
+        name: "Set",
+        syntax: "Set<T>",
+        docs: "Неизменяемое множество уникальных значений.",
+        limits: "Элемент только Bool, Integer или Text; равенство Set пока не поддерживается.",
+        since: "6a.2",
+    },
+    BuiltinType {
         name: "Json",
         syntax: "Json ::= Null | Bool(Bool) | Int(Integer) | Text(Text) | Array(List<Json>) | Object(Map<Text, Json>)",
         docs: "Встроенное перечисление JSON-значений.",
@@ -1641,6 +1698,11 @@ pub(super) fn is_data_builtin_op(op: &str) -> bool {
                 | BuiltinFn::MapKeys
                 | BuiltinFn::MapValues
                 | BuiltinFn::MapMerge
+                | BuiltinFn::SetEmpty
+                | BuiltinFn::SetInsert
+                | BuiltinFn::SetRemove
+                | BuiltinFn::SetContains
+                | BuiltinFn::SetSize
                 | BuiltinFn::JsonParse
                 | BuiltinFn::JsonEncode
                 | BuiltinFn::TextToBytes
@@ -1705,6 +1767,7 @@ pub(super) fn format_ty(ty: &Ty) -> String {
         Ty::Result(ok, err) => format!("Result<{}, {}>", format_ty(ok), format_ty(err)),
         Ty::List(inner) => format!("List<{}>", format_ty(inner)),
         Ty::Map(key, value) => format!("Map<{}, {}>", format_ty(key), format_ty(value)),
+        Ty::Set(inner) => format!("Set<{}>", format_ty(inner)),
     }
 }
 
@@ -1757,6 +1820,11 @@ mod tests {
             "map_keys",
             "map_values",
             "map_merge",
+            "set_empty",
+            "set_insert",
+            "set_remove",
+            "set_contains",
+            "set_size",
             "json_parse",
             "json_encode",
             "text_to_bytes",
@@ -1822,7 +1890,7 @@ mod tests {
                 assert!(proc_ids.insert(id), "duplicate proc id for {}", b.name);
             }
         }
-        assert_eq!(fn_ids.len(), 58);
+        assert_eq!(fn_ids.len(), 63);
         assert_eq!(proc_ids.len(), 17);
         assert_eq!(builtin_fn_id("length"), Some(BuiltinFn::Length));
         assert_eq!(builtin_proc_id("read_file"), Some(BuiltinProc::ReadFile));
