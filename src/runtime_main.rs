@@ -12,6 +12,31 @@ const MAX_LIMBS: usize = 2192;
 const SMALL_MIN: i64 = -(1 << 62);
 const SMALL_MAX: i64 = (1 << 62) - 1;
 
+static GLOBAL_ARENA_LIVE: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+static GLOBAL_ARENA_PEAK: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+fn global_arena_delta(delta: i64) {
+    use std::sync::atomic::Ordering as AtomicOrd;
+    if delta == 0 {
+        return;
+    }
+    let now = GLOBAL_ARENA_LIVE.fetch_add(delta, AtomicOrd::SeqCst) + delta;
+    if delta > 0 {
+        let mut peak = GLOBAL_ARENA_PEAK.load(AtomicOrd::SeqCst);
+        while now > peak {
+            match GLOBAL_ARENA_PEAK.compare_exchange_weak(
+                peak,
+                now,
+                AtomicOrd::SeqCst,
+                AtomicOrd::SeqCst,
+            ) {
+                Ok(_) => break,
+                Err(observed) => peak = observed,
+            }
+        }
+    }
+}
+
 struct RawAlloc {
     ptr: *mut u64,
     words: usize,
@@ -31,6 +56,7 @@ struct Arena {
 }
 impl Arena {
     fn clear(&mut self) {
+        let removed = self.live() as i64;
         for ptr in self.bigs.drain(..) {
             unsafe {
                 drop(Box::from_raw(ptr));
@@ -61,6 +87,9 @@ impl Arena {
                     alloc.words,
                 )));
             }
+        }
+        if removed > 0 {
+            global_arena_delta(-removed);
         }
     }
     fn live(&self) -> usize {
@@ -131,6 +160,7 @@ fn alloc_big_box(value: Big) -> u64 {
         m.arenas[id].bigs.push(ptr);
         m.note_alloc();
     });
+    global_arena_delta(1);
     ptr as u64
 }
 fn alloc_text_box(value: String) -> u64 {
@@ -143,6 +173,7 @@ fn alloc_text_box(value: String) -> u64 {
         m.arenas[id].texts.push(ptr);
         m.note_alloc();
     });
+    global_arena_delta(1);
     ptr as u64
 }
 fn alloc_bytes_box(value: Vec<u8>) -> u64 {
@@ -152,6 +183,7 @@ fn alloc_bytes_box(value: Vec<u8>) -> u64 {
         m.arenas[id].bytes.push(ptr);
         m.note_alloc();
     });
+    global_arena_delta(1);
     ptr as u64
 }
 fn alloc_raw_words(words: usize) -> *mut u64 {
@@ -162,6 +194,7 @@ fn alloc_raw_words(words: usize) -> *mut u64 {
         m.arenas[id].raws.push(RawAlloc { ptr, words });
         m.note_alloc();
     });
+    global_arena_delta(1);
     ptr
 }
 fn alloc_array_values(values: Vec<u64>) -> u64 {
@@ -180,6 +213,7 @@ fn alloc_array_values(values: Vec<u64>) -> u64 {
         m.arenas[id].arrays.push(ArrayAlloc { header, data, len });
         m.note_alloc();
     });
+    global_arena_delta(1);
     header as u64
 }
 
@@ -2479,7 +2513,7 @@ fn desc_int_value(d: &AxiomDesc, text: &str) -> Result<Big, String> {
 fn deep_copy(desc_id: u32, value: u64) -> u64 {
     let d = desc_of(desc_id);
     match d.kind {
-        0 | 10 => value,
+        0 | 10 | 12 => value,
         1 => {
             if is_small(value) || value == 0 {
                 value
@@ -2610,6 +2644,7 @@ fn value_eq(desc_id: u32, a: u64, b: u64) -> bool {
         1 => compare(a, b) == Ordering::Equal,
         2 => text_ref(a) == text_ref(b),
         10 => bytes_ref(a) == bytes_ref(b),
+        12 => a == b,
         3 | 8 => {
             let left = array_ref(a);
             let right = array_ref(b);
@@ -2768,6 +2803,8 @@ fn deep_eq(desc_id: u32, a: u64, b: u64) -> bool {
         0 => (a != 0) == (b != 0),
         1 => compare(a, b) == Ordering::Equal,
         2 => text_ref(a) == text_ref(b),
+        10 => bytes_ref(a) == bytes_ref(b),
+        12 => a == b,
         3 | 8 => {
             let left = array_ref(a);
             let right = array_ref(b);
@@ -2913,6 +2950,7 @@ fn deep_cmp(desc_id: u32, a: u64, b: u64) -> i64 {
         0 => sign((a != 0).cmp(&(b != 0))),
         1 => sign(compare(a, b)),
         2 => sign(text_ref(a).cmp(text_ref(b))),
+        12 => sign(a.cmp(&b)),
         3 | 8 => {
             let left = array_ref(a);
             let right = array_ref(b);
@@ -3194,21 +3232,26 @@ fn print_arena_stats() {
         with_arena(|m| {
             let live: usize = m.arenas.iter().map(Arena::live).sum();
             eprintln!(
-                "arena: allocations={} resets={} peak_live={} live={}",
-                m.allocations, m.resets, m.peak_live, live
+                "arena: allocations={} resets={} peak_live={} live={} global_live={} global_peak_live={}",
+                m.allocations,
+                m.resets,
+                m.peak_live,
+                live,
+                GLOBAL_ARENA_LIVE.load(std::sync::atomic::Ordering::SeqCst),
+                GLOBAL_ARENA_PEAK.load(std::sync::atomic::Ordering::SeqCst)
             );
         });
     }
     if std::env::var_os("AXIOM_TASK_STATS").is_some() {
         use std::sync::atomic::Ordering as O;
-        let created = TASK_CREATED.load(O::Relaxed);
-        let finished = TASK_FINISHED.load(O::Relaxed);
+        let created = TASK_CREATED.load(O::SeqCst);
+        let finished = TASK_FINISHED.load(O::SeqCst);
         eprintln!(
             "tasks: created={} finished={} live={} peak_live={}",
             created,
             finished,
-            created.saturating_sub(finished),
-            TASK_PEAK.load(O::Relaxed)
+            created.saturating_sub(TASK_EVICTED.load(O::SeqCst)),
+            TASK_PEAK.load(O::SeqCst)
         );
     }
 }
@@ -3494,6 +3537,7 @@ fn value_to_json(desc_id: u32, value: u64) -> JVal {
         1 => JVal::Num(int_text(value)),
         2 => JVal::Str(text_ref(value).to_string()),
         10 => JVal::Str(protocol_codec::base64_encode(bytes_ref(value))),
+        12 => JVal::Num(int_text(value)),
         3 | 8 => {
             let arr = array_ref(value);
             let mut items = Vec::with_capacity(arr.len as usize);
@@ -3626,6 +3670,7 @@ fn json_to_value(desc_id: u32, value: &JVal) -> u64 {
             },
             _ => fault("external effect expected base64 string for Bytes"),
         },
+        12 => fault("external effect cannot return Task or Channel"),
         3 | 8 => match value {
             JVal::Arr(items) => {
                 let mut values = Vec::with_capacity(items.len());
@@ -3916,23 +3961,27 @@ thread_local! {
 
 static TASK_CREATED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static TASK_FINISHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static TASK_EVICTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static TASK_PEAK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn task_created_note() {
     use std::sync::atomic::Ordering as O;
-    let created = TASK_CREATED.fetch_add(1, O::Relaxed) + 1;
-    let finished = TASK_FINISHED.load(O::Relaxed);
-    let live = created.saturating_sub(finished);
-    let mut peak = TASK_PEAK.load(O::Relaxed);
+    let created = TASK_CREATED.fetch_add(1, O::SeqCst) + 1;
+    let evicted = TASK_EVICTED.load(O::SeqCst);
+    let live = created.saturating_sub(evicted);
+    let mut peak = TASK_PEAK.load(O::SeqCst);
     while live > peak {
-        match TASK_PEAK.compare_exchange_weak(peak, live, O::Relaxed, O::Relaxed) {
+        match TASK_PEAK.compare_exchange_weak(peak, live, O::SeqCst, O::SeqCst) {
             Ok(_) => break,
             Err(now) => peak = now,
         }
     }
 }
 fn task_finished_note() {
-    TASK_FINISHED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    TASK_FINISHED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+fn task_evicted_note() {
+    TASK_EVICTED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 }
 
 fn current_task_id() -> u64 {
@@ -4155,6 +4204,7 @@ fn take_finished_task(rt: &mut RtState, id: u64) -> Option<TaskEntry> {
             }
         }
     }
+    task_evicted_note();
     Some(t)
 }
 

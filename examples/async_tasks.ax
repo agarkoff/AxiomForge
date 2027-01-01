@@ -1,0 +1,52 @@
+// Cooperative tasks, typed channels and cancellation on per-task arenas.
+// A worker sends its result through a channel and returns the same value;
+// a cancelled worker never runs its body and releases its arena.
+
+proc worker(id: Integer, ch: Channel<Integer>) -> Integer
+    effects async
+    require id >= 0
+    ensure result == id
+{
+    call channel_send(ch, id * 2);
+    return id;
+}
+
+proc blocker(ch: Channel<Integer>) -> Integer
+    effects async
+    ensure true
+{
+    let got: Option<Integer> = call channel_recv(ch);
+    return match got {
+        Some(v) => v,
+        None => 0
+    };
+}
+
+entry proc main()
+    effects async, console
+    ensure true
+{
+    let ch: Channel<Integer> = call channel_new();
+    let t: Task<Integer> = spawn worker(21, ch);
+    let doubled: Option<Integer> = call channel_recv(ch);
+    let joined: Option<Integer> = call await(t);
+    let d: Integer = match doubled {
+        Some(v) => v,
+        None => -1
+    };
+    let r: Integer = match joined {
+        Some(v) => v,
+        None => -1
+    };
+    call println("result=" + int_to_text(r) + " doubled=" + int_to_text(d));
+
+    let spare: Channel<Integer> = call channel_new();
+    let b: Task<Integer> = spawn blocker(spare);
+    call cancel(b);
+    let cancelled: Option<Integer> = call await(b);
+    let c: Integer = match cancelled {
+        Some(v) => v,
+        None => -1
+    };
+    call println("cancelled=" + int_to_text(c));
+}

@@ -1,0 +1,47 @@
+// Cancellation trace: each round spawns a task that allocates a record and
+// text, reports through a channel, then blocks. The parent cancels it, joins
+// it, and the task arena (arguments, temporary text/record, channel message)
+// is released, so peak_live stays bounded by the live batch, not by rounds.
+
+record Work {
+    tag: Text,
+    weight: Integer
+}
+
+proc worker(tag: Text, started: Channel<Text>, gate: Channel<Integer>) -> Integer
+    effects async
+    require length(tag) > 0
+    ensure true
+{
+    let work: Work = Work { tag: tag + "-allocated", weight: length(tag) };
+    call channel_send(started, work.tag);
+    let wait: Option<Integer> = call channel_recv(gate);
+    return work.weight;
+}
+
+entry proc main(rounds: Integer)
+    effects async, console
+    require rounds >= 0
+    ensure true
+{
+    let started: Channel<Text> = call channel_new();
+    let gate: Channel<Integer> = call channel_new();
+    var i: Integer := 0;
+    var cancelled_count: Integer := 0;
+    while i < rounds
+        invariant 0 <= i and i <= rounds
+        decreases rounds - i
+    {
+        let t: Task<Integer> = spawn worker("round-" + int_to_text(i), started, gate);
+        let ack: Option<Text> = call channel_recv(started);
+        call cancel(t);
+        let res: Option<Integer> = call await(t);
+        let was_cancelled: Integer = match res {
+            Some(v) => 0,
+            None => 1
+        };
+        cancelled_count := cancelled_count + was_cancelled;
+        i := i + 1;
+    }
+    call println("rounds=" + int_to_text(rounds) + " cancelled=" + int_to_text(cancelled_count));
+}
