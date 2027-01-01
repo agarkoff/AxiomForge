@@ -480,7 +480,8 @@ fn render_parts(j: Json) -> Text
         Int(_) => \"int\",
         Text(_) => \"text\",
         Array(_) => \"array\",
-        Object(_) => \"object\"
+        Object(_) => \"object\",
+        Decimal(_) => \"decimal\"
     }
     body match j {
         Null => \"null\",
@@ -488,7 +489,8 @@ fn render_parts(j: Json) -> Text
         Int(_) => \"int\",
         Text(_) => \"text\",
         Array(_) => \"array\",
-        Object(_) => \"object\"
+        Object(_) => \"object\",
+        Decimal(_) => \"decimal\"
     }
 
 entry proc main()

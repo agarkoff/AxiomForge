@@ -1692,6 +1692,30 @@ impl Eval {
                 Ok(json) => Ok(Val::Text(json.to_json())),
                 Err(message) => Err(Fault::Internal(message)),
             },
+            B::JsonDecimal => {
+                let text = args[0].as_text()?;
+                match crate::protocol_codec::normalize_json_decimal(text) {
+                    Ok(canonical) => Ok(Val::ok(json_decimal_val(canonical))),
+                    Err(message) => Ok(Val::err(Val::Text(message))),
+                }
+            }
+            B::JsonDecimalText => match &args[0] {
+                Val::Enum(name, variant, payload) if name == "Json" && variant == "Decimal" => {
+                    let text = match payload.first() {
+                        Some(Val::Text(text)) => text.clone(),
+                        _ => {
+                            return Err(Fault::Internal(
+                                "Json::Decimal expects a Text payload".into(),
+                            ));
+                        }
+                    };
+                    match crate::protocol_codec::normalize_json_decimal(&text) {
+                        Ok(canonical) => Ok(Val::ok(Val::Text(canonical))),
+                        Err(message) => Ok(Val::err(Val::Text(message))),
+                    }
+                }
+                _ => Ok(Val::err(Val::Text("expected Json::Decimal".into()))),
+            },
             B::TextToBytes => Ok(Val::Bytes(args[0].as_text()?.as_bytes().to_vec())),
             B::BytesToText => match String::from_utf8(args[0].as_bytes()?.to_vec()) {
                 Ok(text) => Ok(Val::ok(Val::Text(text))),
@@ -3068,18 +3092,24 @@ fn val_to_text(value: &Val) -> String {
     }
 }
 
+fn json_decimal_val(text: String) -> Val {
+    Val::Enum("Json".into(), "Decimal".into(), vec![Val::Text(text)])
+}
+
 fn cache_json_to_val(json: &Json) -> Result<Val, String> {
     match json {
         Json::Null => Ok(Val::Enum("Json".into(), "Null".into(), vec![])),
         Json::Bool(b) => Ok(Val::Enum("Json".into(), "Bool".into(), vec![Val::Bool(*b)])),
         Json::Number(text) => {
             if text.contains('.') || text.contains('e') || text.contains('E') {
-                return Err(format!("JSON number must be integer: {text}"));
+                let canonical = crate::protocol_codec::normalize_json_decimal(text)?;
+                Ok(json_decimal_val(canonical))
+            } else {
+                let n = text
+                    .parse::<N>()
+                    .map_err(|_| format!("invalid JSON integer {text}"))?;
+                Ok(Val::Enum("Json".into(), "Int".into(), vec![Val::Int(n)]))
             }
-            let n = text
-                .parse::<N>()
-                .map_err(|_| format!("invalid JSON integer {text}"))?;
-            Ok(Val::Enum("Json".into(), "Int".into(), vec![Val::Int(n)]))
         }
         Json::String(text) => Ok(Val::Enum(
             "Json".into(),
@@ -3129,6 +3159,14 @@ fn val_to_cache_json(value: &Val) -> Result<Json, String> {
                     .map_err(|e| e.message())?
                     .to_string(),
             )),
+            "Decimal" => {
+                let text = match payload.first().map(|v| v.as_text()) {
+                    Some(Ok(text)) => text,
+                    _ => return Err("Json::Decimal expects Text".into()),
+                };
+                let canonical = crate::protocol_codec::normalize_json_decimal(text)?;
+                Ok(Json::Number(canonical))
+            }
             "Text" => Ok(Json::String(
                 payload
                     .first()

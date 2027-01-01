@@ -97,6 +97,8 @@ pub(super) enum BuiltinFn {
     SetSize,
     JsonParse,
     JsonEncode,
+    JsonDecimal,
+    JsonDecimalText,
     ToOwned,
     TextToBytes,
     BytesToText,
@@ -609,6 +611,24 @@ pub(super) const BUILTINS: &[Builtin] = &[
         &["0 <= result"],
         "Число элементов множества.",
         "",
+        "6a.2",
+    ),
+    func(
+        BuiltinFn::JsonDecimal,
+        "json_decimal",
+        "json_decimal(text: Text) -> Result<Json, Text>",
+        &[],
+        "Разбирает JSON-число и возвращает канонический Json::Decimal (например, \"1.50\" -> \"1.5\", \"1e3\" -> \"1000.0\", \"-0.0\" -> \"0.0\").",
+        "Принимает любой корректный JSON-номер, включая целое; ограничение длины канонической записи — 4096 символов.",
+        "6a.2",
+    ),
+    func(
+        BuiltinFn::JsonDecimalText,
+        "json_decimal_text",
+        "json_decimal_text(value: Json) -> Result<Text, Text>",
+        &[],
+        "Возвращает канонический текст Json::Decimal или типизированную ошибку для другого варианта Json.",
+        "Проверяет и нормализует текст Decimal; лимит длины — 4096 символов.",
         "6a.2",
     ),
     func(
@@ -1389,9 +1409,9 @@ pub(super) const TYPES: &[BuiltinType] = &[
     },
     BuiltinType {
         name: "Json",
-        syntax: "Json ::= Null | Bool(Bool) | Int(Integer) | Text(Text) | Array(List<Json>) | Object(Map<Text, Json>)",
-        docs: "Встроенное перечисление JSON-значений.",
-        limits: "JSON-числа в текущем срезе только целые; поддерживаются структурное равенство ==/!= и сравнение по порядку вариантов Null < Bool < Int < Text < Array < Object.",
+        syntax: "Json ::= Null | Bool(Bool) | Int(Integer) | Text(Text) | Array(List<Json>) | Object(Map<Text, Json>) | Decimal(Text)",
+        docs: "Встроенное перечисление JSON-значений; Decimal хранит канонический десятичный текст (дробные числа и экспонента из json_parse/json_decimal).",
+        limits: "Decimal(Text) должен быть корректным JSON-номером; json_encode нормализует и проверяет его. Поддерживаются структурное равенство ==/!= и сравнение по порядку вариантов Null < Bool < Int < Text < Array < Object < Decimal.",
         since: "6a.2",
     },
     BuiltinType {
@@ -1450,8 +1470,9 @@ pub(super) fn builtin_json_enum() -> EnumDecl {
             ("Array".into(), vec![Ty::List(Box::new(json.clone()))]),
             (
                 "Object".into(),
-                vec![Ty::Map(Box::new(Ty::Text), Box::new(json))],
+                vec![Ty::Map(Box::new(Ty::Text), Box::new(json.clone()))],
             ),
+            ("Decimal".into(), vec![Ty::Text]),
         ],
         loc: Box::new(Loc::default()),
     }
@@ -1909,6 +1930,8 @@ pub(super) fn is_data_builtin_op(op: &str) -> bool {
                 | BuiltinFn::SetSize
                 | BuiltinFn::JsonParse
                 | BuiltinFn::JsonEncode
+                | BuiltinFn::JsonDecimal
+                | BuiltinFn::JsonDecimalText
                 | BuiltinFn::TextToBytes
                 | BuiltinFn::BytesToText
                 | BuiltinFn::BytesToHex

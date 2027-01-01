@@ -132,6 +132,8 @@ struct Runtime {
     set_size: FuncId,
     json_parse: FuncId,
     json_encode: FuncId,
+    json_decimal: FuncId,
+    json_decimal_text: FuncId,
     text_to_bytes: FuncId,
     bytes_to_text: FuncId,
     bytes_len: FuncId,
@@ -209,6 +211,8 @@ fn declare_runtime(module: &mut ObjectModule) -> R<Runtime> {
         "axiom_set_size",
         "axiom_json_parse",
         "axiom_json_encode",
+        "axiom_json_decimal",
+        "axiom_json_decimal_text",
         "axiom_text_to_bytes",
         "axiom_bytes_to_text",
         "axiom_bytes_len",
@@ -505,6 +509,8 @@ fn declare_runtime(module: &mut ObjectModule) -> R<Runtime> {
         set_size: ids["axiom_set_size"],
         json_parse: ids["axiom_json_parse"],
         json_encode: ids["axiom_json_encode"],
+        json_decimal: ids["axiom_json_decimal"],
+        json_decimal_text: ids["axiom_json_decimal_text"],
         text_to_bytes: ids["axiom_text_to_bytes"],
         bytes_to_text: ids["axiom_bytes_to_text"],
         bytes_len: ids["axiom_bytes_len"],
@@ -1325,6 +1331,14 @@ impl Cg<'_> {
                     Box::new(Ty::Enum("Json".into())),
                     Box::new(Ty::Text),
                 )),
+                B::JsonDecimal => Ok(Ty::Result(
+                    Box::new(Ty::Enum("Json".into())),
+                    Box::new(Ty::Text),
+                )),
+                B::JsonDecimalText => Ok(Ty::Result(
+                    Box::new(Ty::Text),
+                    Box::new(Ty::Text),
+                )),
                 B::ListSingleton => Ok(Ty::List(Box::new(self.expr_type(&x.1[0], types)?))),
                 B::ListPrepend => self.expr_type(&x.1[1], types),
                 B::ListAppend | B::MapPut | B::MapMerge | B::MapRemove | B::SetInsert
@@ -1811,6 +1825,14 @@ impl Cg<'_> {
                 B::JsonEncode => {
                     let a = self.emit(b, &x.1[0], vals, types)?;
                     Ok(self.call_rt(b, self.rt.json_encode, &[a]))
+                }
+                B::JsonDecimal => {
+                    let a = self.emit(b, &x.1[0], vals, types)?;
+                    Ok(self.call_rt(b, self.rt.json_decimal, &[a]))
+                }
+                B::JsonDecimalText => {
+                    let a = self.emit(b, &x.1[0], vals, types)?;
+                    Ok(self.call_rt(b, self.rt.json_decimal_text, &[a]))
                 }
                 B::TextToBytes => {
                     let a = self.emit(b, &x.1[0], vals, types)?;

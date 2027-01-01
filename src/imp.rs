@@ -1063,6 +1063,21 @@ fn check_expr(
             }
             Ok(Ty::Text)
         }
+        _ if bfn == Some(registry::BuiltinFn::JsonDecimal) => {
+            if x.1.len() != 1 || arg(0)? != Ty::Text {
+                return Err("json_decimal expects Text".into());
+            }
+            Ok(Ty::Result(
+                Box::new(Ty::Enum("Json".into())),
+                Box::new(Ty::Text),
+            ))
+        }
+        _ if bfn == Some(registry::BuiltinFn::JsonDecimalText) => {
+            if x.1.len() != 1 || arg(0)? != Ty::Enum("Json".into()) {
+                return Err("json_decimal_text expects Json".into());
+            }
+            Ok(Ty::Result(Box::new(Ty::Text), Box::new(Ty::Text)))
+        }
         _ if bfn == Some(registry::BuiltinFn::TextToBytes) => {
             if x.1.len() != 1 || arg(0)? != Ty::Text {
                 return Err("text_to_bytes expects Text".into());
@@ -4179,6 +4194,14 @@ impl Vc<'_> {
                     Box::new(Ty::Enum("Json".into())),
                     Box::new(Ty::Text),
                 )),
+                B::JsonDecimal => Ok(Ty::Result(
+                    Box::new(Ty::Enum("Json".into())),
+                    Box::new(Ty::Text),
+                )),
+                B::JsonDecimalText => Ok(Ty::Result(
+                    Box::new(Ty::Text),
+                    Box::new(Ty::Text),
+                )),
                 B::ListEmpty | B::MapEmpty | B::SetEmpty => {
                     Err(format!("{op} requires List, Map or Set type context").into())
                 }
@@ -5597,6 +5620,21 @@ impl Vc<'_> {
             let json_ty = Ty::Enum("Json".into());
             let (a, da) = self.encode_typed(&x.1[0], state, old, bound, result, Some(&json_ty))?;
             return Ok((format!("(ax_json_encode {a})"), da));
+        }
+        if builtin_id(op) == Some(registry::BuiltinFn::JsonDecimal) {
+            if x.1.len() != 1 {
+                return Err("json_decimal expects one argument".into());
+            }
+            let (a, da) = self.encode_typed(&x.1[0], state, old, bound, result, Some(&Ty::Text))?;
+            return Ok((format!("(ax_json_decimal {a})"), da));
+        }
+        if builtin_id(op) == Some(registry::BuiltinFn::JsonDecimalText) {
+            if x.1.len() != 1 {
+                return Err("json_decimal_text expects one argument".into());
+            }
+            let json_ty = Ty::Enum("Json".into());
+            let (a, da) = self.encode_typed(&x.1[0], state, old, bound, result, Some(&json_ty))?;
+            return Ok((format!("(ax_json_decimal_text {a})"), da));
         }
         let bfn = builtin_id(op);
         if matches!(
@@ -8403,7 +8441,12 @@ fn scan_feature_expr(x: &E, features: &mut DataFeatures) {
         features.list_ops = true;
     }
     match op.strip_prefix('@').and_then(registry::builtin_fn_id) {
-        Some(registry::BuiltinFn::JsonParse | registry::BuiltinFn::JsonEncode) => {
+        Some(
+            registry::BuiltinFn::JsonParse
+            | registry::BuiltinFn::JsonEncode
+            | registry::BuiltinFn::JsonDecimal
+            | registry::BuiltinFn::JsonDecimalText,
+        ) => {
             features.json = true;
         }
         Some(registry::BuiltinFn::Split | registry::BuiltinFn::Join) => {
@@ -8756,6 +8799,7 @@ fn datatype_declarations(
             Box::new(Ty::Enum("Json".into())),
             Box::new(Ty::Text),
         ));
+        roots.push(Ty::Result(Box::new(Ty::Text), Box::new(Ty::Text)));
     }
     if features.network {
         roots.push(Ty::Record("NetworkRequest".into()));
@@ -8965,6 +9009,9 @@ fn datatype_declarations(
     if features.json {
         out.push_str("(declare-fun ax_json_parse (String) Res_e_Json_s)\n");
         out.push_str("(declare-fun ax_json_encode (E_Json) String)\n");
+        out.push_str("(declare-fun ax_json_decimal (String) Res_e_Json_s)\n");
+        out.push_str("(declare-fun ax_json_decimal_text (E_Json) Res_s_s)\n");
+        out.push_str("(assert (forall ((s String)) (=> ((_ is err_e_Json_s) (ax_json_decimal s)) (> (str.len (ax_err_e_Json_s (ax_json_decimal s))) 0))))\n");
         out.push_str("(assert (forall ((j E_Json)) (= (ax_json_parse (ax_json_encode j)) (ok_e_Json_s j))))\n");
         out.push_str("(assert (forall ((s String)) (=> ((_ is err_e_Json_s) (ax_json_parse s)) (> (str.len (ax_err_e_Json_s (ax_json_parse s))) 0))))\n");
     }
