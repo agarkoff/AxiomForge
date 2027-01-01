@@ -680,6 +680,8 @@ impl DescTable {
         Ok(())
     }
     fn intern(&mut self, ty: &Ty, module: &Module) -> R<u32> {
+        let owned_ty = crate::imp::erase_view(ty);
+        let ty = &owned_ty;
         let key = format!("{ty:?}");
         if let Some(id) = self.by_key.get(&key) {
             return Ok(*id);
@@ -746,7 +748,7 @@ impl DescTable {
                 lo: String::new(),
                 hi: String::new(),
                 kind: 3,
-                a: self.intern(elem, module)?,
+                a: self.intern(elem.as_ref(), module)?,
                 b: 0,
                 fields: vec![],
                 field_names: vec![],
@@ -754,7 +756,7 @@ impl DescTable {
                 variant_names: vec![],
             },
             Ty::Record(name) => {
-                let rec = find_record_decl(module, name)
+                let rec = find_record_decl(module, name.as_str())
                     .ok_or_else(|| format!("codegen: unknown record {name}"))?;
                 let mut fields = vec![];
                 let mut field_names = vec![];
@@ -803,7 +805,7 @@ impl DescTable {
                 lo: String::new(),
                 hi: String::new(),
                 kind: 6,
-                a: self.intern(inner, module)?,
+                a: self.intern(inner.as_ref(), module)?,
                 b: 0,
                 fields: vec![],
                 field_names: vec![],
@@ -825,7 +827,7 @@ impl DescTable {
                 lo: String::new(),
                 hi: String::new(),
                 kind: 8,
-                a: self.intern(elem, module)?,
+                a: self.intern(elem.as_ref(), module)?,
                 b: 0,
                 fields: vec![],
                 field_names: vec![],
@@ -836,8 +838,8 @@ impl DescTable {
                 lo: String::new(),
                 hi: String::new(),
                 kind: 9,
-                a: self.intern(key, module)?,
-                b: self.intern(value, module)?,
+                a: self.intern(key.as_ref(), module)?,
+                b: self.intern(value.as_ref(), module)?,
                 fields: vec![],
                 field_names: vec![],
                 variants: vec![],
@@ -847,18 +849,19 @@ impl DescTable {
                 lo: String::new(),
                 hi: String::new(),
                 kind: 11,
-                a: self.intern(elem, module)?,
+                a: self.intern(elem.as_ref(), module)?,
                 b: 0,
                 fields: vec![],
                 field_names: vec![],
                 variants: vec![],
                 variant_names: vec![],
             },
+            Ty::View(_) => unreachable!(),
             Ty::Task(inner) | Ty::Channel(inner) => DescDef {
                 lo: String::new(),
                 hi: String::new(),
                 kind: 12,
-                a: self.intern(inner, module)?,
+                a: self.intern(inner.as_ref(), module)?,
                 b: 0,
                 fields: vec![],
                 field_names: vec![],
@@ -1265,6 +1268,12 @@ impl Cg<'_> {
             }
             return Err(format!("codegen: unknown type for variable {op}").into());
         }
+        if op == "move" {
+            if x.1.len() != 1 {
+                return Err("codegen: move expects one argument".into());
+            }
+            return self.expr_type(&x.1[0], types);
+        }
         if let Some(bfn) = op
             .strip_prefix('@')
             .and_then(crate::registry::builtin_fn_id)
@@ -1272,6 +1281,7 @@ impl Cg<'_> {
             use crate::registry::BuiltinFn as B;
             return match bfn {
                 B::Old => Err("codegen: old is not executable".into()),
+                B::ToOwned => self.expr_type(&x.1[0], types),
                 B::Length | B::TextIndexOf | B::MapSize | B::SetSize => Ok(Ty::Int(None, None)),
                 B::StartsWith | B::EndsWith | B::MapContains | B::SetContains => Ok(Ty::Bool),
                 B::Trim | B::IntToText | B::Join | B::JsonEncode => Ok(Ty::Text),
@@ -1518,6 +1528,12 @@ impl Cg<'_> {
                 .copied()
                 .ok_or_else(|| format!("codegen: unknown value {op}").into());
         }
+        if op == "move" {
+            if x.1.len() != 1 {
+                return Err("codegen: move expects one argument".into());
+            }
+            return self.emit(b, &x.1[0], vals, types);
+        }
         if let Some(bfn) = op
             .strip_prefix('@')
             .and_then(crate::registry::builtin_fn_id)
@@ -1525,6 +1541,16 @@ impl Cg<'_> {
             use crate::registry::BuiltinFn as B;
             return match bfn {
                 B::Old => Err("codegen: old is not executable".into()),
+                B::ToOwned => {
+                    if x.1.len() != 1 {
+                        return Err("codegen: to_owned expects one argument".into());
+                    }
+                    let ty = self.expr_type(&x.1[0], types)?;
+                    let desc = self.layout.desc_id(&ty)? as i64;
+                    let value = self.emit(b, &x.1[0], vals, types)?;
+                    let desc_val = b.ins().iconst(I64, desc);
+                    Ok(self.call_rt(b, self.rt.deep_copy, &[desc_val, value]))
+                }
                 B::Length => {
                     if x.1.len() != 1 {
                         return Err("codegen: length expects one argument".into());
@@ -2387,7 +2413,7 @@ fn define_function(
         let mut types = Map::new();
         for ((name, ty), value) in f.args.iter().zip(params) {
             vals.insert(name.clone(), value);
-            types.insert(name.clone(), ty.clone());
+            types.insert(name.clone(), crate::imp::erase_view(ty));
         }
         let body = f.body.as_ref().ok_or("codegen: missing verified body")?;
         let value = {
@@ -2458,7 +2484,7 @@ fn define_entry(
         for (i, (name, ty)) in f.args.iter().enumerate() {
             let value = b.ins().load(I64, mem, args_ptr, (i * 8) as i32);
             vals.insert(name.clone(), value);
-            types.insert(name.clone(), ty.clone());
+            types.insert(name.clone(), crate::imp::erase_view(ty));
         }
         let mut domain_ok = b.ins().iconst(I64, 1);
         {
@@ -2643,7 +2669,7 @@ fn emit_proc_stmts(
                 let var = b.declare_var(I64);
                 b.def_var(var, value);
                 vars.insert(name.clone(), var);
-                types.insert(name.clone(), ty.clone());
+                types.insert(name.clone(), crate::imp::erase_view(ty));
             }
             Stmt::Assign { name, value } => {
                 let vals = snapshot(b, vars);
@@ -3077,7 +3103,7 @@ fn emit_proc_stmts(
                         let var = b.declare_var(I64);
                         b.def_var(var, result);
                         vars.insert(name.clone(), var);
-                        types.insert(name.clone(), ty.clone());
+                        types.insert(name.clone(), crate::imp::erase_view(ty));
                     }
                     CallMode::Assign { name } => {
                         let var = *vars
@@ -3145,7 +3171,7 @@ fn define_proc_function(
             let var = b.declare_var(I64);
             b.def_var(var, value);
             vars.insert(name.clone(), var);
-            types.insert(name.clone(), ty.clone());
+            types.insert(name.clone(), crate::imp::erase_view(ty));
         }
         let ret_desc = p.out.as_ref().map(|ty| layout.desc_id(ty)).transpose()?;
         let terminated = {
@@ -3238,6 +3264,7 @@ fn define_proc_thunk(
 
 fn param_kind(ty: &Ty) -> u8 {
     match ty {
+        Ty::View(inner) => param_kind(inner),
         Ty::Bool => 1,
         Ty::Int(..) => 0,
         Ty::Text => 4,
@@ -3260,6 +3287,7 @@ fn param_kind(ty: &Ty) -> u8 {
 fn result_kind(ty: Option<&Ty>) -> u8 {
     match ty {
         None => 2,
+        Some(Ty::View(inner)) => result_kind(Some(inner)),
         Some(Ty::Bool) => 1,
         Some(Ty::Int(..)) => 0,
         Some(Ty::Text) => 4,
@@ -3316,7 +3344,7 @@ fn define_proc_entry(
         for (i, (name, ty)) in p.args.iter().enumerate() {
             let value = b.ins().load(I64, mem, args_ptr, (i * 8) as i32);
             vals.insert(name.clone(), value);
-            types.insert(name.clone(), ty.clone());
+            types.insert(name.clone(), crate::imp::erase_view(ty));
         }
         let mut domain_ok = b.ins().iconst(I64, 1);
         {
@@ -3421,7 +3449,7 @@ fn define_service_entry(
         let mut types = Map::new();
         for (i, (name, ty)) in args.iter().enumerate() {
             vals.insert(name.clone(), params[i]);
-            types.insert(name.clone(), ty.clone());
+            types.insert(name.clone(), crate::imp::erase_view(ty));
         }
         let out_ptr = params[2];
         let mut domain_ok = b.ins().iconst(I64, 1);
@@ -3734,7 +3762,7 @@ fn emit_object(
             .declare_function(&name, Linkage::Local, &sig)
             .map_err(|e| format!("codegen: {e}"))?;
         func_ids.insert(f.name.clone(), id);
-        func_types.insert(f.name.clone(), f.out.clone());
+        func_types.insert(f.name.clone(), crate::imp::erase_view(&f.out));
     }
     for (i, p) in module_src.procs.iter().enumerate() {
         if p.external {

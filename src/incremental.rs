@@ -54,6 +54,7 @@ fn visit_type(ty: &Ty, known: &BTreeSet<String>, out: &mut BTreeSet<String>) {
         }
         Ty::Set(inner) => visit_type(inner, known, out),
         Ty::Task(inner) | Ty::Channel(inner) => visit_type(inner, known, out),
+        Ty::View(inner) => visit_type(inner, known, out),
         Ty::Record(name) | Ty::Enum(name) => {
             if known.contains(name) {
                 out.insert(name.clone());

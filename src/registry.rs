@@ -97,6 +97,7 @@ pub(super) enum BuiltinFn {
     SetSize,
     JsonParse,
     JsonEncode,
+    ToOwned,
     TextToBytes,
     BytesToText,
     BytesToHex,
@@ -609,6 +610,15 @@ pub(super) const BUILTINS: &[Builtin] = &[
         "Число элементов множества.",
         "",
         "6a.2",
+    ),
+    func(
+        BuiltinFn::ToOwned,
+        "to_owned",
+        "to_owned(value: view T | T) -> T",
+        &[],
+        "Возвращает собственное глубокое значение для заимствованного вида view T или значения T.",
+        "Снимает заимствование и копирует значение в текущую арену.",
+        "6c",
     ),
     func(
         BuiltinFn::JsonParse,
@@ -1964,6 +1974,7 @@ pub(super) fn format_ty(ty: &Ty) -> String {
         Ty::Set(inner) => format!("Set<{}>", format_ty(inner)),
         Ty::Task(inner) => format!("Task<{}>", format_ty(inner)),
         Ty::Channel(inner) => format!("Channel<{}>", format_ty(inner)),
+        Ty::View(inner) => format!("view {}", format_ty(inner)),
     }
 }
 

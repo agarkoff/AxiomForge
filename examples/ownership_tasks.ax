@@ -1,0 +1,39 @@
+// Stage 6c: borrowed views (view T), explicit ownership transfer (move) and
+// the deterministic cooperative task scheduler.
+
+fn longest(x: view Text, y: view Text) -> view Text
+    require true
+    ensure true
+    body if length(x) >= length(y) then x else y
+
+proc worker(tag: Text, rounds: Integer)
+    effects task, console
+    require rounds >= 0
+    ensure true
+{
+    var i: Integer := 0;
+    while i < rounds
+        invariant 0 <= i and i <= rounds
+        decreases rounds - i
+    {
+        call println(tag);
+        call task_yield();
+        i := i + 1;
+    }
+}
+
+entry proc main() -> Integer
+    effects task, console
+    ensure true
+{
+    let name_a: Text = "alpha";
+    let name_b: Text = "beta";
+    let winner: view Text = longest(name_a, name_b);
+    call println(to_owned(winner));
+    let a: Integer = spawn worker("worker-a", 2);
+    let b: Integer = spawn worker("worker-b", 1);
+    call task_join(a);
+    call task_join(b);
+    call println("done");
+    return 0;
+}

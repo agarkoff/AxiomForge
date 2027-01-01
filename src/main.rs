@@ -35,6 +35,7 @@ enum Ty {
     Set(Box<Ty>),
     Task(Box<Ty>),
     Channel(Box<Ty>),
+    View(Box<Ty>),
 }
 impl Ty {
     fn boolean(&self) -> bool {
@@ -414,7 +415,7 @@ fn map_key_supported(ty: &Ty) -> bool {
         Ty::Result(ok, err) => map_key_supported(ok) && map_key_supported(err),
         Ty::Map(key, value) => map_key_supported(key) && map_key_supported(value),
         Ty::Set(inner) => map_key_supported(inner),
-        Ty::Task(_) | Ty::Channel(_) => false,
+        Ty::Task(_) | Ty::Channel(_) | Ty::View(_) => false,
     }
 }
 
@@ -560,6 +561,13 @@ impl Parser {
             return Ok(Ty::Record(format!("{s}.{name}")));
         }
         match s.as_str() {
+            "view" => {
+                let inner = self.ty()?;
+                if matches!(inner, Ty::View(_)) {
+                    return Err("nested view types are not supported".into());
+                }
+                Ok(Ty::View(Box::new(inner)))
+            }
             "Bool" => Ok(Ty::Bool),
             "Integer" if self.take("[") => {
                 let l = if self.peek() == ".." {
@@ -900,6 +908,10 @@ impl Parser {
             }
             "if" => self.parse_if_expr(),
             "forall" | "exists" => self.parse_quantifier(s),
+            "move" => {
+                let name = self.name()?;
+                Ok(e("move", vec![leaf(&name)]))
+            }
             "match" => self.parse_match_expr(),
             "None" => Ok(e("option_none", vec![])),
             "Some" | "Ok" | "Err" if self.take("(") => self.parse_builtin_constructor(s),
@@ -1999,7 +2011,7 @@ fn is_item_start(token: &str) -> bool {
     )
 }
 fn is_reserved_keyword(s: &str) -> bool {
-    "fn proc type entry extern Array Integer Bool Text String Bytes Slice Option Result Set Task Channel true false if then else not and or in result require requires ensure ensures var let while invariant decreases assert return reads modifies effects forall exists old length call break continue record enum match import as const test provide concurrent spawn"
+    "fn proc type entry extern Array Integer Bool Text String Bytes Slice Option Result Set Task Channel true false if then else not and or in result require requires ensure ensures var let while invariant decreases assert return reads modifies effects forall exists old length call break continue record enum match import as const test provide concurrent spawn view move"
         .split_whitespace()
         .any(|w| w == s)
 }
@@ -2024,6 +2036,7 @@ fn encode_ty(ty: &Ty) -> String {
         Ty::Set(inner) => format!("Set({})", encode_ty(inner)),
         Ty::Task(inner) => format!("Task({})", encode_ty(inner)),
         Ty::Channel(inner) => format!("Channel({})", encode_ty(inner)),
+        Ty::View(inner) => format!("View({})", encode_ty(inner)),
     }
 }
 fn decode_ty(text: &str) -> R<Ty> {
@@ -2036,6 +2049,15 @@ fn decode_ty(text: &str) -> R<Ty> {
         if rest.starts_with("Text") {
             *pos += 4;
             return Ok(Ty::Text);
+        }
+        if rest.starts_with("View(") {
+            *pos += 5;
+            let inner = parse(input, pos)?;
+            if !input[*pos..].starts_with(')') {
+                return Err("malformed encoded type".into());
+            }
+            *pos += 1;
+            return Ok(Ty::View(Box::new(inner)));
         }
         if rest.starts_with("Bytes") {
             *pos += 5;
@@ -2490,6 +2512,7 @@ fn parse_module_all(src: &str) -> (Module, Vec<Diagnostic>) {
 }
 mod codegen;
 mod imp;
+mod ownership;
 mod testing;
 mod worker;
 

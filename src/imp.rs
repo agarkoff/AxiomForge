@@ -39,7 +39,7 @@ fn classify_obligation(label: &str) -> OblKind {
     }
 }
 
-fn locate_type(mut d: Diagnostic, loc: &Loc, symbol: &str) -> Diagnostic {
+pub(super) fn locate_type(mut d: Diagnostic, loc: &Loc, symbol: &str) -> Diagnostic {
     if matches!(d.kind, Kind::InvalidInput) {
         d.set_kind(Kind::Type);
     }
@@ -95,6 +95,28 @@ fn locate_verify(mut d: Diagnostic, loc: &Loc, symbol: &str) -> Diagnostic {
     d
 }
 
+pub(crate) fn erase_view(ty: &Ty) -> Ty {
+    match ty {
+        Ty::View(inner) => erase_view(inner),
+        Ty::Array(inner) => Ty::Array(Box::new(erase_view(inner))),
+        Ty::Slice(inner) => Ty::Slice(Box::new(erase_view(inner))),
+        Ty::Option(inner) => Ty::Option(Box::new(erase_view(inner))),
+        Ty::List(inner) => Ty::List(Box::new(erase_view(inner))),
+        Ty::Result(ok, err) => Ty::Result(Box::new(erase_view(ok)), Box::new(erase_view(err))),
+        Ty::Map(key, value) => Ty::Map(Box::new(erase_view(key)), Box::new(erase_view(value))),
+        Ty::Set(inner) => Ty::Set(Box::new(erase_view(inner))),
+        Ty::Task(inner) => Ty::Task(Box::new(erase_view(inner))),
+        Ty::Channel(inner) => Ty::Channel(Box::new(erase_view(inner))),
+        other => other.clone(),
+    }
+}
+fn unwrap_view(ty: Ty) -> Ty {
+    match ty {
+        Ty::View(inner) => *inner,
+        other => other,
+    }
+}
+
 fn kind_compatible(actual: &Ty, expected: &Ty) -> bool {
     match (actual, expected) {
         (Ty::Bool, Ty::Bool) => true,
@@ -109,6 +131,9 @@ fn kind_compatible(actual: &Ty, expected: &Ty) -> bool {
         (Ty::Result(a, b), Ty::Result(c, d)) => kind_compatible(a, c) && kind_compatible(b, d),
         (Ty::List(a), Ty::List(b)) => kind_compatible(a, b),
         (Ty::Map(ak, av), Ty::Map(bk, bv)) => kind_compatible(ak, bk) && kind_compatible(av, bv),
+        (Ty::View(a), Ty::View(b)) => kind_compatible(a, b),
+        (a, Ty::View(b)) => !matches!(a, Ty::View(_)) && kind_compatible(a, b),
+        (Ty::View(_), _) => false,
         (Ty::Set(a), Ty::Set(b)) => kind_compatible(a, b),
         (Ty::Task(a), Ty::Task(b)) => kind_compatible(a, b),
         (Ty::Channel(a), Ty::Channel(b)) => kind_compatible(a, b),
@@ -136,6 +161,9 @@ fn join_types(a: &Ty, b: &Ty) -> Option<Ty> {
             Box::new(join_types(ak, bk)?),
             Box::new(join_types(av, bv)?),
         )),
+        (Ty::View(x), Ty::View(y)) => join_types(x, y).map(|t| Ty::View(Box::new(t))),
+        (Ty::View(x), y) => join_types(x, y),
+        (x, Ty::View(y)) => join_types(x, y),
         (Ty::Set(a), Ty::Set(b)) => join_types(a, b).map(|t| Ty::Set(Box::new(t))),
         (Ty::Task(a), Ty::Task(b)) => join_types(a, b).map(|t| Ty::Task(Box::new(t))),
         (Ty::Channel(a), Ty::Channel(b)) => join_types(a, b).map(|t| Ty::Channel(Box::new(t))),
@@ -196,6 +224,28 @@ fn value_equality_supported(ty: &Ty, ctx: &TypeCtx) -> bool {
         }
         Ty::Set(inner) => value_equality_supported(inner, ctx),
         Ty::Task(_) | Ty::Channel(_) => false,
+        Ty::View(inner) => value_equality_supported(inner, ctx),
+    }
+}
+
+fn contains_view(ty: &Ty) -> bool {
+    match ty {
+        Ty::View(_) => true,
+        Ty::Array(inner) | Ty::Slice(inner) | Ty::Option(inner) | Ty::List(inner)
+        | Ty::Set(inner) | Ty::Task(inner) | Ty::Channel(inner) => contains_view(inner),
+        Ty::Result(ok, err) => contains_view(ok) || contains_view(err),
+        Ty::Map(key, value) => contains_view(key) || contains_view(value),
+        _ => false,
+    }
+}
+fn nested_view_inside(ty: &Ty) -> bool {
+    match ty {
+        Ty::View(inner) => contains_view(inner),
+        Ty::Array(inner) | Ty::Slice(inner) | Ty::Option(inner) | Ty::List(inner)
+        | Ty::Set(inner) | Ty::Task(inner) | Ty::Channel(inner) => nested_view_inside(inner),
+        Ty::Result(ok, err) => nested_view_inside(ok) || nested_view_inside(err),
+        Ty::Map(key, value) => nested_view_inside(key) || nested_view_inside(value),
+        _ => false,
     }
 }
 
@@ -309,7 +359,31 @@ fn check_expr(
     let check_arg = |i: usize, exp: Option<&Ty>| -> R<Ty> {
         check_expr(&x.1[i], env, ctx, bound, allow_old, allow_unbounded, exp)
     };
-    let arg = |i: usize| -> R<Ty> { check_arg(i, None) };
+    let arg = |i: usize| -> R<Ty> { check_arg(i, None).map(unwrap_view) };
+    if op == "move" {
+        if x.1.len() != 1 || !x.1[0].1.is_empty() || x.1[0].0.starts_with('@') {
+            return Err("move expects a variable name".into());
+        }
+        let name = &x.1[0].0;
+        let ty = env.get(name).cloned().ok_or_else(|| format!("move expects a local variable, unknown {name}"))?;
+        if matches!(ty, Ty::View(_)) {
+            return Err(format!("cannot move view {name}; use to_owned({name})").into());
+        }
+        if matches!(ty, Ty::Bool | Ty::Int(..)) {
+            return Err(format!("{name} is Copy; move applies to owned heap values").into());
+        }
+        if matches!(ty, Ty::Array(_)) {
+            return Err(format!("cannot move borrowed array parameter {name}").into());
+        }
+        return Ok(ty);
+    }
+    if op.strip_prefix('@').and_then(registry::builtin_fn_id) == Some(registry::BuiltinFn::ToOwned) {
+        if x.1.len() != 1 {
+            return Err("to_owned expects one argument".into());
+        }
+        let actual = check_arg(0, None)?;
+        return Ok(unwrap_view(actual));
+    }
     let bfn = op.strip_prefix('@').and_then(registry::builtin_fn_id);
     match op {
         "neg" => {
@@ -1900,7 +1974,7 @@ fn check_stmts(
                     for (arg, pty) in args.iter().zip(&arg_types) {
                         let actual =
                             check_expr(arg, &env, ctx, &Map::new(), false, false, Some(pty))?;
-                        if !kind_compatible(&actual, pty) || actual.array() {
+                        if !kind_compatible(&actual, pty) || (actual.array() && !matches!(pty, Ty::View(_))) {
                             return Err(format!("type error in call to {proc}").into());
                         }
                         collect_array_names(arg, &env, used_arrays);
@@ -1990,7 +2064,7 @@ fn check_stmts(
                     } else {
                         let actual =
                             check_expr(arg, &env, ctx, &Map::new(), false, false, Some(pty))?;
-                        if !kind_compatible(&actual, pty) || actual.array() {
+                        if !kind_compatible(&actual, pty) || (actual.array() && !matches!(pty, Ty::View(_))) {
                             return Err(format!("type error in call to {proc}").into());
                         }
                         collect_array_names(arg, &env, used_arrays);
@@ -2069,7 +2143,7 @@ fn check_stmts(
                         .into());
                     }
                     let actual = check_expr(arg, &env, ctx, &Map::new(), false, false, Some(pty))?;
-                    if !kind_compatible(&actual, pty) || actual.array() {
+                    if !kind_compatible(&actual, pty) || (actual.array() && !matches!(pty, Ty::View(_))) {
                         return Err(format!("type error in spawn argument {formal}").into());
                     }
                     collect_array_names(arg, &env, used_arrays);
@@ -2370,6 +2444,63 @@ fn typecheck_module_collect(
     let records: Map<String, RecordDecl> = all_records_map(module);
     let enums: Map<String, EnumDecl> = builtin_enums_map(module);
     let mut errors: Vec<Diagnostic> = Vec::new();
+    for rec in &module.records {
+        for (field, ty) in &rec.fields {
+            if contains_view(ty) {
+                errors.push(locate_type(Diagnostic::new(Kind::Type, format!("{}: field {field} cannot have view type (views are only allowed as parameters, results and locals)", rec.name)), &rec.loc, &rec.name));
+            }
+        }
+    }
+    for decl in &module.enums {
+        for (variant, payload) in &decl.variants {
+            for ty in payload {
+                if contains_view(ty) {
+                    errors.push(locate_type(Diagnostic::new(Kind::Type, format!("{}: variant {variant} cannot carry a view type", decl.name)), &decl.loc, &decl.name));
+                }
+            }
+        }
+    }
+    for (name, ty) in &module.aliases {
+        if contains_view(ty) {
+            errors.push(Diagnostic::new(Kind::Type, format!("type alias {name} cannot be a view type")));
+        }
+    }
+    for c in &module.consts {
+        if contains_view(&c.ty) {
+            errors.push(Diagnostic::new(Kind::Type, format!("const {} cannot have view type", c.name)));
+        }
+    }
+    for f in &module.funs {
+        for (_, ty) in &f.args {
+            if nested_view_inside(ty) {
+                errors.push(locate_type(Diagnostic::new(Kind::Type, format!("{}: nested view types are not supported (only top-level view T)", f.name)), &f.loc, &f.name));
+            }
+        }
+        if nested_view_inside(&f.out) {
+            errors.push(locate_type(Diagnostic::new(Kind::Type, format!("{}: nested view types are not supported (only top-level view T)", f.name)), &f.loc, &f.name));
+        }
+    }
+    for p in &module.procs {
+        for (_, ty) in &p.args {
+            if nested_view_inside(ty) {
+                errors.push(locate_type(Diagnostic::new(Kind::Type, format!("{}: nested view types are not supported (only top-level view T)", p.name)), &p.loc, &p.name));
+            }
+            if p.external && matches!(ty, Ty::View(_)) {
+                errors.push(locate_type(Diagnostic::new(Kind::Type, format!("{}: extern proc cannot use view types", p.name)), &p.loc, &p.name));
+            }
+        }
+        if let Some(ty) = &p.out {
+            if nested_view_inside(ty) {
+                errors.push(locate_type(Diagnostic::new(Kind::Type, format!("{}: nested view types are not supported (only top-level view T)", p.name)), &p.loc, &p.name));
+            }
+            if p.external && matches!(ty, Ty::View(_)) {
+                errors.push(locate_type(Diagnostic::new(Kind::Type, format!("{}: extern proc cannot return a view", p.name)), &p.loc, &p.name));
+            }
+        }
+    }
+    if !errors.is_empty() {
+        return (errors, BTreeSet::new());
+    }
     macro_rules! record {
         ($result:expr, $loc:expr, $symbol:expr) => {{
             let result: R<()> = $result;
@@ -2864,6 +2995,7 @@ fn typecheck_module_collect(
         &Loc::default(),
         ""
     );
+    errors.extend(crate::ownership::check_module(module));
     (errors, ctx.compared.into_inner())
 }
 
@@ -2910,6 +3042,7 @@ fn service_ty_supported(
     seen: &mut BTreeSet<String>,
 ) -> bool {
     match ty {
+        Ty::View(inner) => value_equality_supported(inner, &TypeCtx { funs: &Map::new(), records, enums, compared: RefCell::new(BTreeSet::new()) }),
         Ty::Bool | Ty::Int(..) | Ty::Text | Ty::Bytes => true,
         Ty::Array(_) | Ty::Slice(_) => false,
         Ty::Record(name) => {
@@ -3127,6 +3260,7 @@ fn domain_smt(ty: &Ty, term: &str) -> String {
 
 fn ty_key(ty: &Ty) -> String {
     match ty {
+        Ty::View(inner) => ty_key(inner),
         Ty::Bool => "b".into(),
         Ty::Int(..) => "i".into(),
         Ty::Text => "s".into(),
@@ -3193,6 +3327,7 @@ fn arr_key(elem: &Ty) -> String {
 
 fn sort_of(ty: &Ty) -> R<String> {
     match ty {
+        Ty::View(inner) => sort_of(inner),
         Ty::Bool => Ok("Bool".into()),
         Ty::Int(..) => Ok("Int".into()),
         Ty::Text => Ok("String".into()),
@@ -3375,6 +3510,9 @@ fn mark_cmp_needed(
     if matches!(ty, Ty::Bool | Ty::Int(..) | Ty::Text | Ty::Task(_) | Ty::Channel(_)) {
         return Ok(());
     }
+    if let Ty::View(inner) = ty {
+        return mark_cmp_needed(inner, records, enums, needed);
+    }
     if !needed.insert(ty_key(ty)) {
         return Ok(());
     }
@@ -3405,6 +3543,7 @@ fn mark_cmp_needed(
         Ty::List(elem) => mark_cmp_needed(elem, records, enums, needed)?,
         Ty::Map(_, _) | Ty::Set(_) | Ty::Array(_) | Ty::Slice(_) | Ty::Bytes => {}
         Ty::Task(_) | Ty::Channel(_) => {}
+        Ty::View(_) => {}
         Ty::Bool | Ty::Int(..) | Ty::Text => {}
     }
     Ok(())
@@ -3750,6 +3889,7 @@ impl Vc<'_> {
 
     fn domain(&mut self, ty: &Ty, term: &str) -> R<String> {
         match ty {
+            Ty::View(inner) => self.domain(inner, term),
             Ty::Bool | Ty::Text | Ty::Bytes => Ok("true".into()),
             Ty::Int(..) => Ok(domain_smt(ty, term)),
             Ty::Array(elem) | Ty::Slice(elem) => {
@@ -3872,6 +4012,17 @@ impl Vc<'_> {
         bound: &Map<String, SVal>,
         result: Option<&SVal>,
     ) -> R<Ty> {
+        self.infer_ty_raw(x, state, bound, result)
+            .map(|ty| erase_view(&ty))
+    }
+
+    fn infer_ty_raw(
+        &self,
+        x: &E,
+        state: &State,
+        bound: &Map<String, SVal>,
+        result: Option<&SVal>,
+    ) -> R<Ty> {
         budget::tick()?;
         let (op, _) = split_node_id(x.0.as_str());
         if op == "text_lit" {
@@ -3911,6 +4062,16 @@ impl Vc<'_> {
         if let Some(bfn) = op.strip_prefix('@').and_then(registry::builtin_fn_id) {
             use registry::BuiltinFn as B;
             return match bfn {
+                B::ToOwned => {
+                    if x.1.len() != 1 {
+                        return Err("to_owned expects one argument".into());
+                    }
+                    let t = self.infer_ty(&x.1[0], state, bound, result)?;
+                    Ok(match t {
+                        Ty::View(inner) => *inner,
+                        other => other,
+                    })
+                }
                 B::Old => {
                     if x.1.len() == 1 {
                         self.infer_ty(&x.1[0], state, bound, result)
@@ -4154,6 +4315,24 @@ impl Vc<'_> {
     ) -> R<(String, String)> {
         budget::tick()?;
         let (op, node_id) = split_node_id(x.0.as_str());
+        if op == "move" {
+            if x.1.len() != 1 {
+                return Err("move expects one argument".into());
+            }
+            return self.encode_typed(&x.1[0], state, old, bound, result, expected);
+        }
+        if op.strip_prefix('@').and_then(registry::builtin_fn_id)
+            == Some(registry::BuiltinFn::ToOwned)
+        {
+            if x.1.len() != 1 {
+                return Err("to_owned expects one argument".into());
+            }
+            let inner_expected = expected.map(|t| match t {
+                Ty::View(inner) => inner.as_ref(),
+                other => other,
+            });
+            return self.encode_typed(&x.1[0], state, old, bound, result, inner_expected);
+        }
         if op == "text_lit" {
             if x.1.len() != 1 || !x.1[0].1.is_empty() {
                 return Err("malformed text literal".into());
@@ -5677,7 +5856,8 @@ fn make_initial_state(vc: &mut Vc, args: &[(String, Ty)]) -> R<(State, Vec<Strin
     let mut state = State::default();
     let mut assumptions = vec![];
     for (name, ty) in args {
-        match ty {
+        let erased = erase_view(ty);
+        match &erased {
             Ty::Bool
             | Ty::Int(..)
             | Ty::Text
@@ -5691,7 +5871,8 @@ fn make_initial_state(vc: &mut Vc, args: &[(String, Ty)]) -> R<(State, Vec<Strin
             | Ty::Map(..)
             | Ty::Set(_)
             | Ty::Task(_)
-            | Ty::Channel(_) => {
+            | Ty::Channel(_)
+            | Ty::View(_) => {
                 let sort = sort_of(ty)?;
                 let sym = vc.smt.fresh_const(&format!("s_{name}"), &sort);
                 if matches!(ty, Ty::Bool | Ty::Int(..)) {
@@ -7563,6 +7744,7 @@ fn collect_all_types(
     out.push(ty.clone());
     match ty {
         Ty::Bool | Ty::Int(..) | Ty::Text | Ty::Bytes => {}
+        Ty::View(inner) => collect_all_types(inner, records, enums, seen, out)?,
         Ty::Array(elem) | Ty::Slice(elem) | Ty::Option(elem) | Ty::List(elem) => {
             collect_all_types(elem, records, enums, seen, out)?;
         }
@@ -8012,6 +8194,7 @@ fn emit_datatype(
 ) -> R<()> {
     match ty {
         Ty::Bool | Ty::Int(..) | Ty::Text | Ty::Bytes | Ty::Task(_) | Ty::Channel(_) => Ok(()),
+        Ty::View(inner) => emit_datatype(inner, records, enums, emitted, out),
         Ty::Record(name) => {
             let key = format!("R_{name}");
             if !emitted.insert(key) {

@@ -1318,10 +1318,10 @@ impl Eval {
     fn eval_builtin_fn(&mut self, id: registry::BuiltinFn, args: Vec<Val>) -> Result<Val, Fault> {
         use registry::BuiltinFn as B;
         match id {
-            B::Old => Ok(args
+            B::Old | B::ToOwned => Ok(args
                 .into_iter()
                 .next()
-                .ok_or_else(|| Fault::Internal("old expects one argument".into()))?),
+                .ok_or_else(|| Fault::Internal("old/to_owned expects one argument".into()))?),
             B::Length => match args.first() {
                 Some(Val::Text(text)) => Ok(Val::Int(N::from(text.chars().count()))),
                 Some(Val::Bytes(data)) => Ok(Val::Int(N::from(data.len()))),
@@ -2816,6 +2816,7 @@ fn decode_json_typed(
         _ => None,
     };
     match ty {
+        Ty::View(inner) => decode_json_typed(value, inner, records),
         Ty::Bool => match json {
             Some(("Bool", [Val::Bool(b)])) => Ok(Val::Bool(*b)),
             _ => Ok(Val::Bool(value.as_bool()?)),
@@ -3193,6 +3194,7 @@ impl InputGen {
     }
     fn gen_value(&mut self, ty: &Ty, eval: &mut Eval, module: &Module) -> Result<Val, Fault> {
         match ty {
+            Ty::View(inner) => self.gen_value(inner, eval, module),
             Ty::Bool => Ok(Val::Bool(self.next_bool())),
             Ty::Int(lo, hi) => {
                 let bits = self.next_u64();
@@ -3403,6 +3405,7 @@ fn json_to_typed_input(
     records: Option<&Map<String, RecordDecl>>,
 ) -> Result<Val, String> {
     match ty {
+        Ty::View(inner) => json_to_typed_input(inner, json, records),
         Ty::Int(lo, hi) => {
             let text = match json {
                 Json::String(s) => s.clone(),
@@ -4159,6 +4162,7 @@ fn default_value_for(ty: &Ty, eval: &Eval) -> Val {
 
 fn default_value(ty: &Ty) -> Val {
     match ty {
+        Ty::View(inner) => default_value(inner),
         Ty::Bool => Val::Bool(false),
         Ty::Int(lo, _) => Val::Int(lo.clone().unwrap_or_else(|| N::from(0))),
         Ty::Text => Val::Text(String::new()),
@@ -5961,6 +5965,7 @@ fn boundary_input(f: &Fun, module: &Module) -> Option<Vec<Val>> {
 
 fn boundary_value(ty: &Ty, eval: &mut Eval) -> Option<Val> {
     match ty {
+        Ty::View(inner) => boundary_value(inner, eval),
         Ty::Bool => Some(Val::Bool(false)),
         Ty::Int(lo, hi) => {
             if let Some(l) = lo {
