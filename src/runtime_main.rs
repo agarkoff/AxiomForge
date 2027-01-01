@@ -2467,6 +2467,157 @@ pub extern "C" fn axiom_deep_eq(desc_id: u64, a: u64, b: u64) -> u64 {
     bool_value(deep_eq(desc_id as u32, a, b))
 }
 
+fn deep_cmp(desc_id: u32, a: u64, b: u64) -> i64 {
+    fn sign(ordering: Ordering) -> i64 {
+        match ordering {
+            Ordering::Less => -1,
+            Ordering::Equal => 0,
+            Ordering::Greater => 1,
+        }
+    }
+    let d = desc_of(desc_id);
+    match d.kind {
+        0 => sign((a != 0).cmp(&(b != 0))),
+        1 => sign(compare(a, b)),
+        2 => sign(text_ref(a).cmp(text_ref(b))),
+        3 | 8 => {
+            let left = array_ref(a);
+            let right = array_ref(b);
+            let common = left.len.min(right.len) as usize;
+            for i in 0..common {
+                let x = unsafe { *left.data.add(i) };
+                let y = unsafe { *right.data.add(i) };
+                let c = deep_cmp(d.a, x, y);
+                if c != 0 {
+                    return c;
+                }
+            }
+            sign(left.len.cmp(&right.len))
+        }
+        10 => sign(bytes_ref(a).cmp(bytes_ref(b))),
+        4 => {
+            if a == 0 || b == 0 {
+                fault("invalid record value");
+            }
+            let left = a as *const u64;
+            let right = b as *const u64;
+            for (i, &field) in d.fields.iter().enumerate() {
+                let x = unsafe { *left.add(i) };
+                let y = unsafe { *right.add(i) };
+                let c = deep_cmp(field, x, y);
+                if c != 0 {
+                    return c;
+                }
+            }
+            0
+        }
+        5 => {
+            if a == 0 || b == 0 {
+                fault("invalid enum value");
+            }
+            let left = a as *const u64;
+            let right = b as *const u64;
+            let left_tag = unsafe { *left };
+            let right_tag = unsafe { *right };
+            if left_tag != right_tag {
+                return if left_tag < right_tag { -1 } else { 1 };
+            }
+            let payload = d
+                .variants
+                .get(left_tag as usize)
+                .copied()
+                .unwrap_or_else(|| fault("invalid enum tag"));
+            for (i, &payload_desc) in payload.iter().enumerate() {
+                let x = unsafe { *left.add(1 + i) };
+                let y = unsafe { *right.add(1 + i) };
+                let c = deep_cmp(payload_desc, x, y);
+                if c != 0 {
+                    return c;
+                }
+            }
+            0
+        }
+        6 => {
+            if a == 0 || b == 0 {
+                fault("invalid option value");
+            }
+            let left = a as *const u64;
+            let right = b as *const u64;
+            let left_tag = unsafe { *left };
+            let right_tag = unsafe { *right };
+            if left_tag != right_tag {
+                return if left_tag < right_tag { -1 } else { 1 };
+            }
+            if left_tag == 1 {
+                let x = unsafe { *left.add(1) };
+                let y = unsafe { *right.add(1) };
+                deep_cmp(d.a, x, y)
+            } else {
+                0
+            }
+        }
+        7 => {
+            if a == 0 || b == 0 {
+                fault("invalid result value");
+            }
+            let left = a as *const u64;
+            let right = b as *const u64;
+            let left_tag = unsafe { *left };
+            let right_tag = unsafe { *right };
+            if left_tag != right_tag {
+                return if left_tag < right_tag { -1 } else { 1 };
+            }
+            let payload_desc = if left_tag == 0 { d.a } else { d.b };
+            let x = unsafe { *left.add(1) };
+            let y = unsafe { *right.add(1) };
+            deep_cmp(payload_desc, x, y)
+        }
+        9 => {
+            let left = array_ref(a);
+            let right = array_ref(b);
+            if left.len % 2 != 0 || right.len % 2 != 0 {
+                fault("corrupt map value");
+            }
+            let entries_of = |arr: &AxiomArray| {
+                let mut entries = Vec::with_capacity((arr.len / 2) as usize);
+                for pair in (0..arr.len as usize).step_by(2) {
+                    let key = unsafe { *arr.data.add(pair) };
+                    let value = unsafe { *arr.data.add(pair + 1) };
+                    entries.push((key, value));
+                }
+                entries.sort_by(|x, y| {
+                    let c = deep_cmp(d.a, x.0, y.0);
+                    if c != 0 {
+                        return c.cmp(&0);
+                    }
+                    deep_cmp(d.b, x.1, y.1).cmp(&0)
+                });
+                entries
+            };
+            let left_entries = entries_of(left);
+            let right_entries = entries_of(right);
+            let common = left_entries.len().min(right_entries.len());
+            for i in 0..common {
+                let key_cmp = deep_cmp(d.a, left_entries[i].0, right_entries[i].0);
+                if key_cmp != 0 {
+                    return key_cmp;
+                }
+                let value_cmp = deep_cmp(d.b, left_entries[i].1, right_entries[i].1);
+                if value_cmp != 0 {
+                    return value_cmp;
+                }
+            }
+            sign(left_entries.len().cmp(&right_entries.len()))
+        }
+        _ => fault("invalid type descriptor kind"),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_deep_cmp(desc_id: u64, a: u64, b: u64) -> i64 {
+    deep_cmp(desc_id as u32, a, b)
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn axiom_array_relocate(ptr: u64, elem_desc: u64) -> u64 {
     let arr = array_ref(ptr);

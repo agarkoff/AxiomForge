@@ -92,6 +92,7 @@ struct Runtime {
     loop_exit_commit: FuncId,
     deep_copy: FuncId,
     deep_eq: FuncId,
+    deep_cmp: FuncId,
     array_relocate: FuncId,
     return_escape: FuncId,
     ext_call: FuncId,
@@ -236,6 +237,7 @@ fn declare_runtime(module: &mut ObjectModule) -> R<Runtime> {
         "axiom_bytes_slice",
         "axiom_bytes_slice_unchecked",
         "axiom_http_header_put",
+        "axiom_deep_cmp",
     ];
     let quad = ["axiom_map_put", "axiom_scheduler_schedule"];
     let zeroarg = [
@@ -386,6 +388,7 @@ fn declare_runtime(module: &mut ObjectModule) -> R<Runtime> {
         loop_exit_commit: ids["axiom_loop_exit_commit"],
         deep_copy: ids["axiom_deep_copy"],
         deep_eq: ids["axiom_deep_eq"],
+        deep_cmp: ids["axiom_deep_cmp"],
         array_relocate: ids["axiom_array_relocate"],
         return_escape: ids["axiom_return_escape"],
         ext_call,
@@ -1875,7 +1878,10 @@ impl Cg<'_> {
                 Ok(b.block_params(done)[0])
             }
             "==" | "!=" => {
-                let lty = self.expr_type(&x.1[0], types)?;
+                let lty = match self.expr_type(&x.1[0], types) {
+                    Ok(ty) => ty,
+                    Err(_) => self.expr_type(&x.1[1], types)?,
+                };
                 let a = self.emit(b, &x.1[0], vals, types)?;
                 let c = self.emit(b, &x.1[1], vals, types)?;
                 if lty == Ty::Bool {
@@ -1916,7 +1922,10 @@ impl Cg<'_> {
                 }
             }
             "<" | "<=" | ">" | ">=" => {
-                let lty = self.expr_type(&x.1[0], types)?;
+                let lty = match self.expr_type(&x.1[0], types) {
+                    Ok(ty) => ty,
+                    Err(_) => self.expr_type(&x.1[1], types)?,
+                };
                 let a = self.emit(b, &x.1[0], vals, types)?;
                 let c = self.emit(b, &x.1[1], vals, types)?;
                 if lty == Ty::Text {
@@ -1931,13 +1940,18 @@ impl Cg<'_> {
                 if matches!(lty, Ty::Int(..)) {
                     return Ok(self.emit_short_cmp(b, op, a, c, node_id));
                 }
-                let id = match op {
-                    "<" => self.rt.lt,
-                    "<=" => self.rt.le,
-                    ">" => self.rt.gt,
-                    _ => self.rt.ge,
+                let desc = self.layout.desc_id(&lty)? as i64;
+                let desc_val = b.ins().iconst(I64, desc);
+                let ord = self.call_rt(b, self.rt.deep_cmp, &[desc_val, a, c]);
+                let zero = b.ins().iconst(I64, 0);
+                let cc = match op {
+                    "<" => IntCC::SignedLessThan,
+                    "<=" => IntCC::SignedLessThanOrEqual,
+                    ">" => IntCC::SignedGreaterThan,
+                    _ => IntCC::SignedGreaterThanOrEqual,
                 };
-                Ok(self.call_rt(b, id, &[a, c]))
+                let flag = b.ins().icmp(cc, ord, zero);
+                Ok(b.ins().uextend(I64, flag))
             }
             "+" | "-" | "*" | "/" | "%" => {
                 let lty = self.expr_type(&x.1[0], types)?;

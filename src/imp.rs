@@ -4,6 +4,7 @@ use super::*;
 use crate::outcome::{Counterexample, Obligation as OblKind};
 use crate::proofs::{ProofKind, ProvenObligation};
 use crate::registry;
+use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::io::Write;
 use std::process::{Command, Stdio};
@@ -163,6 +164,7 @@ struct TypeCtx<'a> {
     funs: &'a Map<String, Fun>,
     records: &'a Map<String, RecordDecl>,
     enums: &'a Map<String, EnumDecl>,
+    compared: RefCell<BTreeSet<String>>,
 }
 
 fn check_expr(
@@ -341,14 +343,26 @@ fn check_expr(
             }
         }
         "<" | "<=" | ">" | ">=" => {
-            let a = arg(0)?;
-            let b = arg(1)?;
-            let ints = kind_compatible(&a, &int_ty()) && kind_compatible(&b, &int_ty());
-            let texts = a == Ty::Text && b == Ty::Text;
-            if ints || texts {
+            if x.1.len() != 2 {
+                return Err("comparison expects two arguments".into());
+            }
+            let pair = check_arg(0, None).and_then(|a| check_arg(1, Some(&a)).map(|b| (a, b)));
+            let (a, b) = match pair {
+                Ok(pair) => pair,
+                Err(first) => {
+                    match check_arg(1, None).and_then(|b| check_arg(0, Some(&b)).map(|a| (a, b))) {
+                        Ok(pair) => pair,
+                        Err(_) => return Err(first),
+                    }
+                }
+            };
+            if kind_compatible(&a, &b) && !matches!(a, Ty::Array(_) | Ty::Slice(_)) {
+                if !matches!(a, Ty::Bool | Ty::Int(..) | Ty::Text) {
+                    ctx.compared.borrow_mut().insert(ty_key(&a));
+                }
                 Ok(Ty::Bool)
             } else {
-                Err("comparison expects Integer or Text".into())
+                Err("comparison expects matching scalar or structural types".into())
             }
         }
         "if" => {
@@ -1554,7 +1568,10 @@ fn check_stmts(
     Ok(())
 }
 
-fn typecheck_module_collect(module: &Module, all_errors: bool) -> Vec<Diagnostic> {
+fn typecheck_module_collect(
+    module: &Module,
+    all_errors: bool,
+) -> (Vec<Diagnostic>, BTreeSet<String>) {
     let funs: Map<String, Fun> = module
         .funs
         .iter()
@@ -1576,7 +1593,7 @@ fn typecheck_module_collect(module: &Module, all_errors: bool) -> Vec<Diagnostic
                 let fatal = matches!(located.kind, Kind::Budget | Kind::Internal);
                 errors.push(located);
                 if !all_errors || fatal {
-                    return errors;
+                    return (errors, BTreeSet::new());
                 }
             }
         }};
@@ -1625,6 +1642,7 @@ fn typecheck_module_collect(module: &Module, all_errors: bool) -> Vec<Diagnostic
         funs: &funs,
         records: &records,
         enums: &enums,
+        compared: RefCell::new(BTreeSet::new()),
     };
     for rec in &module.records {
         record!(
@@ -1866,7 +1884,7 @@ fn typecheck_module_collect(module: &Module, all_errors: bool) -> Vec<Diagnostic
                 let fatal = matches!(located.kind, Kind::Budget | Kind::Internal);
                 errors.push(located);
                 if !all_errors || fatal {
-                    return errors;
+                    return (errors, ctx.compared.borrow().clone());
                 }
             }
         }
@@ -2051,15 +2069,15 @@ fn typecheck_module_collect(module: &Module, all_errors: bool) -> Vec<Diagnostic
         &Loc::default(),
         ""
     );
-    errors
+    (errors, ctx.compared.into_inner())
 }
 
 pub(super) fn typecheck_module_errors(module: &Module) -> Vec<Diagnostic> {
-    typecheck_module_collect(module, true)
+    typecheck_module_collect(module, true).0
 }
 
 pub(super) fn typecheck_module(module: &Module) -> R<()> {
-    let errors = typecheck_module_collect(module, false);
+    let errors = typecheck_module_collect(module, false).0;
     match errors.first().cloned() {
         Some(error) => Err(error),
         None => Ok(()),
@@ -2381,6 +2399,281 @@ fn sort_of(ty: &Ty) -> R<String> {
         Ty::List(inner) => Ok(list_sort(inner)),
         Ty::Map(key, value) => Ok(map_sort(key, value)),
     }
+}
+
+fn cmp_fn(ty: &Ty) -> String {
+    format!("ax_cmp_{}", ty_key(ty))
+}
+
+fn smt_cmp_term(ty: &Ty, a: &str, b: &str) -> R<String> {
+    match ty {
+        Ty::Bool => Ok(format!("(ite {a} (ite {b} 0 1) (ite {b} (- 1) 0))")),
+        Ty::Int(..) => Ok(format!("(ite (< {a} {b}) (- 1) (ite (> {a} {b}) 1 0))")),
+        Ty::Text => Ok(format!(
+            "(ite (str.< {a} {b}) (- 1) (ite (str.< {b} {a}) 1 0))"
+        )),
+        _ => Ok(format!("({} {a} {b})", cmp_fn(ty))),
+    }
+}
+
+fn smt_lex_cmp(pairs: &[(Ty, String, String)]) -> R<String> {
+    fn go(pairs: &[(Ty, String, String)], index: usize) -> R<String> {
+        if index == pairs.len() {
+            return Ok("0".into());
+        }
+        let (ty, a, b) = &pairs[index];
+        let cmp = smt_cmp_term(ty, a, b)?;
+        let rest = go(pairs, index + 1)?;
+        let var = format!("c{index}");
+        Ok(format!(
+            "(let (({var} {cmp})) (ite (= {var} 0) {rest} {var}))"
+        ))
+    }
+    go(pairs, 0)
+}
+
+fn smt_order_axioms(sort: &str, cmp: &str) -> String {
+    format!(
+        "(assert (forall ((a {sort}) (b {sort})) (or (= ({cmp} a b) (- 1)) (= ({cmp} a b) 0) (= ({cmp} a b) 1))))\n\
+         (assert (forall ((a {sort}) (b {sort})) (= ({cmp} a b) (- ({cmp} b a)))))\n\
+         (assert (forall ((a {sort}) (b {sort})) (= (= ({cmp} a b) 0) (= a b))))\n\
+         (assert (forall ((a {sort}) (b {sort}) (c {sort})) (=> (and (<= ({cmp} a b) 0) (<= ({cmp} b c) 0)) (<= ({cmp} a c) 0))))\n"
+    )
+}
+
+fn emit_cmp_define(
+    ty: &Ty,
+    records: &Map<String, RecordDecl>,
+    enums: &Map<String, EnumDecl>,
+    emitted: &mut BTreeSet<String>,
+    out: &mut String,
+) -> R<()> {
+    match ty {
+        Ty::Bool
+        | Ty::Int(..)
+        | Ty::Text
+        | Ty::List(_)
+        | Ty::Map(_, _)
+        | Ty::Array(_)
+        | Ty::Slice(_) => return Ok(()),
+        _ => {}
+    }
+    let name = cmp_fn(ty);
+    if !emitted.insert(name.clone()) {
+        return Ok(());
+    }
+    let sort = sort_of(ty)?;
+    let body = match ty {
+        Ty::Record(rec_name) => {
+            let rec = records
+                .get(rec_name)
+                .ok_or_else(|| format!("unknown record {rec_name}"))?;
+            let mut pairs = Vec::new();
+            for (field, fty) in &rec.fields {
+                emit_cmp_define(fty, records, enums, emitted, out)?;
+                pairs.push((
+                    fty.clone(),
+                    format!("(f_{rec_name}${field} a)"),
+                    format!("(f_{rec_name}${field} b)"),
+                ));
+            }
+            smt_lex_cmp(&pairs)?
+        }
+        Ty::Enum(enum_name) => {
+            let decl = enums
+                .get(enum_name)
+                .ok_or_else(|| format!("unknown enum {enum_name}"))?;
+            let tags: Vec<String> = decl
+                .variants
+                .iter()
+                .map(|(variant, _)| smt_enum_tag(enum_name, variant))
+                .collect();
+            for (_, payload) in &decl.variants {
+                for pty in payload {
+                    emit_cmp_define(pty, records, enums, emitted, out)?;
+                }
+            }
+            let mut payload_cmp = "0".to_string();
+            for (variant, payload) in decl.variants.iter().rev() {
+                if payload.is_empty() {
+                    continue;
+                }
+                let mut pairs = Vec::new();
+                for (index, pty) in payload.iter().enumerate() {
+                    let sel = smt_enum_sel(enum_name, variant, index);
+                    pairs.push((pty.clone(), format!("({sel} a)"), format!("({sel} b)")));
+                }
+                let arm = smt_lex_cmp(&pairs)?;
+                let tag = smt_enum_tag(enum_name, variant);
+                payload_cmp = format!("(ite ((_ is {tag}) a) {arm} {payload_cmp})");
+            }
+            if tags.len() <= 1 {
+                payload_cmp
+            } else {
+                let rank = |term: &str| {
+                    let last = tags.len() - 1;
+                    let mut rank = last.to_string();
+                    for (index, tag) in tags.iter().enumerate().rev().skip(1) {
+                        rank = format!("(ite ((_ is {tag}) {term}) {index} {rank})");
+                    }
+                    rank
+                };
+                let ra = rank("a");
+                let rb = rank("b");
+                format!(
+                    "(let ((ra {ra})) (let ((rb {rb})) (ite (< ra rb) (- 1) (ite (> ra rb) 1 {payload_cmp}))))"
+                )
+            }
+        }
+        Ty::Option(inner) => {
+            emit_cmp_define(inner, records, enums, emitted, out)?;
+            let none = opt_tag("none", inner);
+            let sel = opt_sel("some", inner);
+            let inner_cmp = smt_cmp_term(inner, &format!("({sel} a)"), &format!("({sel} b)"));
+            match inner_cmp {
+                Ok(inner_cmp) => format!(
+                    "(ite ((_ is {none}) a) (ite ((_ is {none}) b) 0 (- 1)) (ite ((_ is {none}) b) 1 {inner_cmp}))"
+                ),
+                Err(error) => return Err(error),
+            }
+        }
+        Ty::Result(ok, err) => {
+            emit_cmp_define(ok, records, enums, emitted, out)?;
+            emit_cmp_define(err, records, enums, emitted, out)?;
+            let ok_tag = res_tag("ok", ok, err);
+            let ok_sel = res_sel("ok", ok, err);
+            let err_sel = res_sel("err", ok, err);
+            let ok_cmp = smt_cmp_term(ok, &format!("({ok_sel} a)"), &format!("({ok_sel} b)"))?;
+            let err_cmp = smt_cmp_term(err, &format!("({err_sel} a)"), &format!("({err_sel} b)"))?;
+            format!(
+                "(ite ((_ is {ok_tag}) a) (ite ((_ is {ok_tag}) b) {ok_cmp} (- 1)) (ite ((_ is {ok_tag}) b) 1 {err_cmp}))"
+            )
+        }
+        _ => unreachable!(),
+    };
+    out.push_str(&format!(
+        "(define-fun {name} ((a {sort}) (b {sort})) Int {body})\n"
+    ));
+    Ok(())
+}
+
+fn mark_cmp_needed(
+    ty: &Ty,
+    records: &Map<String, RecordDecl>,
+    enums: &Map<String, EnumDecl>,
+    needed: &mut BTreeSet<String>,
+) -> R<()> {
+    if matches!(ty, Ty::Bool | Ty::Int(..) | Ty::Text) {
+        return Ok(());
+    }
+    if !needed.insert(ty_key(ty)) {
+        return Ok(());
+    }
+    match ty {
+        Ty::Record(name) => {
+            let rec = records
+                .get(name)
+                .ok_or_else(|| format!("unknown record {name}"))?;
+            for (_, fty) in &rec.fields {
+                mark_cmp_needed(fty, records, enums, needed)?;
+            }
+        }
+        Ty::Enum(name) => {
+            let decl = enums
+                .get(name)
+                .ok_or_else(|| format!("unknown enum {name}"))?;
+            for (_, payload) in &decl.variants {
+                for pty in payload {
+                    mark_cmp_needed(pty, records, enums, needed)?;
+                }
+            }
+        }
+        Ty::Option(inner) => mark_cmp_needed(inner, records, enums, needed)?,
+        Ty::Result(ok, err) => {
+            mark_cmp_needed(ok, records, enums, needed)?;
+            mark_cmp_needed(err, records, enums, needed)?;
+        }
+        Ty::List(elem) => mark_cmp_needed(elem, records, enums, needed)?,
+        Ty::Map(_, _) | Ty::Array(_) | Ty::Slice(_) | Ty::Bytes => {}
+        Ty::Bool | Ty::Int(..) | Ty::Text => {}
+    }
+    Ok(())
+}
+
+fn emit_cmp_prelude(
+    types: &[Ty],
+    records: &Map<String, RecordDecl>,
+    enums: &Map<String, EnumDecl>,
+    compared: &BTreeSet<String>,
+    out: &mut String,
+) -> R<()> {
+    let mut needed = BTreeSet::new();
+    for ty in types {
+        if compared.contains(&ty_key(ty)) {
+            mark_cmp_needed(ty, records, enums, &mut needed)?;
+        }
+    }
+    if needed.is_empty() {
+        return Ok(());
+    }
+    let mut opaque: Map<String, Ty> = Map::new();
+    for ty in types {
+        if needed.contains(&ty_key(ty)) {
+            match ty {
+                Ty::List(_) | Ty::Map(_, _) | Ty::Array(_) | Ty::Slice(_) => {
+                    opaque.entry(ty_key(ty)).or_insert_with(|| ty.clone());
+                }
+                _ => {}
+            }
+        }
+    }
+    for ty in opaque.values() {
+        let sort = sort_of(ty)?;
+        out.push_str(&format!(
+            "(declare-fun {} ({sort} {sort}) Int)\n",
+            cmp_fn(ty)
+        ));
+    }
+    let mut emitted = BTreeSet::new();
+    for ty in types {
+        if needed.contains(&ty_key(ty)) {
+            emit_cmp_define(ty, records, enums, &mut emitted, out)?;
+        }
+    }
+    for ty in opaque.values() {
+        let sort = sort_of(ty)?;
+        let cmp = cmp_fn(ty);
+        out.push_str(&smt_order_axioms(&sort, &cmp));
+        match ty {
+            Ty::List(elem) => {
+                let empty = list_fn("empty", elem);
+                let single = list_fn("singleton", elem);
+                let prepend = list_fn("prepend", elem);
+                let esort = sort_of(elem)?;
+                let elem_cmp = smt_cmp_term(elem, "x", "y")?;
+                out.push_str(&format!(
+                    "(assert (forall ((l {sort})) (>= ({cmp} l {empty}) 0)))\n"
+                ));
+                out.push_str(&format!(
+                    "(assert (forall ((x {esort})) (= ({single} x) ({prepend} x {empty}))))\n"
+                ));
+                out.push_str(&format!(
+                    "(assert (forall ((x {esort}) (y {esort})) (= ({cmp} ({single} x) ({single} y)) {elem_cmp})))\n"
+                ));
+                out.push_str(&format!(
+                    "(assert (forall ((x {esort}) (y {esort}) (l1 {sort}) (l2 {sort})) (= ({cmp} ({prepend} x l1) ({prepend} y l2)) (let ((c {elem_cmp})) (ite (= c 0) ({cmp} l1 l2) c)))))\n"
+                ));
+            }
+            Ty::Map(key, value) => {
+                let empty = map_fn("empty", key, value);
+                out.push_str(&format!(
+                    "(assert (forall ((m {sort})) (>= ({cmp} m {empty}) 0)))\n"
+                ));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 fn smt_string(text: &str) -> String {
@@ -3502,9 +3795,12 @@ impl Vc<'_> {
                 Ok((term, and_s(da, db)))
             }
             "<" | "<=" | ">" | ">=" => {
-                let lty = self.infer_ty(&x.1[0], state, bound, result)?;
-                let (a, da) = enc(self, &x.1[0])?;
-                let (b, db) = enc(self, &x.1[1])?;
+                let lty = match self.infer_ty(&x.1[0], state, bound, result) {
+                    Ok(ty) => ty,
+                    Err(_) => self.infer_ty(&x.1[1], state, bound, result)?,
+                };
+                let (a, da) = self.encode_typed(&x.1[0], state, old, bound, result, Some(&lty))?;
+                let (b, db) = self.encode_typed(&x.1[1], state, old, bound, result, Some(&lty))?;
                 let term = if lty == Ty::Text {
                     match op {
                         "<" => format!("(str.< {a} {b})"),
@@ -3512,8 +3808,16 @@ impl Vc<'_> {
                         ">" => format!("(str.< {b} {a})"),
                         _ => format!("(str.<= {b} {a})"),
                     }
-                } else {
+                } else if matches!(lty, Ty::Int(..)) {
                     format!("({op} {a} {b})")
+                } else {
+                    let cmp = smt_cmp_term(&lty, &a, &b)?;
+                    match op {
+                        "<" => format!("(< {cmp} 0)"),
+                        "<=" => format!("(<= {cmp} 0)"),
+                        ">" => format!("(> {cmp} 0)"),
+                        _ => format!("(>= {cmp} 0)"),
+                    }
                 };
                 if matches!(lty, Ty::Int(..)) {
                     self.record_short_proof(
@@ -6388,6 +6692,7 @@ fn datatype_declarations(
     module: &Module,
     records: &Map<String, RecordDecl>,
     enums: &Map<String, EnumDecl>,
+    compared: &BTreeSet<String>,
 ) -> R<String> {
     let features = module_data_features(module);
     let mut types = vec![];
@@ -6540,6 +6845,7 @@ fn datatype_declarations(
             _ => {}
         }
     }
+    emit_cmp_prelude(&types, records, enums, compared, &mut out)?;
     out.push_str("(declare-fun ax_parse_int (String) Res_i_s)\n");
     out.push_str("(declare-fun ax_parse_bool (String) Res_b_s)\n");
     out.push_str("(declare-fun ax_int_to_text (Int) String)\n");
@@ -6894,7 +7200,7 @@ pub(super) fn verify_module(
         }
     };
     let proof_solver = if strict_proofs { "" } else { z3 };
-    let type_errors = typecheck_module_collect(&module, all_errors);
+    let (type_errors, compared) = typecheck_module_collect(&module, all_errors);
     if !type_errors.is_empty() {
         return Err(type_errors);
     }
@@ -6910,7 +7216,7 @@ pub(super) fn verify_module(
         .collect();
     let records: Map<String, RecordDecl> = all_records_map(&module);
     let enums: Map<String, EnumDecl> = builtin_enums_map(&module);
-    let datatypes = match datatype_declarations(&module, &records, &enums)
+    let datatypes = match datatype_declarations(&module, &records, &enums, &compared)
         .map_err(|d| d.coerce_kind(Kind::Type))
     {
         Ok(datatypes) => datatypes,
