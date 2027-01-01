@@ -20,6 +20,7 @@
 | `match x { Some(v) => ..., None => ... }` | неполный `switch`, `?:` на `Option` | `match` исчерпывающий. |
 | `Integer`, `Integer[lo..hi]`, `Bool`, `Text`, `Bytes`, `Array<T>`, `List<T>`, `Map<K,V>`, `Set<T>` | `i32`, `u64`, `String`, `Vec<T>`, `HashSet<T>` | Целые точные; домены с включёнными границами. |
 | `proc p(...) effects console { ... }` и вызов `call p(...)` | неявный вывод ввода-вывода | Эффект объявляется в сигнатуре. |
+| `let t: Task<T> = spawn p(args);`, `call channel_recv(ch)`, `call await(t)` | потоки/асинхронные функции без эффекта | Задачи, каналы и ожидание объявляются типизированными примитивами эффекта `async`; область процедуры структурированно дожидается дочерних задач. |
 | `import name as alias`, обращение `alias.f(...)` | глобальные имена без импорта | Импорт только квалифицированно. |
 | `// комментарий` | `/* ... */` | Строчные комментарии. |
 
@@ -81,6 +82,7 @@
 | `test` | Декларация теста с эффектами и блоком утверждений. |
 | `provide` | Привязка провайдеров эффектов внутри теста. |
 | `concurrent` | Проверяемый конкурентный контракт: действия задач, инварианты, линейность и liveness. |
+| `spawn` | Запуск задачи-процедуры в структурированной области. |
 
 Минимальная проверяемая точка входа:
 
@@ -111,6 +113,8 @@ entry fn inc(x: Integer) -> Integer
 | `HttpResponse` | `HttpResponse { status: Integer, headers: Map<Text, Text>, body: Bytes }` | Встроенная запись HTTP-ответа с инвариантом 100 <= status <= 599. | Тело — байты; HTTP wire-формат разбирают http_parse_response/http_format_response. | 6a.2 |
 | `Url` | `Url { scheme: Text, host: Text, port: Integer, path: Text, query: Text, fragment: Text }` | Встроенная запись разобранного абсолютного URL; port == 0 означает отсутствие порта, query и fragment без ведущих ? и #. | Создаётся url_parse; лимит 4096 байт, userinfo не поддерживается. | 6a.2 |
 | `Url` | `Url { scheme: Text, host: Text, port: Integer, path: Text, query: Text, fragment: Text }` | Встроенная запись разобранного абсолютного URL. | userinfo не поддерживается; port = 0 означает отсутствие порта. | 6a.2 |
+| `Task` | `Task<T>` | Дескриптор задачи, возвращающей T; создаётся оператором spawn. | Дескриптор действителен внутри создавшей его области; нельзя сравнивать через == и возвращать из области. | 6c |
+| `Channel` | `Channel<T>` | Дескриптор типизированного FIFO-канала значений T. | Значения копируются в хранилище канала и из него; нельзя сравнивать через ==. | 6c |
 
 Целые точные (`Integer`); диапазоны `Integer[lo..hi]` включают обе границы. `Text` — UTF-8, длина и индексы в символах Unicode. `Bytes` — бинарная строка байтов: `length`, `slice`, `concat` и `==`/`!=` работают по байтам; `HttpRequest`/`HttpResponse` хранят тело как `Bytes`, `Url` — разобранный абсолютный URL. `Option`/`Result` и `match` исчерпывающие; конструкторы `Some(x)`, `None`, `Ok(x)`, `Err(e)` — синтаксис, а не встроенные функции.
 
@@ -133,6 +137,7 @@ entry fn inc(x: Integer) -> Integer
 - `clock` (срез 6a): Монотонные часы и ожидание. Операции: `now_ms`, `sleep_ms`. Контракты: now_ms() >= 0; sleep_ms(ms): ms >= 0. Ограничения: Монотонность последовательных вызовов проверяется рантайм-тестами.
 - `random` (срез 6a): Ограниченное детерминированное псевдослучайное целое. Операции: `random_bounded`. Контракты: random_bounded(bound): bound > 0; 0 <= random_bounded(bound) < bound. Ограничения: Seed задаётся AXIOM_RANDOM_SEED.
 - `scheduler` (срез 6a): Детерминированный планировщик одноразовых таймеров с явным временем. Операции: `scheduler_new`, `scheduler_schedule`, `scheduler_cancel`, `scheduler_next_due`, `scheduler_take`. Контракты: scheduler_new() > 0; scheduler_schedule(handle, event_id, due_ms, payload): handle > 0, event_id > 0, due_ms >= 0; scheduler_cancel/take(handle, event_id): handle > 0, event_id > 0; scheduler_next_due(handle, now_ms): handle > 0, now_ms >= 0. Ограничения: Порядок событий — по (due_ms, event_id).
+- `async` (срез 6c): Кооперативные задачи, типизированные каналы, ожидание и отмена. Операции: `channel_new`, `channel_send`, `channel_recv`, `channel_try_recv`, `channel_close`, `channel_is_closed`, `select_recv`, `await`, `await_timeout`, `cancel`, `task_cancelled`. Контракты: select_recv/await_timeout: timeout_ms >= -1; channel_recv/await возвращают None при закрытии канала или отмене задачи. Ограничения: Детерминированный однопоточный планировщик: в каждый момент выполняется одна задача; переключение — в точках приостановки. Отмена кооперативная.
 - `network` (срез 6c): Типизированные сетевые запросы: ответ либо частичный отказ (Timeout/Unavailable/Protocol/LimitExceeded), ограниченные повторы и идемпотентность по ключу. Операции: `network_request`, `network_retry`. Контракты: network_request(request): request — валидный NetworkRequest (непустые method/url, timeout_ms > 0); network_retry(request, max_attempts): max_attempts >= 1, length(request.idempotency_key) > 0; Ok(response): 100 <= response.status <= 599. Ограничения: HTTP/1.1 без TLS; лимиты времени задаёт timeout_ms, размер ответа/заголовков/число запросов — AXIOM_NETWORK_MAX_RESPONSE_BYTES/AXIOM_NETWORK_MAX_HEADERS/AXIOM_NETWORK_MAX_REQUESTS.
 - `store` (срез 6a): Внешние операции хранилища через extern proc. Операции: —. Контракты: —. Ограничения: Интерфейс задаётся объявлением extern proc в программе; транспорт — AXIOM_EFFECT_HOST.
 - `events` (срез 6a): Внешние операции событий через extern proc. Операции: —. Контракты: —. Ограничения: Интерфейс задаётся объявлением extern proc в программе; транспорт — AXIOM_EFFECT_HOST.
@@ -250,6 +255,18 @@ entry fn inc(x: Integer) -> Integer
 ### Прочее
 - proc `network_request(request: NetworkRequest) -> Result<HttpResponse, NetworkError>` [effects network] — Один HTTP-запрос с ограничением времени; частичный отказ возвращается как Err(NetworkError). Срез: 6c. Контракты: `request.method/request.url непусты, request.timeout_ms > 0 (инвариант NetworkRequest)`, `Ok(response): 100 <= response.status <= 599`, `непустой idempotency_key: повтор после Ok возвращает тот же ответ без нового запроса`. Ограничения: Транспорт — HTTP/1.1 без TLS; лимиты тела/заголовков — AXIOM_NETWORK_MAX_RESPONSE_BYTES/AXIOM_NETWORK_MAX_HEADERS, число попыток — AXIOM_NETWORK_MAX_REQUESTS.
 - proc `network_retry(request: NetworkRequest, max_attempts: Integer) -> Result<HttpResponse, NetworkError>` [effects network] — Ограниченный повтор идемпотентного запроса: тот же idempotency_key, не более max_attempts попыток. Срез: 6c. Контракты: `max_attempts >= 1`, `length(request.idempotency_key) > 0`, `повтор только для Timeout/Unavailable, не более max_attempts попыток`. Ограничения: Ok кэшируется по idempotency_key: повтор возвращает сохранённый ответ без новой попытки.
+### Асинхронность
+- proc (async) `channel_new() -> Channel<T>` [effects async] — Создаёт типизированный канал FIFO; элемент T задаётся контекстом типа. Срез: 6c. Ограничения: T-элемент глубоко копируется при передаче между задачами.
+- proc (async) `channel_send(ch: Channel<T>, value: T)` [effects async] — Отправляет значение в канал; буферизованные каналы не блокируют отправку. Срез: 6c. Ограничения: Отправка в закрытый канал — отказ среды исполнения (код 4).
+- proc (async) `channel_recv(ch: Channel<T>) -> Option<T>` [effects async] — Ожидает значение из канала; None означает закрытый пустой канал или отмену задачи. Срез: 6a. Ограничения: Блокирующая точка кооперативного планировщика.
+- proc (async) `channel_try_recv(ch: Channel<T>) -> Option<T>` [effects async] — Неблокирующее извлечение значения из канала; None если очередь пуста. Срез: 6c. Ограничения: Проверить закрытие канала можно через channel_is_closed.
+- proc (async) `channel_close(ch: Channel<T>)` [effects async] — Закрывает канал; получатели дочитывают очередь и получают None. Срез: 6c.
+- proc (async) `channel_is_closed(ch: Channel<T>) -> Bool` [effects async] — Сообщает, закрыт ли канал. Срез: 6c.
+- proc (async) `select_recv(channels: List<Channel<T>>, timeout_ms: Integer) -> Option<T>` [effects async] — Ждёт первое значение из любого канала списка в порядке индексов; None при тайм-ауте или когда все каналы закрыты. Срез: 6c. Контракты: `timeout_ms >= -1; -1 ждёт без тайм-аута`. Ограничения: Тайм-аут не отменяет другие задачи.
+- proc (async) `await(task: Task<T>) -> Option<T>` [effects async] — Ожидает завершения задачи; Some(result) или None для отменённой задачи. Срез: 6c. Ограничения: Освобождает ресурсы задачи; повторный await того же handle — отказ среды исполнения.
+- proc (async) `await_timeout(task: Task<T>, timeout_ms: Integer) -> Option<T>` [effects async] — Ожидает завершения задачи с тайм-аутом; None при тайм-ауте или отменённой задаче. Срез: 6c. Контракты: `timeout_ms >= -1; -1 ждёт без тайм-аута`. Ограничения: Тайм-аут не отменяет задачу и не освобождает её handle.
+- proc (async) `cancel(task: Task<T>)` [effects async] — Запрашивает кооперативную отмену задачи и всех её дочерних задач. Срез: 6c. Ограничения: Идемпотентна; задача завершается на ближайшей точке приостановки или проверки отмены.
+- proc (async) `task_cancelled() -> Bool` [effects async] — Сообщает, запрошена ли отмена текущей задачи. Срез: 6c.
 
 ## 7. Подводные камни и границы доверия
 
@@ -264,7 +281,7 @@ entry fn inc(x: Integer) -> Integer
 - `network_request`/`network_retry` — HTTP/1.1 без TLS: частичный отказ приходит типизированным `Err(NetworkError)` (`Timeout`/`Unavailable`/`Protocol`/`LimitExceeded`); `network_retry` повторяет только `Timeout`/`Unavailable` до `max_attempts` раз и требует непустой `idempotency_key`; успешный ответ кэшируется по ключу (повтор возвращает тот же `Ok` без новой попытки); лимиты — `timeout_ms`, `AXIOM_NETWORK_MAX_RESPONSE_BYTES`, `AXIOM_NETWORK_MAX_HEADERS`, `AXIOM_NETWORK_MAX_REQUESTS`. В SMT идемпотентность моделируется ghost-кэшем Ok-ответов по ключу; конкретный транспорт и лимиты — доверенная часть рантайма и провайдера `std.test.Network`.
 - Сертификаты Z3 пока не проверяются; ответы решателя входят в доверенную базу. `--no-synth` — совместимый синоним явного режима; автоматического синтеза тел нет.
 - Не используйте недоказанные допущения: отказ SMT, тайм-аут и `unknown` блокируют сборку и не считаются доказательством. `compile --release` (срез E/S1) снимает только заранее доказанные проверки границ массивов; по умолчанию проверки остаются.
-- Планируемые срезы не являются доступным синтаксисом: `view T`, `await`/каналы/`select`, `spawn`, пользовательские провайдеры эффектов, `axiom fmt`/`lint`/`rewrite` и др. появятся в следующих срезах; в справочнике описано только то, что реально есть в компиляторе.
+- Задачи среза 6c: `spawn p(args)` создаёт задачу-процедуру (до 8 аргументов, без массивов/срезов); процедура-цель не может объявлять `reads`/`modifies`, поэтому задачи не разделяют изменяемое состояние и общаются только через типизированные каналы `Channel<T>`. `await(task)`, `await_timeout(task, ms)`, `channel_recv(ch)` и `select_recv(channels, ms)` — кооперативные точки приостановки; отмена (`cancel`) кооперативная и проверяется в этих точках, а также после вызовов процедур и `sleep_ms`. Выход из процедуры (`scope_exit`) структурированно дожидается дочерних задач, а при отмене — отменяет и дожидается их. `Task<T>`/`Channel<T>` — непрозрачные дескрипторы: в SMT они имеют сорт `Int`, не сравниваются через `==` и не сериализуются в JSON; handle задачи действителен только внутри создавшей его области. Сетевой эффект `network` уже доступен; `view T`, пользовательские провайдеры эффектов (P5) и `axiom fmt`/`lint`/`rewrite` остаются в плане; в справочнике описано только то, что реально есть в компиляторе.
 
 ## 8. Примеры
 
@@ -343,7 +360,7 @@ proc announce(value: Option<Integer>)
 }
 ```
 
-Больше примеров: `examples/stream_commands.ax`, `examples/protocol_data.ax`, `examples/bank_events.ax`, `examples/network_client.ax`, `examples/modules/main.ax`.
+Больше примеров: `examples/stream_commands.ax`, `examples/protocol_data.ax`, `examples/bank_events.ax`, `examples/network_client.ax`, `examples/stage6c_concurrency.ax`, `examples/modules/main.ax`.
 
 ## 9. Сначала поиск существующего
 

@@ -421,7 +421,7 @@ fn document_signatures_match_registry_and_commands() {
         assert_success(&show, name);
         assert_eq!(stdout_text(&show), line, "show --sig mismatch for {name}");
     }
-    assert_eq!(builtin_lines, 80, "expected 63 functions + 17 procedures");
+    assert_eq!(builtin_lines, 91, "expected 63 functions + 28 procedures");
 
     let text_map = cli(&["map", "--sig", "Text.*"]);
     assert_success(&text_map, "map Text.*");

@@ -3788,8 +3788,9 @@ impl Vc<'_> {
                 }
                 Ok(out)
             }
-            Ty::List(_) | Ty::Map(..) | Ty::Set(_) => Ok("true".into()),
-            Ty::List(_) | Ty::Map(..) | Ty::Task(_) | Ty::Channel(_) => Ok("true".into()),
+            Ty::List(_) | Ty::Map(..) | Ty::Set(_) | Ty::Task(_) | Ty::Channel(_) => {
+                Ok("true".into())
+            }
             Ty::Record(name) => {
                 let decl = self
                     .records
@@ -8010,8 +8011,7 @@ fn emit_datatype(
     out: &mut String,
 ) -> R<()> {
     match ty {
-        Ty::Bool | Ty::Int(..) | Ty::Text | Ty::Bytes => Ok(()),
-        Ty::Bool | Ty::Int(..) | Ty::Text | Ty::Task(_) | Ty::Channel(_) => Ok(()),
+        Ty::Bool | Ty::Int(..) | Ty::Text | Ty::Bytes | Ty::Task(_) | Ty::Channel(_) => Ok(()),
         Ty::Record(name) => {
             let key = format!("R_{name}");
             if !emitted.insert(key) {

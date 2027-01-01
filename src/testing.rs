@@ -2,7 +2,7 @@
 use super::*;
 use axiom::cache::Json;
 use std::cell::RefCell;
-use std::collections::{BTreeMap as Map, BTreeSet, VecDeque};
+use std::collections::{BTreeMap as Map, VecDeque};
 use std::io::{BufRead, Write};
 use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -4106,7 +4106,7 @@ fn candidate_values(ty: &Ty, value: &Val, eval: &mut Eval) -> Vec<Val> {
             if !set.is_empty() {
                 out.push(Val::Set(Vec::new()));
                 for key in set {
-                    let mut trial: Vec<Val> = set.iter().filter(|x| *x != key).cloned().collect();
+                    let trial: Vec<Val> = set.iter().filter(|x| *x != key).cloned().collect();
                     if trial != *set {
                         out.push(Val::Set(trial.clone()));
                     }
