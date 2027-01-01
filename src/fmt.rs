@@ -502,11 +502,88 @@ impl Formatter {
             "enum" => self.format_enum(),
             "service" => self.format_service(),
             "test" => self.format_test(),
+            "concurrent" => self.format_concurrent(),
             "entry" | "extern" | "fn" | "proc" => self.format_callable(),
             other => Err(FmtError::internal(format!(
                 "formatter unexpected top-level token `{other}`"
             ))),
         }
+    }
+
+    fn format_concurrent(&mut self) -> Res<()> {
+        self.flush_comments();
+        let start = self.i;
+        if self.toks.get(start).map(|t| t.text.as_str()) != Some("concurrent") {
+            return Err(FmtError::internal("formatter expected concurrent"));
+        }
+        let mut depth = 0usize;
+        let mut end = None;
+        for k in start..self.toks.len() {
+            let tok = &self.toks[k];
+            if tok.kind == TokKind::Comment {
+                continue;
+            }
+            if tok.text == "{" {
+                depth += 1;
+            } else if tok.text == "}" {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    end = Some(k + 1);
+                    break;
+                }
+            }
+        }
+        let end = end.ok_or_else(|| FmtError::internal("formatter: unclosed concurrent block"))?;
+        let slice = self.toks[start..end].to_vec();
+        let mut cur_indent = 0usize;
+        let mut pos = 0usize;
+        let mut last_line = 0u32;
+        while pos < slice.len() {
+            let line = slice[pos].line;
+            let mut j = pos;
+            while j < slice.len() && slice[j].line == line {
+                j += 1;
+            }
+            let group = &slice[pos..j];
+            pos = j;
+            let leading_closes = group.iter().take_while(|t| t.text == "}").count();
+            let line_indent = cur_indent.saturating_sub(leading_closes);
+            let mut text = String::new();
+            for tok in group {
+                let t = tok.text.as_str();
+                let no_space_before = matches!(t, "," | ";" | ":" | ")" | "]" | "." | "::");
+                let prev = text.chars().last();
+                let prev_is_open = matches!(prev, Some('(' | '[' | '.')) || text.ends_with("::");
+                if !text.is_empty() && !no_space_before && !prev_is_open && tok.kind != TokKind::Comment {
+                    text.push(' ');
+                }
+                if tok.kind == TokKind::Comment && !text.is_empty() && !text.ends_with(' ') {
+                    text.push(' ');
+                }
+                text.push_str(t);
+            }
+            for _ in 0..line_indent {
+                self.out.push_str("    ");
+            }
+            self.out.push_str(text.trim_end());
+            self.out.push('\n');
+            for tok in group {
+                if tok.kind == TokKind::Comment {
+                    continue;
+                }
+                if tok.text == "{" {
+                    cur_indent += 1;
+                } else if tok.text == "}" {
+                    cur_indent = cur_indent.saturating_sub(1);
+                }
+            }
+            last_line = line;
+        }
+        self.i = end;
+        self.last_orig_line = last_line;
+        self.at_line_start = true;
+        self.indent = 0;
+        Ok(())
     }
 
     fn format_import(&mut self) -> Res<()> {
@@ -893,6 +970,11 @@ impl Formatter {
     fn format_ty(&mut self) -> Res<()> {
         let name = self.take();
         self.put(&name);
+        if name == "view" {
+            self.space();
+            self.format_ty()?;
+            return Ok(());
+        }
         if name == "Integer" && self.peek() == "[" {
             self.need("[")?;
             self.tight("[");
@@ -910,7 +992,7 @@ impl Formatter {
         }
         if matches!(
             name.as_str(),
-            "Array" | "Slice" | "Option" | "List" | "Result" | "Map"
+            "Array" | "Slice" | "Option" | "List" | "Result" | "Map" | "Set" | "Task" | "Channel"
         ) {
             self.need("<")?;
             self.tight("<");
@@ -1039,6 +1121,12 @@ impl Formatter {
             "not" => {
                 self.need("not")?;
                 self.put("not");
+                self.space();
+                self.format_expr(6)?;
+            }
+            "move" => {
+                self.need("move")?;
+                self.put("move");
                 self.space();
                 self.format_expr(6)?;
             }
@@ -1429,6 +1517,10 @@ impl Formatter {
                 self.end_line();
                 Ok(())
             }
+            "spawn" => {
+                self.format_spawn_stmt()?;
+                Ok(())
+            }
             "{" => {
                 let base = self.indent;
                 self.format_block(base, false)?;
@@ -1448,6 +1540,22 @@ impl Formatter {
             let member = self.take();
             self.put(&member);
         }
+        Ok(())
+    }
+
+    fn format_spawn_head(&mut self) -> Res<()> {
+        self.need("spawn")?;
+        self.put("spawn");
+        self.space();
+        self.format_qualified_name()?;
+        self.format_call_args()
+    }
+
+    fn format_spawn_stmt(&mut self) -> Res<()> {
+        self.format_spawn_head()?;
+        self.need(";")?;
+        self.tight(";");
+        self.end_line();
         Ok(())
     }
 
@@ -1472,6 +1580,8 @@ impl Formatter {
             self.space();
             self.format_qualified_name()?;
             self.format_call_args()?;
+        } else if self.peek() == "spawn" {
+            self.format_spawn_head()?;
         } else {
             self.format_expr(0)?;
         }
@@ -1495,6 +1605,8 @@ impl Formatter {
                 self.space();
                 self.format_qualified_name()?;
                 self.format_call_args()?;
+            } else if self.peek() == "spawn" {
+                self.format_spawn_head()?;
             } else {
                 self.format_expr(0)?;
             }
@@ -1707,6 +1819,22 @@ fn same_stmt(a: &Stmt, b: &Stmt) -> bool {
                 mode: bm,
             },
         ) => ap == bp && aa == ba && am == bm,
+        (
+            Stmt::Spawn {
+                name: an,
+                ty: at,
+                mutable: am,
+                proc: ap,
+                args: aa,
+            },
+            Stmt::Spawn {
+                name: bn,
+                ty: bt,
+                mutable: bm,
+                proc: bp,
+                args: ba,
+            },
+        ) => an == bn && at == bt && am == bm && ap == bp && aa == ba,
         _ => false,
     }
 }

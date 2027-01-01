@@ -2057,6 +2057,8 @@ mod tests {
             "set_size",
             "json_parse",
             "json_encode",
+            "json_decimal",
+            "json_decimal_text",
             "text_to_bytes",
             "bytes_to_text",
             "bytes_to_hex",
@@ -2131,7 +2133,7 @@ mod tests {
                 assert!(proc_ids.insert(id), "duplicate proc id for {}", b.name);
             }
         }
-        assert_eq!(fn_ids.len(), 63);
+        assert_eq!(fn_ids.len(), 66);
         assert_eq!(proc_ids.len(), 28);
         assert_eq!(builtin_fn_id("length"), Some(BuiltinFn::Length));
         assert_eq!(builtin_proc_id("read_file"), Some(BuiltinProc::ReadFile));

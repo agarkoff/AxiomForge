@@ -1328,7 +1328,7 @@ fn network_ok_value(response: &NetworkResponseCache) -> u64 {
     unsafe {
         *record.add(0) = encode_small(response.status);
         *record.add(1) = network_headers_value(&response.headers);
-        *record.add(2) = make_text(response.body.clone());
+        *record.add(2) = make_bytes(response.body.clone().into_bytes());
     }
     make_tagged(0, record as u64)
 }

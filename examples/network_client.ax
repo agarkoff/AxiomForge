@@ -46,7 +46,7 @@ test "timeout is retried and success is replayed by idempotency key" effects net
     let ok: Result<HttpResponse, NetworkError> = Ok(HttpResponse {
         status: 200,
         headers: map_empty(),
-        body: "balance=500"
+        body: text_to_bytes("balance=500")
     });
     let timeout: Result<HttpResponse, NetworkError> = Err(NetworkError::Timeout);
     let script: List<Result<HttpResponse, NetworkError>> =
@@ -55,10 +55,10 @@ test "timeout is retried and success is replayed by idempotency key" effects net
     provide { network => net } {
         let first: Result<HttpResponse, NetworkError> =
             call fetch_account("http://bank.local/accounts/42", "account-42-read");
-        assert (match first { Ok(r) => r.status == 200 and r.body == "balance=500", Err(_) => false });
+        assert (match first { Ok(r) => r.status == 200 and r.body == text_to_bytes("balance=500"), Err(_) => false });
         let replay: Result<HttpResponse, NetworkError> =
             call fetch_account("http://bank.local/accounts/42", "account-42-read");
-        assert (match replay { Ok(r) => r.status == 200 and r.body == "balance=500", Err(_) => false });
+        assert (match replay { Ok(r) => r.status == 200 and r.body == text_to_bytes("balance=500"), Err(_) => false });
         assert length(network_attempts(net)) == 2;
         assert network_idempotent_hits(net) == 1;
         assert network_remaining(net) == 0;

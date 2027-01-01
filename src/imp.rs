@@ -3410,6 +3410,7 @@ fn emit_cmp_define(
         Ty::Bool
         | Ty::Int(..)
         | Ty::Text
+        | Ty::Bytes
         | Ty::List(_)
         | Ty::Map(_, _)
         | Ty::Set(_)
@@ -3584,7 +3585,7 @@ fn emit_cmp_prelude(
     for ty in types {
         if needed.contains(&ty_key(ty)) {
             match ty {
-                Ty::List(_) | Ty::Map(_, _) | Ty::Set(_) | Ty::Array(_) | Ty::Slice(_) => {
+                Ty::List(_) | Ty::Map(_, _) | Ty::Set(_) | Ty::Array(_) | Ty::Slice(_) | Ty::Bytes => {
                     opaque.entry(ty_key(ty)).or_insert_with(|| ty.clone());
                 }
                 _ => {}

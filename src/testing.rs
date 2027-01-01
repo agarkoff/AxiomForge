@@ -860,7 +860,7 @@ fn network_response_val(status: i64, headers: &[(String, String)], body: &str) -
     let mut fields = Map::new();
     fields.insert("status".into(), Val::Int(N::from(status)));
     fields.insert("headers".into(), Val::Map(header_map));
-    fields.insert("body".into(), Val::Text(body.to_string()));
+    fields.insert("body".into(), Val::Bytes(body.as_bytes().to_vec()));
     Val::Record("HttpResponse".into(), fields)
 }
 

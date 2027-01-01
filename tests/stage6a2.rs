@@ -246,18 +246,18 @@ entry proc main()
         path: \"/deposits\",
         query: \"\",
         headers: h1,
-        body: \"\"
+        body: text_to_bytes(\"\")
     };
     let req2: HttpRequest = HttpRequest {
         method: \"GET\",
         path: \"/deposits\",
         query: \"\",
         headers: h2,
-        body: \"\"
+        body: text_to_bytes(\"\")
     };
     call println_bool(req1 == req2);
-    let resp1: HttpResponse = HttpResponse { status: 200, headers: h1, body: \"ok\" };
-    let resp2: HttpResponse = HttpResponse { status: 200, headers: h2, body: \"ok\" };
+    let resp1: HttpResponse = HttpResponse { status: 200, headers: h1, body: text_to_bytes(\"ok\") };
+    let resp2: HttpResponse = HttpResponse { status: 200, headers: h2, body: text_to_bytes(\"ok\") };
     call println_bool(resp1 == resp2);
 }
 ";
@@ -522,14 +522,14 @@ entry proc main()
 
     let h1: Map<Text, Text> = map_put(map_put(map_empty(), "X-A", "1"), "X-B", "2");
     let h2: Map<Text, Text> = map_put(map_put(map_empty(), "X-B", "2"), "X-A", "1");
-    let q1: HttpRequest = HttpRequest { method: "GET", path: "/a", query: "", headers: h1, body: "" };
-    let q2: HttpRequest = HttpRequest { method: "GET", path: "/b", query: "", headers: h1, body: "" };
-    let q3: HttpRequest = HttpRequest { method: "POST", path: "/a", query: "", headers: h1, body: "" };
+    let q1: HttpRequest = HttpRequest { method: "GET", path: "/a", query: "", headers: h1, body: text_to_bytes("") };
+    let q2: HttpRequest = HttpRequest { method: "GET", path: "/b", query: "", headers: h1, body: text_to_bytes("") };
+    let q3: HttpRequest = HttpRequest { method: "POST", path: "/a", query: "", headers: h1, body: text_to_bytes("") };
     call println_bool(q1 < q2);
     call println_bool(q2 < q3);
     call println_bool(q1 < q3);
-    let resp1: HttpResponse = HttpResponse { status: 200, headers: h1, body: "ok" };
-    let resp2: HttpResponse = HttpResponse { status: 201, headers: h2, body: "ok" };
+    let resp1: HttpResponse = HttpResponse { status: 200, headers: h1, body: text_to_bytes("ok") };
+    let resp2: HttpResponse = HttpResponse { status: 201, headers: h2, body: text_to_bytes("ok") };
     call println_bool(resp1 < resp2);
     call println_bool(resp2 > resp1);
 }

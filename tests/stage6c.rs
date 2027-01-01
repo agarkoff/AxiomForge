@@ -464,7 +464,7 @@ const CLIENT_PROGRAM: &str = r#"
 fn render(res: Result<HttpResponse, NetworkError>) -> Text
     ensure true
     body match res {
-        Ok(response) => "ok:" + int_to_text(response.status) + "|" + response.body,
+        Ok(response) => "ok:" + int_to_text(response.status) + "|" + match bytes_to_text(response.body) { Ok(t) => t, Err(_) => "bad" },
         Err(error) => match error {
             Timeout => "err:timeout",
             Unavailable => "err:unavailable",
@@ -811,7 +811,7 @@ test \"real evaluator network call\" effects network {{
         idempotency_key: \"real-op\"
     }};
     let res: Result<HttpResponse, NetworkError> = call network_request(req);
-    assert (match res {{ Ok(r) => r.status == 200 and r.body == \"real\", Err(_) => false }});
+    assert (match res {{ Ok(r) => r.status == 200 and r.body == text_to_bytes(\"real\"), Err(_) => false }});
 }}
 ",
             server.url
