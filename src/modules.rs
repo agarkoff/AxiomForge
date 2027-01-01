@@ -895,6 +895,7 @@ fn resolve_ty(index: usize, ty: &Ty, raws: &[RawInfo], stack: &mut BTreeSet<Stri
         Ty::Bool => Ty::Bool,
         Ty::Int(l, h) => Ty::Int(l.clone(), h.clone()),
         Ty::Text => Ty::Text,
+        Ty::Bytes => Ty::Bytes,
         Ty::Array(inner) => Ty::Array(Box::new(resolve_ty(index, inner, raws, stack)?)),
         Ty::Slice(inner) => Ty::Slice(Box::new(resolve_ty(index, inner, raws, stack)?)),
         Ty::Option(inner) => Ty::Option(Box::new(resolve_ty(index, inner, raws, stack)?)),

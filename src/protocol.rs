@@ -132,8 +132,8 @@ pub fn hex_decode(text: &str) -> Result<Vec<u8>, String> {
     }
     let mut out = Vec::with_capacity(bytes.len() / 2);
     for (index, pair) in bytes.chunks(2).enumerate() {
-        let hi = nibble(pair[0])
-            .ok_or_else(|| format!("invalid hex digit at byte {}", index * 2))?;
+        let hi =
+            nibble(pair[0]).ok_or_else(|| format!("invalid hex digit at byte {}", index * 2))?;
         let lo = nibble(pair[1])
             .ok_or_else(|| format!("invalid hex digit at byte {}", index * 2 + 1))?;
         out.push((hi << 4) | lo);
@@ -142,8 +142,7 @@ pub fn hex_decode(text: &str) -> Result<Vec<u8>, String> {
 }
 
 pub fn base64_encode(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] =
-        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity((bytes.len() + 2) / 3 * 4);
     for chunk in bytes.chunks(3) {
         let b0 = chunk[0] as u32;
@@ -198,7 +197,9 @@ pub fn base64_decode(text: &str) -> Result<Vec<u8>, String> {
             let v = if byte == b'=' {
                 0
             } else {
-                value(byte).ok_or_else(|| format!("invalid base64 character at byte {}", index * 4 + position))?
+                value(byte).ok_or_else(|| {
+                    format!("invalid base64 character at byte {}", index * 4 + position)
+                })?
             };
             acc = (acc << 6) | v;
         }
@@ -209,13 +210,17 @@ pub fn base64_decode(text: &str) -> Result<Vec<u8>, String> {
             0 => out.extend_from_slice(&[b0, b1, b2]),
             1 => {
                 if acc & 0x3f != 0 {
-                    return Err(format!("non-canonical base64 padding bits in group {index}"));
+                    return Err(format!(
+                        "non-canonical base64 padding bits in group {index}"
+                    ));
                 }
                 out.extend_from_slice(&[b0, b1]);
             }
             2 => {
                 if acc & 0xffff != 0 {
-                    return Err(format!("non-canonical base64 padding bits in group {index}"));
+                    return Err(format!(
+                        "non-canonical base64 padding bits in group {index}"
+                    ));
                 }
                 out.push(b0);
             }
@@ -279,7 +284,11 @@ pub fn url_parse(text: &str) -> Result<UrlParts, String> {
         let Some((inner, tail)) = rest.split_once(']') else {
             return Err("unterminated IPv6 host".into());
         };
-        if inner.is_empty() || !inner.bytes().all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.') {
+        if inner.is_empty()
+            || !inner
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.')
+        {
             return Err("invalid IPv6 host".into());
         }
         let host = format!("[{}]", inner.to_ascii_lowercase());
@@ -398,9 +407,7 @@ pub fn query_parse(query: &str) -> Result<Vec<(String, String)>, String> {
 
 pub fn query_format(pairs: &[(String, String)]) -> Result<String, String> {
     if pairs.len() > MAX_QUERY_PARAMS {
-        return Err(format!(
-            "query has more than {MAX_QUERY_PARAMS} parameters"
-        ));
+        return Err(format!("query has more than {MAX_QUERY_PARAMS} parameters"));
     }
     let mut sorted: BTreeMap<&str, &str> = BTreeMap::new();
     for (key, value) in pairs {
@@ -447,14 +454,14 @@ fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() {
         return Some(0);
     }
-    haystack.windows(needle.len()).position(|window| window == needle)
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
 }
 
 fn parse_head<'a>(wire: &'a [u8]) -> Result<(&'a str, Vec<(String, String)>, &'a [u8]), String> {
     if wire.len() > MAX_HTTP_WIRE_BYTES {
-        return Err(format!(
-            "HTTP message exceeds {MAX_HTTP_WIRE_BYTES} bytes"
-        ));
+        return Err(format!("HTTP message exceeds {MAX_HTTP_WIRE_BYTES} bytes"));
     }
     let Some(separator) = find_bytes(wire, b"\r\n\r\n") else {
         return Err("HTTP message has no header terminator".into());
@@ -471,7 +478,9 @@ fn parse_head<'a>(wire: &'a [u8]) -> Result<(&'a str, Vec<(String, String)>, &'a
     let head = std::str::from_utf8(head_bytes)
         .map_err(|_| "HTTP headers are not valid UTF-8".to_string())?;
     let mut lines = head.split("\r\n");
-    let start_line = lines.next().ok_or_else(|| "HTTP message is empty".to_string())?;
+    let start_line = lines
+        .next()
+        .ok_or_else(|| "HTTP message is empty".to_string())?;
     if start_line.is_empty() {
         return Err("HTTP start line is empty".into());
     }
@@ -543,11 +552,14 @@ fn decode_chunked(body: &[u8]) -> Result<Vec<u8>, String> {
         let line = std::str::from_utf8(&body[pos..pos + line_end])
             .map_err(|_| "chunk size line is not ASCII".to_string())?;
         let size_text = line.split(';').next().unwrap_or("");
-        if size_text.is_empty() || size_text.len() > 16 || !size_text.bytes().all(|b| b.is_ascii_hexdigit()) {
+        if size_text.is_empty()
+            || size_text.len() > 16
+            || !size_text.bytes().all(|b| b.is_ascii_hexdigit())
+        {
             return Err("invalid chunk size".into());
         }
-        let size = usize::from_str_radix(size_text, 16)
-            .map_err(|_| "invalid chunk size".to_string())?;
+        let size =
+            usize::from_str_radix(size_text, 16).map_err(|_| "invalid chunk size".to_string())?;
         pos += line_end + 2;
         if size == 0 {
             if body[pos..].starts_with(b"\r\n") {
@@ -565,9 +577,7 @@ fn decode_chunked(body: &[u8]) -> Result<Vec<u8>, String> {
             return Err(format!("more than {MAX_HTTP_CHUNKS} chunks"));
         }
         if out.len() + size > MAX_HTTP_WIRE_BYTES {
-            return Err(format!(
-                "chunked body exceeds {MAX_HTTP_WIRE_BYTES} bytes"
-            ));
+            return Err(format!("chunked body exceeds {MAX_HTTP_WIRE_BYTES} bytes"));
         }
         if pos + size + 2 > body.len() {
             return Err("truncated chunk data".into());
@@ -581,7 +591,11 @@ fn decode_chunked(body: &[u8]) -> Result<Vec<u8>, String> {
     }
 }
 
-fn extract_body(headers: &[(String, String)], body: &[u8], is_request: bool) -> Result<Vec<u8>, String> {
+fn extract_body(
+    headers: &[(String, String)],
+    body: &[u8],
+    is_request: bool,
+) -> Result<Vec<u8>, String> {
     let transfer_encoding = header_lookup(headers, "transfer-encoding");
     let content_length = header_lookup(headers, "content-length");
     if transfer_encoding.is_some() && content_length.is_some() {
@@ -702,9 +716,7 @@ fn assemble_wire(
     out.extend_from_slice(b"\r\n");
     out.extend_from_slice(body);
     if out.len() > MAX_HTTP_WIRE_BYTES {
-        return Err(format!(
-            "HTTP message exceeds {MAX_HTTP_WIRE_BYTES} bytes"
-        ));
+        return Err(format!("HTTP message exceeds {MAX_HTTP_WIRE_BYTES} bytes"));
     }
     Ok(out)
 }
@@ -753,7 +765,9 @@ pub fn http_parse_response(wire: &[u8]) -> Result<HttpResponseParts, String> {
     if code.len() != 3 || !code.bytes().all(|b| b.is_ascii_digit()) {
         return Err("invalid HTTP status code".into());
     }
-    let status: i64 = code.parse().map_err(|_| "invalid HTTP status code".to_string())?;
+    let status: i64 = code
+        .parse()
+        .map_err(|_| "invalid HTTP status code".to_string())?;
     if !(100..=599).contains(&status) {
         return Err("HTTP status must be between 100 and 599".into());
     }

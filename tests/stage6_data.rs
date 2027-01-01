@@ -440,12 +440,12 @@ entry proc main()
         path: \"/deposits\",
         query: \"dry=1\",
         headers: map_put(map_empty(), \"Content-Type\", \"application/json\"),
-        body: encoded
+        body: text_to_bytes(encoded)
     };
     let resp: HttpResponse = HttpResponse {
         status: 201,
         headers: map_put(map_empty(), \"Location\", \"/deposits/1\"),
-        body: req.path
+        body: text_to_bytes(req.path)
     };
     call println(req.method + \" \" + req.path + \"?\" + req.query);
     call println(match map_get(req.headers, \"Content-Type\") {
@@ -453,7 +453,10 @@ entry proc main()
         None => \"none\"
     });
     call println_int(resp.status);
-    call println(resp.body);
+    call println(match bytes_to_text(resp.body) {
+        Ok(text) => text,
+        Err(_) => \"invalid\"
+    });
     call println(match map_get(resp.headers, \"Location\") {
         Some(value) => value,
         None => \"none\"
@@ -508,7 +511,7 @@ entry proc bad()
     let resp: HttpResponse = HttpResponse {
         status: 99,
         headers: map_empty(),
-        body: \"\"
+        body: text_to_bytes(\"\")
     };
     call println_int(resp.status);
 }
@@ -533,7 +536,7 @@ entry proc bad()
         path: \"/\",
         query: \"\",
         headers: map_empty(),
-        body: \"\"
+        body: text_to_bytes(\"\")
     };
     call println(req.method);
 }

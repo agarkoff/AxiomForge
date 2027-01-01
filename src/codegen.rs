@@ -50,6 +50,8 @@ struct Runtime {
     text_len: FuncId,
     text_eq: FuncId,
     text_ne: FuncId,
+    bytes_eq: FuncId,
+    bytes_ne: FuncId,
     text_lt: FuncId,
     text_le: FuncId,
     text_gt: FuncId,
@@ -108,6 +110,29 @@ struct Runtime {
     map_size: FuncId,
     json_parse: FuncId,
     json_encode: FuncId,
+    text_to_bytes: FuncId,
+    bytes_to_text: FuncId,
+    bytes_len: FuncId,
+    bytes_slice: FuncId,
+    bytes_slice_unchecked: FuncId,
+    bytes_concat: FuncId,
+    bytes_to_hex: FuncId,
+    bytes_from_hex: FuncId,
+    bytes_to_base64: FuncId,
+    bytes_from_base64: FuncId,
+    percent_encode: FuncId,
+    percent_decode: FuncId,
+    url_parse: FuncId,
+    url_format: FuncId,
+    url_parse_query: FuncId,
+    url_format_query: FuncId,
+    http_parse_request: FuncId,
+    http_format_request: FuncId,
+    http_parse_response: FuncId,
+    http_format_response: FuncId,
+    http_header_get: FuncId,
+    http_header_put: FuncId,
+    http_header_remove: FuncId,
 }
 
 fn declare_runtime(module: &mut ObjectModule) -> R<Runtime> {
@@ -140,6 +165,23 @@ fn declare_runtime(module: &mut ObjectModule) -> R<Runtime> {
         "axiom_map_size",
         "axiom_json_parse",
         "axiom_json_encode",
+        "axiom_text_to_bytes",
+        "axiom_bytes_to_text",
+        "axiom_bytes_len",
+        "axiom_bytes_to_hex",
+        "axiom_bytes_from_hex",
+        "axiom_bytes_to_base64",
+        "axiom_bytes_from_base64",
+        "axiom_percent_encode",
+        "axiom_percent_decode",
+        "axiom_url_parse",
+        "axiom_url_format",
+        "axiom_url_parse_query",
+        "axiom_url_format_query",
+        "axiom_http_parse_request",
+        "axiom_http_format_request",
+        "axiom_http_parse_response",
+        "axiom_http_format_response",
     ];
     let binary = [
         "axiom_add",
@@ -156,6 +198,8 @@ fn declare_runtime(module: &mut ObjectModule) -> R<Runtime> {
         "axiom_array_get",
         "axiom_text_eq",
         "axiom_text_ne",
+        "axiom_bytes_eq",
+        "axiom_bytes_ne",
         "axiom_text_lt",
         "axiom_text_le",
         "axiom_text_gt",
@@ -175,6 +219,9 @@ fn declare_runtime(module: &mut ObjectModule) -> R<Runtime> {
         "axiom_text_ends_with",
         "axiom_list_prepend",
         "axiom_list_append",
+        "axiom_bytes_concat",
+        "axiom_http_header_get",
+        "axiom_http_header_remove",
     ];
     let ternary = [
         "axiom_array_set",
@@ -186,6 +233,9 @@ fn declare_runtime(module: &mut ObjectModule) -> R<Runtime> {
         "axiom_map_get",
         "axiom_map_contains",
         "axiom_deep_eq",
+        "axiom_bytes_slice",
+        "axiom_bytes_slice_unchecked",
+        "axiom_http_header_put",
     ];
     let quad = ["axiom_map_put", "axiom_scheduler_schedule"];
     let zeroarg = [
@@ -294,6 +344,8 @@ fn declare_runtime(module: &mut ObjectModule) -> R<Runtime> {
         text_len: ids["axiom_text_len"],
         text_eq: ids["axiom_text_eq"],
         text_ne: ids["axiom_text_ne"],
+        bytes_eq: ids["axiom_bytes_eq"],
+        bytes_ne: ids["axiom_bytes_ne"],
         text_lt: ids["axiom_text_lt"],
         text_le: ids["axiom_text_le"],
         text_gt: ids["axiom_text_gt"],
@@ -352,6 +404,29 @@ fn declare_runtime(module: &mut ObjectModule) -> R<Runtime> {
         map_size: ids["axiom_map_size"],
         json_parse: ids["axiom_json_parse"],
         json_encode: ids["axiom_json_encode"],
+        text_to_bytes: ids["axiom_text_to_bytes"],
+        bytes_to_text: ids["axiom_bytes_to_text"],
+        bytes_len: ids["axiom_bytes_len"],
+        bytes_slice: ids["axiom_bytes_slice"],
+        bytes_slice_unchecked: ids["axiom_bytes_slice_unchecked"],
+        bytes_concat: ids["axiom_bytes_concat"],
+        bytes_to_hex: ids["axiom_bytes_to_hex"],
+        bytes_from_hex: ids["axiom_bytes_from_hex"],
+        bytes_to_base64: ids["axiom_bytes_to_base64"],
+        bytes_from_base64: ids["axiom_bytes_from_base64"],
+        percent_encode: ids["axiom_percent_encode"],
+        percent_decode: ids["axiom_percent_decode"],
+        url_parse: ids["axiom_url_parse"],
+        url_format: ids["axiom_url_format"],
+        url_parse_query: ids["axiom_url_parse_query"],
+        url_format_query: ids["axiom_url_format_query"],
+        http_parse_request: ids["axiom_http_parse_request"],
+        http_format_request: ids["axiom_http_format_request"],
+        http_parse_response: ids["axiom_http_parse_response"],
+        http_format_response: ids["axiom_http_format_response"],
+        http_header_get: ids["axiom_http_header_get"],
+        http_header_put: ids["axiom_http_header_put"],
+        http_header_remove: ids["axiom_http_header_remove"],
     })
 }
 
@@ -511,6 +586,17 @@ impl DescTable {
                 lo: String::new(),
                 hi: String::new(),
                 kind: 2,
+                a: 0,
+                b: 0,
+                fields: vec![],
+                field_names: vec![],
+                variants: vec![],
+                variant_names: vec![],
+            },
+            Ty::Bytes => DescDef {
+                lo: String::new(),
+                hi: String::new(),
+                kind: 10,
                 a: 0,
                 b: 0,
                 fields: vec![],
@@ -984,7 +1070,42 @@ impl Cg<'_> {
                 B::Old => Err("codegen: old is not executable".into()),
                 B::Length | B::TextIndexOf | B::MapSize => Ok(Ty::Int(None, None)),
                 B::StartsWith | B::EndsWith | B::MapContains => Ok(Ty::Bool),
-                B::Concat | B::Trim | B::IntToText | B::Join | B::JsonEncode => Ok(Ty::Text),
+                B::Trim | B::IntToText | B::Join | B::JsonEncode => Ok(Ty::Text),
+                B::Concat => match x.1.first().map(|a| self.expr_type(a, types)) {
+                    Some(Ok(Ty::Bytes)) => Ok(Ty::Bytes),
+                    _ => Ok(Ty::Text),
+                },
+                B::TextToBytes => Ok(Ty::Bytes),
+                B::BytesToText | B::PercentDecode | B::UrlFormatQuery => {
+                    Ok(Ty::Result(Box::new(Ty::Text), Box::new(Ty::Text)))
+                }
+                B::BytesToHex | B::BytesToBase64 | B::PercentEncode | B::UrlFormat => Ok(Ty::Text),
+                B::BytesFromHex | B::BytesFromBase64 => {
+                    Ok(Ty::Result(Box::new(Ty::Bytes), Box::new(Ty::Text)))
+                }
+                B::UrlParse => Ok(Ty::Result(
+                    Box::new(Ty::Record("Url".into())),
+                    Box::new(Ty::Text),
+                )),
+                B::UrlParseQuery => Ok(Ty::Result(
+                    Box::new(Ty::Map(Box::new(Ty::Text), Box::new(Ty::Text))),
+                    Box::new(Ty::Text),
+                )),
+                B::HttpParseRequest => Ok(Ty::Result(
+                    Box::new(Ty::Record("HttpRequest".into())),
+                    Box::new(Ty::Text),
+                )),
+                B::HttpParseResponse => Ok(Ty::Result(
+                    Box::new(Ty::Record("HttpResponse".into())),
+                    Box::new(Ty::Text),
+                )),
+                B::HttpFormatRequest | B::HttpFormatResponse => {
+                    Ok(Ty::Result(Box::new(Ty::Bytes), Box::new(Ty::Text)))
+                }
+                B::HttpHeaderGet => Ok(Ty::Option(Box::new(Ty::Text))),
+                B::HttpHeaderPut | B::HttpHeaderRemove => {
+                    Ok(Ty::Map(Box::new(Ty::Text), Box::new(Ty::Text)))
+                }
                 B::Split => Ok(Ty::List(Box::new(Ty::Text))),
                 B::JsonParse => Ok(Ty::Result(
                     Box::new(Ty::Enum("Json".into())),
@@ -1007,8 +1128,9 @@ impl Cg<'_> {
                 B::ParseBool => Ok(Ty::Result(Box::new(Ty::Bool), Box::new(Ty::Text))),
                 B::Slice => match self.expr_type(&x.1[0], types)? {
                     Ty::Text => Ok(Ty::Text),
+                    Ty::Bytes => Ok(Ty::Bytes),
                     Ty::Array(elem) | Ty::Slice(elem) => Ok(Ty::Slice(elem)),
-                    _ => Err("codegen: slice expects Text or an array".into()),
+                    _ => Err("codegen: slice expects Text, Bytes or an array".into()),
                 },
             };
         }
@@ -1173,6 +1295,8 @@ impl Cg<'_> {
                     let value = self.emit(b, &x.1[0], vals, types)?;
                     let id = if ty == Ty::Text {
                         self.rt.text_len
+                    } else if ty == Ty::Bytes {
+                        self.rt.bytes_len
                     } else {
                         self.rt.array_len
                     };
@@ -1193,6 +1317,12 @@ impl Cg<'_> {
                         } else {
                             self.rt.text_slice
                         }
+                    } else if ty == Ty::Bytes {
+                        if elided {
+                            self.rt.bytes_slice_unchecked
+                        } else {
+                            self.rt.bytes_slice
+                        }
                     } else if elided {
                         self.rt.array_slice_unchecked
                     } else {
@@ -1206,9 +1336,15 @@ impl Cg<'_> {
                     Ok(self.call_rt(b, self.rt.starts_with, &[a, c]))
                 }
                 B::Concat => {
+                    let ty = self.expr_type(&x.1[0], types)?;
                     let a = self.emit(b, &x.1[0], vals, types)?;
                     let c = self.emit(b, &x.1[1], vals, types)?;
-                    Ok(self.call_rt(b, self.rt.text_concat, &[a, c]))
+                    let id = if ty == Ty::Bytes {
+                        self.rt.bytes_concat
+                    } else {
+                        self.rt.text_concat
+                    };
+                    Ok(self.call_rt(b, id, &[a, c]))
                 }
                 B::Trim => {
                     let a = self.emit(b, &x.1[0], vals, types)?;
@@ -1293,6 +1429,86 @@ impl Cg<'_> {
                 B::JsonEncode => {
                     let a = self.emit(b, &x.1[0], vals, types)?;
                     Ok(self.call_rt(b, self.rt.json_encode, &[a]))
+                }
+                B::TextToBytes => {
+                    let a = self.emit(b, &x.1[0], vals, types)?;
+                    Ok(self.call_rt(b, self.rt.text_to_bytes, &[a]))
+                }
+                B::BytesToText => {
+                    let a = self.emit(b, &x.1[0], vals, types)?;
+                    Ok(self.call_rt(b, self.rt.bytes_to_text, &[a]))
+                }
+                B::BytesToHex => {
+                    let a = self.emit(b, &x.1[0], vals, types)?;
+                    Ok(self.call_rt(b, self.rt.bytes_to_hex, &[a]))
+                }
+                B::BytesFromHex => {
+                    let a = self.emit(b, &x.1[0], vals, types)?;
+                    Ok(self.call_rt(b, self.rt.bytes_from_hex, &[a]))
+                }
+                B::BytesToBase64 => {
+                    let a = self.emit(b, &x.1[0], vals, types)?;
+                    Ok(self.call_rt(b, self.rt.bytes_to_base64, &[a]))
+                }
+                B::BytesFromBase64 => {
+                    let a = self.emit(b, &x.1[0], vals, types)?;
+                    Ok(self.call_rt(b, self.rt.bytes_from_base64, &[a]))
+                }
+                B::PercentEncode => {
+                    let a = self.emit(b, &x.1[0], vals, types)?;
+                    Ok(self.call_rt(b, self.rt.percent_encode, &[a]))
+                }
+                B::PercentDecode => {
+                    let a = self.emit(b, &x.1[0], vals, types)?;
+                    Ok(self.call_rt(b, self.rt.percent_decode, &[a]))
+                }
+                B::UrlParse => {
+                    let a = self.emit(b, &x.1[0], vals, types)?;
+                    Ok(self.call_rt(b, self.rt.url_parse, &[a]))
+                }
+                B::UrlFormat => {
+                    let a = self.emit(b, &x.1[0], vals, types)?;
+                    Ok(self.call_rt(b, self.rt.url_format, &[a]))
+                }
+                B::UrlParseQuery => {
+                    let a = self.emit(b, &x.1[0], vals, types)?;
+                    Ok(self.call_rt(b, self.rt.url_parse_query, &[a]))
+                }
+                B::UrlFormatQuery => {
+                    let a = self.emit(b, &x.1[0], vals, types)?;
+                    Ok(self.call_rt(b, self.rt.url_format_query, &[a]))
+                }
+                B::HttpParseRequest => {
+                    let a = self.emit(b, &x.1[0], vals, types)?;
+                    Ok(self.call_rt(b, self.rt.http_parse_request, &[a]))
+                }
+                B::HttpFormatRequest => {
+                    let a = self.emit(b, &x.1[0], vals, types)?;
+                    Ok(self.call_rt(b, self.rt.http_format_request, &[a]))
+                }
+                B::HttpParseResponse => {
+                    let a = self.emit(b, &x.1[0], vals, types)?;
+                    Ok(self.call_rt(b, self.rt.http_parse_response, &[a]))
+                }
+                B::HttpFormatResponse => {
+                    let a = self.emit(b, &x.1[0], vals, types)?;
+                    Ok(self.call_rt(b, self.rt.http_format_response, &[a]))
+                }
+                B::HttpHeaderGet => {
+                    let m = self.emit(b, &x.1[0], vals, types)?;
+                    let n = self.emit(b, &x.1[1], vals, types)?;
+                    Ok(self.call_rt(b, self.rt.http_header_get, &[m, n]))
+                }
+                B::HttpHeaderPut => {
+                    let m = self.emit(b, &x.1[0], vals, types)?;
+                    let n = self.emit(b, &x.1[1], vals, types)?;
+                    let v = self.emit(b, &x.1[2], vals, types)?;
+                    Ok(self.call_rt(b, self.rt.http_header_put, &[m, n, v]))
+                }
+                B::HttpHeaderRemove => {
+                    let m = self.emit(b, &x.1[0], vals, types)?;
+                    let n = self.emit(b, &x.1[1], vals, types)?;
+                    Ok(self.call_rt(b, self.rt.http_header_remove, &[m, n]))
                 }
             };
         }
@@ -1675,6 +1891,13 @@ impl Cg<'_> {
                         self.rt.text_eq
                     } else {
                         self.rt.text_ne
+                    };
+                    Ok(self.call_rt(b, id, &[a, c]))
+                } else if lty == Ty::Bytes {
+                    let id = if op == "==" {
+                        self.rt.bytes_eq
+                    } else {
+                        self.rt.bytes_ne
                     };
                     Ok(self.call_rt(b, id, &[a, c]))
                 } else if matches!(lty, Ty::Int(..)) {
@@ -2469,6 +2692,7 @@ fn param_kind(ty: &Ty) -> u8 {
         Ty::Bool => 1,
         Ty::Int(..) => 0,
         Ty::Text => 4,
+        Ty::Bytes => 5,
         Ty::Array(elem) if elem.boolean() => 3,
         Ty::Array(_) => 2,
         Ty::Record(_)
@@ -2487,6 +2711,7 @@ fn result_kind(ty: Option<&Ty>) -> u8 {
         Some(Ty::Bool) => 1,
         Some(Ty::Int(..)) => 0,
         Some(Ty::Text) => 4,
+        Some(Ty::Bytes) => 5,
         Some(
             Ty::Array(_)
             | Ty::Record(_)
@@ -3198,8 +3423,9 @@ pub(super) fn compile(
                 service.effects_field,
                 meta.desc_source,
                 format!(
-                    "#[allow(dead_code)]\nmod netclient {{\n{}\n}}\n",
-                    include_str!("network_client.rs")
+                    "#[allow(dead_code)]\nmod netclient {{\n{}\n}}\n#[allow(dead_code)]\npub mod protocol_codec {{\n{}\n}}\n",
+                    include_str!("network_client.rs"),
+                    include_str!("protocol.rs")
                 ),
                 include_str!("runtime_main.rs"),
                 include_str!("service_pg.rs"),
@@ -3224,8 +3450,9 @@ pub(super) fn compile(
                 meta.result_kind,
                 meta.desc_source,
                 format!(
-                    "#[allow(dead_code)]\nmod netclient {{\n{}\n}}\n",
-                    include_str!("network_client.rs")
+                    "#[allow(dead_code)]\nmod netclient {{\n{}\n}}\n#[allow(dead_code)]\npub mod protocol_codec {{\n{}\n}}\n",
+                    include_str!("network_client.rs"),
+                    include_str!("protocol.rs")
                 ),
                 include_str!("runtime_main.rs")
             )

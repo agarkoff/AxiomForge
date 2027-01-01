@@ -40,7 +40,7 @@ fn hash_text(text: &str) -> String {
 
 fn visit_type(ty: &Ty, known: &BTreeSet<String>, out: &mut BTreeSet<String>) {
     match ty {
-        Ty::Bool | Ty::Int(..) | Ty::Text => {}
+        Ty::Bool | Ty::Int(..) | Ty::Text | Ty::Bytes => {}
         Ty::Array(inner) | Ty::Slice(inner) | Ty::Option(inner) | Ty::List(inner) => {
             visit_type(inner, known, out);
         }

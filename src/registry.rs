@@ -71,6 +71,25 @@ pub(super) enum BuiltinFn {
     MapSize,
     JsonParse,
     JsonEncode,
+    TextToBytes,
+    BytesToText,
+    BytesToHex,
+    BytesFromHex,
+    BytesToBase64,
+    BytesFromBase64,
+    PercentEncode,
+    PercentDecode,
+    UrlParse,
+    UrlFormat,
+    UrlParseQuery,
+    UrlFormatQuery,
+    HttpParseRequest,
+    HttpFormatRequest,
+    HttpParseResponse,
+    HttpFormatResponse,
+    HttpHeaderGet,
+    HttpHeaderPut,
+    HttpHeaderRemove,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -188,18 +207,18 @@ pub(super) const BUILTINS: &[Builtin] = &[
     func(
         BuiltinFn::Length,
         "length",
-        "length(value: Text | Array<T> | Slice<T> | List<T>) -> Integer",
+        "length(value: Text | Bytes | Array<T> | Slice<T> | List<T>) -> Integer",
         &["0 <= result"],
-        "Длина текста в символах Unicode, массива, среза или списка.",
-        "Для Text длина считается в символах Unicode, а не в байтах UTF-8.",
+        "Длина текста в символах Unicode, Bytes в байтах, массива, среза или списка.",
+        "Для Text длина считается в символах Unicode, для Bytes — в байтах UTF-8.",
         "6a",
     ),
     func(
         BuiltinFn::Slice,
         "slice",
-        "slice(value: Text | Array<T> | Slice<T>, lo: Integer, hi: Integer) -> Text | Slice<T>",
+        "slice(value: Text | Bytes | Array<T> | Slice<T>, lo: Integer, hi: Integer) -> Text | Bytes | Slice<T>",
         &["0 <= lo <= hi <= length(value)"],
-        "Срез текста либо снимок элементов массива в полуинтервале [lo, hi).",
+        "Срез текста (в символах Unicode), срез Bytes (в байтах) либо снимок элементов массива в полуинтервале [lo, hi).",
         "Срез массива в текущем рантайме является неизменяемым снимком.",
         "6a",
     ),
@@ -251,9 +270,9 @@ pub(super) const BUILTINS: &[Builtin] = &[
     func(
         BuiltinFn::Concat,
         "concat",
-        "concat(left: Text, right: Text) -> Text",
+        "concat(left: Text | Bytes, right: Text | Bytes) -> Text | Bytes",
         &[],
-        "Конкатенация двух текстов (то же, что оператор + для Text).",
+        "Конкатенация двух текстов (то же, что оператор + для Text) или двух Bytes.",
         "",
         "6a",
     ),
@@ -390,6 +409,177 @@ pub(super) const BUILTINS: &[Builtin] = &[
         &["json_parse(json_encode(value)) == Ok(value)"],
         "Сериализует значение Json в компактный JSON.",
         "В SMT функция аксиоматизирована, нативный энкодер — доверенная часть рантайма.",
+        "6a.2",
+    ),
+    func(
+        BuiltinFn::TextToBytes,
+        "text_to_bytes",
+        "text_to_bytes(text: Text) -> Bytes",
+        &[],
+        "Кодирует текст UTF-8 в байты.",
+        "",
+        "6a.2",
+    ),
+    func(
+        BuiltinFn::BytesToText,
+        "bytes_to_text",
+        "bytes_to_text(data: Bytes) -> Result<Text, Text>",
+        &[],
+        "Декодирует байты как строгий UTF-8; при ошибке возвращает непустой текст ошибки. Обратность text_to_bytes гарантируется рантаймом.",
+        "Отдельные байты (в том числе невалидный UTF-8) декодируются через bytes_to_hex/bytes_from_hex и base64; в SMT функция не интерпретируется, кроме непустоты Err.",
+        "6a.2",
+    ),
+    func(
+        BuiltinFn::BytesToHex,
+        "bytes_to_hex",
+        "bytes_to_hex(data: Bytes) -> Text",
+        &["length(bytes_to_hex(data)) == 2 * length(data)"],
+        "Кодирует байты в hex-строку строчными буквами.",
+        "",
+        "6a.2",
+    ),
+    func(
+        BuiltinFn::BytesFromHex,
+        "bytes_from_hex",
+        "bytes_from_hex(text: Text) -> Result<Bytes, Text>",
+        &["bytes_from_hex(bytes_to_hex(data)) == Ok(data)"],
+        "Разбирает hex-строку (регистр букв любой) в байты; нечётная длина или неверный символ — Err.",
+        "",
+        "6a.2",
+    ),
+    func(
+        BuiltinFn::BytesToBase64,
+        "bytes_to_base64",
+        "bytes_to_base64(data: Bytes) -> Text",
+        &[],
+        "Кодирует байты в стандартный base64 (RFC 4648, алфавит +/, с =).",
+        "",
+        "6a.2",
+    ),
+    func(
+        BuiltinFn::BytesFromBase64,
+        "bytes_from_base64",
+        "bytes_from_base64(text: Text) -> Result<Bytes, Text>",
+        &["bytes_from_base64(bytes_to_base64(data)) == Ok(data)"],
+        "Разбирает канонический base64 с обязательным выравниванием; ошибка алфавита/длины/паддинга — Err.",
+        "",
+        "6a.2",
+    ),
+    func(
+        BuiltinFn::PercentEncode,
+        "percent_encode",
+        "percent_encode(text: Text) -> Text",
+        &[],
+        "Percent-кодирует UTF-8 байты текста по RFC 3986: незакодированы только A-Z a-z 0-9 - _ . ~.",
+        "Пробел кодируется как %20, не как +.",
+        "6a.2",
+    ),
+    func(
+        BuiltinFn::PercentDecode,
+        "percent_decode",
+        "percent_decode(text: Text) -> Result<Text, Text>",
+        &[],
+        "Декодирует %XX-последовательности и требует валидный UTF-8; + остаётся плюсом (формальные запросы разбирает url_parse_query). Обратность percent_encode гарантируется рантаймом.",
+        "В SMT функция не интерпретируется, кроме непустоты Err.",
+        "6a.2",
+    ),
+    func(
+        BuiltinFn::UrlParse,
+        "url_parse",
+        "url_parse(text: Text) -> Result<Url, Text>",
+        &[],
+        "Разбирает абсолютный URL scheme://host[:port]/path?query#fragment; scheme и host приводятся к нижнему регистру, пустой path становится /, port 0 означает отсутствие порта.",
+        "Лимит 4096 байт; userinfo и нестандартный синтаксис отклоняются.",
+        "6a.2",
+    ),
+    func(
+        BuiltinFn::UrlFormat,
+        "url_format",
+        "url_format(url: Url) -> Text",
+        &[],
+        "Форматирует Url обратно в абсолютный URL; пустой path заменяется на /, port 0 опускается.",
+        "",
+        "6a.2",
+    ),
+    func(
+        BuiltinFn::UrlParseQuery,
+        "url_parse_query",
+        "url_parse_query(query: Text) -> Result<Map<Text, Text>, Text>",
+        &[],
+        "Разбирает query string (без ведущего ? или с ним): пары key=value через &, percent-decoding с + = пробел, дубликаты ключа — последнее значение.",
+        "Лимит 4096 байт и 256 параметров; пустое имя ключа и некорректный percent/UTF-8 — Err.",
+        "6a.2",
+    ),
+    func(
+        BuiltinFn::UrlFormatQuery,
+        "url_format_query",
+        "url_format_query(params: Map<Text, Text>) -> Result<Text, Text>",
+        &[],
+        "Форматирует параметры в каноническую query string, отсортированную по ключу, с percent-кодированием.",
+        "Лимит 4096 байт и 256 параметров; пустое имя ключа — Err.",
+        "6a.2",
+    ),
+    func(
+        BuiltinFn::HttpParseRequest,
+        "http_parse_request",
+        "http_parse_request(wire: Bytes) -> Result<HttpRequest, Text>",
+        &[],
+        "Разбирает HTTP/1.0-1.1 запрос: request line, заголовки с регистронезависимой нормализацией имён в нижний регистр, Content-Length, chunked body, Host для HTTP/1.1; тело возвращается как Bytes.",
+        "Лимиты: 65536 байт wire, 100 заголовков, имя 256, значение 8192, 1024 chunk-ов; допускается только origin-form path.",
+        "6a.2",
+    ),
+    func(
+        BuiltinFn::HttpFormatRequest,
+        "http_format_request",
+        "http_format_request(req: HttpRequest) -> Result<Bytes, Text>",
+        &[],
+        "Сериализует запрос в HTTP/1.1 wire-формат: нижний регистр имён заголовков, сортировка по имени, вычисляемый Content-Length, без Transfer-Encoding.",
+        "Требует валидный method, path, отсутствие управляющих символов и заголовок Host.",
+        "6a.2",
+    ),
+    func(
+        BuiltinFn::HttpParseResponse,
+        "http_parse_response",
+        "http_parse_response(wire: Bytes) -> Result<HttpResponse, Text>",
+        &[],
+        "Разбирает HTTP/1.0-1.1 ответ: статусную строку, заголовки с нормализацией имён, Content-Length или chunked body; без длины тело читается до конца входа.",
+        "Статус 100..599; лимиты те же, что у http_parse_request.",
+        "6a.2",
+    ),
+    func(
+        BuiltinFn::HttpFormatResponse,
+        "http_format_response",
+        "http_format_response(resp: HttpResponse) -> Result<Bytes, Text>",
+        &[],
+        "Сериализует ответ в HTTP/1.1 wire-формат с канонической причиной статуса, отсортированными заголовками и вычисляемым Content-Length.",
+        "",
+        "6a.2",
+    ),
+    func(
+        BuiltinFn::HttpHeaderGet,
+        "http_header_get",
+        "http_header_get(headers: Map<Text, Text>, name: Text) -> Option<Text>",
+        &[],
+        "Регистронезависимый поиск HTTP-заголовка; точное совпадение с ключом в нижнем регистре имеет приоритет.",
+        "",
+        "6a.2",
+    ),
+    func(
+        BuiltinFn::HttpHeaderPut,
+        "http_header_put",
+        "http_header_put(headers: Map<Text, Text>, name: Text, value: Text) -> Map<Text, Text>",
+        &["http_header_get(http_header_put(headers, name, value), name) == Some(value)"],
+        "Заменяет все регистровые варианты заголовка и записывает имя в нижнем регистре.",
+        "",
+        "6a.2",
+    ),
+    func(
+        BuiltinFn::HttpHeaderRemove,
+        "http_header_remove",
+        "http_header_remove(headers: Map<Text, Text>, name: Text) -> Map<Text, Text>",
+        &["http_header_get(http_header_remove(headers, name), name) == None"],
+        "Удаляет все регистровые варианты HTTP-заголовка.",
+        "",
         "6a.2",
     ),
     special(
@@ -819,14 +1009,21 @@ pub(super) const TYPES: &[BuiltinType] = &[
         name: "HttpRequest",
         syntax: "HttpRequest { method: Text, path: Text, query: Text, headers: Map<Text, Text>, body: Bytes }",
         docs: "Встроенная запись HTTP-запроса с инвариантом непустых method и path.",
-        limits: "",
+        limits: "Тело — байты; HTTP wire-формат разбирают http_parse_request/http_format_request.",
         since: "6a.2",
     },
     BuiltinType {
         name: "HttpResponse",
         syntax: "HttpResponse { status: Integer, headers: Map<Text, Text>, body: Bytes }",
         docs: "Встроенная запись HTTP-ответа с инвариантом 100 <= status <= 599.",
-        limits: "",
+        limits: "Тело — байты; HTTP wire-формат разбирают http_parse_response/http_format_response.",
+        since: "6a.2",
+    },
+    BuiltinType {
+        name: "Url",
+        syntax: "Url { scheme: Text, host: Text, port: Integer, path: Text, query: Text, fragment: Text }",
+        docs: "Встроенная запись разобранного абсолютного URL; port == 0 означает отсутствие порта, query и fragment без ведущих ? и #.",
+        limits: "Создаётся url_parse; лимит 4096 байт, userinfo не поддерживается.",
         since: "6a.2",
     },
     BuiltinType {
@@ -1281,6 +1478,25 @@ pub(super) fn is_data_builtin_op(op: &str) -> bool {
                 | BuiltinFn::MapSize
                 | BuiltinFn::JsonParse
                 | BuiltinFn::JsonEncode
+                | BuiltinFn::TextToBytes
+                | BuiltinFn::BytesToText
+                | BuiltinFn::BytesToHex
+                | BuiltinFn::BytesFromHex
+                | BuiltinFn::BytesToBase64
+                | BuiltinFn::BytesFromBase64
+                | BuiltinFn::PercentEncode
+                | BuiltinFn::PercentDecode
+                | BuiltinFn::UrlParse
+                | BuiltinFn::UrlFormat
+                | BuiltinFn::UrlParseQuery
+                | BuiltinFn::UrlFormatQuery
+                | BuiltinFn::HttpParseRequest
+                | BuiltinFn::HttpFormatRequest
+                | BuiltinFn::HttpParseResponse
+                | BuiltinFn::HttpFormatResponse
+                | BuiltinFn::HttpHeaderGet
+                | BuiltinFn::HttpHeaderPut
+                | BuiltinFn::HttpHeaderRemove
         )
     )
 }
@@ -1363,6 +1579,25 @@ mod tests {
             "map_size",
             "json_parse",
             "json_encode",
+            "text_to_bytes",
+            "bytes_to_text",
+            "bytes_to_hex",
+            "bytes_from_hex",
+            "bytes_to_base64",
+            "bytes_from_base64",
+            "percent_encode",
+            "percent_decode",
+            "url_parse",
+            "url_format",
+            "url_parse_query",
+            "url_format_query",
+            "http_parse_request",
+            "http_format_request",
+            "http_parse_response",
+            "http_format_response",
+            "http_header_get",
+            "http_header_put",
+            "http_header_remove",
             "read_line",
             "print",
             "println",
@@ -1407,7 +1642,7 @@ mod tests {
                 assert!(proc_ids.insert(id), "duplicate proc id for {}", b.name);
             }
         }
-        assert_eq!(fn_ids.len(), 24);
+        assert_eq!(fn_ids.len(), 43);
         assert_eq!(proc_ids.len(), 17);
         assert_eq!(builtin_fn_id("length"), Some(BuiltinFn::Length));
         assert_eq!(builtin_proc_id("read_file"), Some(BuiltinProc::ReadFile));
