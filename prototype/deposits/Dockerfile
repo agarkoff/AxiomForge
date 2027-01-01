@@ -9,6 +9,7 @@ RUN apt-get update \
 WORKDIR /src
 COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
 COPY src ./src
+COPY examples ./examples
 RUN cargo build --release --locked --bin axiom
 
 COPY prototype/deposits/service.ax /build/service.ax

@@ -2023,6 +2023,144 @@ pub extern "C" fn axiom_deep_copy(desc_id: u64, value: u64) -> u64 {
     deep_copy(desc_id as u32, value)
 }
 
+fn deep_eq(desc_id: u32, a: u64, b: u64) -> bool {
+    let d = desc_of(desc_id);
+    match d.kind {
+        0 => (a != 0) == (b != 0),
+        1 => compare(a, b) == Ordering::Equal,
+        2 => text_ref(a) == text_ref(b),
+        3 | 8 => {
+            let left = array_ref(a);
+            let right = array_ref(b);
+            if left.len != right.len {
+                return false;
+            }
+            for i in 0..left.len as usize {
+                let x = unsafe { *left.data.add(i) };
+                let y = unsafe { *right.data.add(i) };
+                if !deep_eq(d.a, x, y) {
+                    return false;
+                }
+            }
+            true
+        }
+        4 => {
+            if a == 0 || b == 0 {
+                fault("invalid record value");
+            }
+            let left = a as *const u64;
+            let right = b as *const u64;
+            for (i, &field) in d.fields.iter().enumerate() {
+                let x = unsafe { *left.add(i) };
+                let y = unsafe { *right.add(i) };
+                if !deep_eq(field, x, y) {
+                    return false;
+                }
+            }
+            true
+        }
+        5 => {
+            if a == 0 || b == 0 {
+                fault("invalid enum value");
+            }
+            let left = a as *const u64;
+            let right = b as *const u64;
+            let left_tag = unsafe { *left } as usize;
+            let right_tag = unsafe { *right } as usize;
+            if left_tag != right_tag {
+                return false;
+            }
+            let payload = d
+                .variants
+                .get(left_tag)
+                .copied()
+                .unwrap_or_else(|| fault("invalid enum tag"));
+            for (i, &payload_desc) in payload.iter().enumerate() {
+                let x = unsafe { *left.add(1 + i) };
+                let y = unsafe { *right.add(1 + i) };
+                if !deep_eq(payload_desc, x, y) {
+                    return false;
+                }
+            }
+            true
+        }
+        6 => {
+            if a == 0 || b == 0 {
+                fault("invalid option value");
+            }
+            let left = a as *const u64;
+            let right = b as *const u64;
+            let left_tag = unsafe { *left };
+            let right_tag = unsafe { *right };
+            if left_tag != right_tag {
+                return false;
+            }
+            if left_tag == 1 {
+                let x = unsafe { *left.add(1) };
+                let y = unsafe { *right.add(1) };
+                deep_eq(d.a, x, y)
+            } else {
+                true
+            }
+        }
+        7 => {
+            if a == 0 || b == 0 {
+                fault("invalid result value");
+            }
+            let left = a as *const u64;
+            let right = b as *const u64;
+            let left_tag = unsafe { *left };
+            let right_tag = unsafe { *right };
+            if left_tag != right_tag {
+                return false;
+            }
+            let payload_desc = if left_tag == 0 { d.a } else { d.b };
+            let x = unsafe { *left.add(1) };
+            let y = unsafe { *right.add(1) };
+            deep_eq(payload_desc, x, y)
+        }
+        9 => {
+            let left = array_ref(a);
+            let right = array_ref(b);
+            if left.len != right.len {
+                return false;
+            }
+            if left.len % 2 != 0 || right.len % 2 != 0 {
+                fault("corrupt map value");
+            }
+            let mut used = vec![false; (right.len / 2) as usize];
+            for left_pair in (0..left.len as usize).step_by(2) {
+                let key = unsafe { *left.data.add(left_pair) };
+                let value = unsafe { *left.data.add(left_pair + 1) };
+                let mut found = false;
+                for right_pair in (0..right.len as usize).step_by(2) {
+                    let entry = right_pair / 2;
+                    if used[entry] {
+                        continue;
+                    }
+                    let other_key = unsafe { *right.data.add(right_pair) };
+                    let other_value = unsafe { *right.data.add(right_pair + 1) };
+                    if deep_eq(d.a, key, other_key) && deep_eq(d.b, value, other_value) {
+                        used[entry] = true;
+                        found = true;
+                        break;
+                    }
+                }
+                if !found {
+                    return false;
+                }
+            }
+            true
+        }
+        _ => fault("invalid type descriptor kind"),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_deep_eq(desc_id: u64, a: u64, b: u64) -> u64 {
+    bool_value(deep_eq(desc_id as u32, a, b))
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn axiom_array_relocate(ptr: u64, elem_desc: u64) -> u64 {
     let arr = array_ref(ptr);
