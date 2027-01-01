@@ -317,7 +317,7 @@ pub(super) const BUILTINS: &[Builtin] = &[
         "list_append(xs: List<T>, ys: List<T>) -> List<T>",
         &[],
         "Конкатенация двух списков.",
-        "Равенство и сравнение List в языке пока не поддерживаются.",
+        "Поддерживается структурное равенство ==/!=; сравнение порядка пока не поддерживается.",
         "6a.2",
     ),
     func(
@@ -715,6 +715,13 @@ pub(super) const TYPES: &[BuiltinType] = &[
         since: "6a",
     },
     BuiltinType {
+        name: "Bytes",
+        syntax: "Bytes",
+        docs: "Бинарная последовательность байтов; length, slice и concat работают по байтам.",
+        limits: "Поддерживается равенство ==/!=; сравнение порядка не поддерживается. На JSON-границе сервисов кодируется base64-строкой.",
+        since: "6a.2",
+    },
+    BuiltinType {
         name: "Array",
         syntax: "Array<T>",
         docs: "Изменяемый массив фиксированной длины; индексация требует доказанных границ.",
@@ -746,35 +753,42 @@ pub(super) const TYPES: &[BuiltinType] = &[
         name: "List",
         syntax: "List<T>",
         docs: "Неизменяемая последовательность; доступ по индексу с доказанной границей.",
-        limits: "Равенство и сравнение List пока не поддерживаются.",
+        limits: "Поддерживается структурное равенство ==/!=; сравнение порядка пока не поддерживается.",
         since: "6a.2",
     },
     BuiltinType {
         name: "Map",
         syntax: "Map<K, V>",
         docs: "Неизменяемое отображение ключей в значения.",
-        limits: "Ключ только Bool, Integer или Text; равенство Map пока не поддерживается.",
+        limits: "Ключ только Bool, Integer или Text; поддерживается структурное равенство ==/!= независимо от порядка пар.",
         since: "6a.2",
     },
     BuiltinType {
         name: "Json",
         syntax: "Json ::= Null | Bool(Bool) | Int(Integer) | Text(Text) | Array(List<Json>) | Object(Map<Text, Json>)",
         docs: "Встроенное перечисление JSON-значений.",
-        limits: "JSON-числа в текущем срезе только целые.",
+        limits: "JSON-числа в текущем срезе только целые; поддерживается структурное равенство ==/!=.",
         since: "6a.2",
     },
     BuiltinType {
         name: "HttpRequest",
-        syntax: "HttpRequest { method: Text, path: Text, query: Text, headers: Map<Text, Text>, body: Text }",
+        syntax: "HttpRequest { method: Text, path: Text, query: Text, headers: Map<Text, Text>, body: Bytes }",
         docs: "Встроенная запись HTTP-запроса с инвариантом непустых method и path.",
         limits: "",
         since: "6a.2",
     },
     BuiltinType {
         name: "HttpResponse",
-        syntax: "HttpResponse { status: Integer, headers: Map<Text, Text>, body: Text }",
+        syntax: "HttpResponse { status: Integer, headers: Map<Text, Text>, body: Bytes }",
         docs: "Встроенная запись HTTP-ответа с инвариантом 100 <= status <= 599.",
         limits: "",
+        since: "6a.2",
+    },
+    BuiltinType {
+        name: "Url",
+        syntax: "Url { scheme: Text, host: Text, port: Integer, path: Text, query: Text, fragment: Text }",
+        docs: "Встроенная запись разобранного абсолютного URL.",
+        limits: "userinfo не поддерживается; port = 0 означает отсутствие порта.",
         since: "6a.2",
     },
 ];
@@ -810,7 +824,7 @@ pub(super) fn builtin_records() -> Vec<RecordDecl> {
                     "headers".into(),
                     Ty::Map(Box::new(Ty::Text), Box::new(Ty::Text)),
                 ),
-                ("body".into(), Ty::Text),
+                ("body".into(), Ty::Bytes),
             ],
             invariants: vec![e(
                 "and",
@@ -829,7 +843,7 @@ pub(super) fn builtin_records() -> Vec<RecordDecl> {
                     "headers".into(),
                     Ty::Map(Box::new(Ty::Text), Box::new(Ty::Text)),
                 ),
-                ("body".into(), Ty::Text),
+                ("body".into(), Ty::Bytes),
             ],
             invariants: vec![e(
                 "and",
@@ -855,6 +869,19 @@ pub(super) fn builtin_records() -> Vec<RecordDecl> {
                 ("op".into(), Ty::Text),
                 ("args".into(), Ty::List(Box::new(Ty::Text))),
                 ("outcome".into(), Ty::Text),
+            ],
+            invariants: vec![],
+            loc: Box::new(Loc::default()),
+        },
+        RecordDecl {
+            name: "Url".into(),
+            fields: vec![
+                ("scheme".into(), Ty::Text),
+                ("host".into(), Ty::Text),
+                ("port".into(), Ty::Int(None, None)),
+                ("path".into(), Ty::Text),
+                ("query".into(), Ty::Text),
+                ("fragment".into(), Ty::Text),
             ],
             invariants: vec![],
             loc: Box::new(Loc::default()),
@@ -940,6 +967,10 @@ pub(super) const KEYWORDS: &[Keyword] = &[
     Keyword {
         name: "String",
         docs: "Синоним Text.",
+    },
+    Keyword {
+        name: "Bytes",
+        docs: "Бинарная последовательность байтов.",
     },
     Keyword {
         name: "Slice",
@@ -1189,6 +1220,7 @@ pub(super) fn format_ty(ty: &Ty) -> String {
             hi.as_ref().map(ToString::to_string).unwrap_or_default()
         ),
         Ty::Text => "Text".into(),
+        Ty::Bytes => "Bytes".into(),
         Ty::Array(inner) => format!("Array<{}>", format_ty(inner)),
         Ty::Slice(inner) => format!("Slice<{}>", format_ty(inner)),
         Ty::Record(name) => name.clone(),

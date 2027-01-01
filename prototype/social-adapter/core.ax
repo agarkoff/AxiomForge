@@ -1,0 +1,517 @@
+// Prototype domain core of the social-deposit adapter (retail-social-adapter).
+//
+// This file contains only the order-aggregate state machine:
+//   - the state of an application and its status code;
+//   - typed events delivered by the platform;
+//   - typed effects (outbox messages, outbox closure, reply, dead letter);
+//   - pure transitions that mirror ApplicationStatus and the ticket/signing flows.
+//
+// Infrastructure (Kafka topics/headers, PostgreSQL application/outbox/dead_letter
+// tables, HTTP file storage, S3, cron/retry/ShedLock) is intentionally NOT in this
+// module: the current AxiomForge service runtime cannot express or serve it.  See
+// LANGUAGE-GAPS.md and README.md.
+
+const ST_RECEIVED: Integer = 0
+const ST_ACCEPTANCE_SENT: Integer = 1
+const ST_ACCEPTANCE_RECEIVED: Integer = 2
+const ST_APP_SENT_TO_ZM: Integer = 3
+const ST_NEED_MANUAL_REVIEW: Integer = 4
+const ST_AGREEMENT_RECEIVED: Integer = 5
+const ST_AGREEMENT_SENT: Integer = 6
+const ST_AGREEMENT_RECEIVED_BY_EPGU: Integer = 7
+const ST_SIGNED_RECEIVED: Integer = 8
+const ST_SIGNED_RECEIPT_SENT: Integer = 9
+const ST_SIGNED_RECEIPT_RECEIVED: Integer = 10
+const ST_SIGNED_SENT_TO_ZM: Integer = 11
+const ST_REFUSAL_RECEIVED: Integer = 12
+const ST_REFUSAL_RECEIPT_SENT: Integer = 13
+const ST_REFUSAL_RECEIPT_RECEIVED: Integer = 14
+const ST_REFUSAL_SENT_TO_ZM: Integer = 15
+const ST_ZM_REFUSAL_RECEIVED: Integer = 16
+const ST_REJECTION_SENT: Integer = 17
+const ST_REJECTION_RECEIVED: Integer = 18
+const ST_DEPOSIT_OPENED: Integer = 19
+const ST_SERVICE_PROVIDED_SENT: Integer = 20
+const ST_SERVICE_PROVIDED_RECEIVED: Integer = 21
+const ST_ACCOUNT_DETAILS_SENT: Integer = 22
+const ST_ACCOUNT_DETAILS_RECEIVED: Integer = 23
+const ST_ACCOUNT_DETAILS_RESPONSE_RECEIVED: Integer = 24
+
+const PRODUCT_DEPOSIT: Integer = 0
+const PRODUCT_ACCOUNT: Integer = 1
+
+const ET_ACCEPTANCE: Text = "SEND_ACCEPTANCE_STATUS"
+const ET_APPLICATION_ZM: Text = "SEND_APPLICATION_TO_REQUEST_MODULE"
+const ET_AGREEMENT: Text = "SEND_AGREEMENT_TO_EPGU"
+const ET_SIGNED_RECEIPT: Text = "SEND_SIGNED_AGREEMENT_RECEIPT_TO_EPGU"
+const ET_SIGNED_ZM: Text = "SEND_SIGNED_AGREEMENT_TO_REQUEST_MODULE"
+const ET_REFUSAL_RECEIPT: Text = "SEND_SIGNING_REFUSAL_RECEIPT_TO_EPGU"
+const ET_REFUSAL_ZM: Text = "SEND_SIGNING_REFUSAL_TO_REQUEST_MODULE"
+const ET_REJECTION: Text = "SEND_REJECTION_TO_EPGU"
+const ET_SERVICE_PROVIDED: Text = "SEND_SERVICE_PROVIDED_TO_EPGU"
+const ET_ACCOUNT_DETAILS: Text = "SEND_ACCOUNT_DETAILS_TO_EPGU"
+const ET_DEPOSIT_INFO: Text = "SEND_DEPOSIT_ACCOUNT_INFO_TO_EPGU"
+
+record AppState {
+    status: Integer,
+    client_id: Text,
+    signed_client_id: Text,
+    refusal_client_id: Text,
+    rejection_client_id: Text,
+    product: Integer,
+    snils: Text,
+    birth_date: Text,
+    account_number: Text,
+    account_created: Text,
+    account_renew: Text,
+    contract_key: Text,
+    sign_key: Text,
+    signed_date: Text,
+    signature_type: Text,
+    refusal_comment: Text,
+    rejection_comment: Text,
+    invariant status >= 0 and status <= 24
+    invariant product >= 0 and product <= 1
+}
+
+enum Event {
+    Open(Text, Text, Text, Bool, Bool, Integer),
+    OutboxSent(Text),
+    Ticket(Text, Text, Text, Text),
+    Agreement(Text, Text, Text, Text),
+    Signed(Text, Text, Text, Text),
+    SigningRefusal(Text, Text, Text),
+    RequestModuleRefusal(Text),
+    DepositOpened(Text, Text, Text, Text, Text),
+    AccountInfoResponse(Text, Text),
+    DepositClosed(Text, Text, Text, Text, Text, Text, Text)
+}
+
+enum Effect {
+    Queue(Text, Text, Text),
+    Close(Text),
+    Publish(Text, Text, Text),
+    Reply(Text),
+    DeadLetter(Text),
+    RetryLater(Text)
+}
+
+record Transition {
+    state: Option<AppState>,
+    effects: List<Effect>
+}
+
+fn with_status(s: AppState, status: Integer) -> AppState
+    require status >= 0 and status <= 24
+    ensure true
+    body AppState {
+        status: status,
+        client_id: s.client_id,
+        signed_client_id: s.signed_client_id,
+        refusal_client_id: s.refusal_client_id,
+        rejection_client_id: s.rejection_client_id,
+        product: s.product,
+        snils: s.snils,
+        birth_date: s.birth_date,
+        account_number: s.account_number,
+        account_created: s.account_created,
+        account_renew: s.account_renew,
+        contract_key: s.contract_key,
+        sign_key: s.sign_key,
+        signed_date: s.signed_date,
+        signature_type: s.signature_type,
+        refusal_comment: s.refusal_comment,
+        rejection_comment: s.rejection_comment
+    }
+
+fn keep(state: Option<AppState>, out: List<Effect>) -> Transition
+    ensure true
+    body Transition { state: state, effects: out }
+
+fn invalid_application(state: Option<AppState>, reason: Text) -> Transition
+    ensure true
+    body Transition { state: state, effects: list_singleton(Effect::DeadLetter(reason)) }
+
+fn accept_open(state: Option<AppState>, client_id: Text, snils: Text, birth_date: Text, name_ok: Bool, subjects_ok: Bool, kind: Integer) -> Transition
+    ensure true
+    body match state {
+        Some(_) => keep(state, list_empty()),
+        None =>
+            if client_id == "" then invalid_application(state, "clientId is blank")
+            else if not subjects_ok then invalid_application(state, "subjects is empty")
+            else if not name_ok then invalid_application(state, "person name is blank")
+            else if kind != PRODUCT_DEPOSIT and kind != PRODUCT_ACCOUNT then invalid_application(state, "agreement kind is missing or unknown")
+            else if length(snils) != 11 then invalid_application(state, "applicant snils is missing or not 11 digits")
+            else if birth_date == "" then invalid_application(state, "applicant birth date is missing")
+            else Transition {
+                state: Some(AppState {
+                    status: ST_RECEIVED,
+                    client_id: client_id,
+                    signed_client_id: "",
+                    refusal_client_id: "",
+                    rejection_client_id: "",
+                    product: kind,
+                    snils: snils,
+                    birth_date: birth_date,
+                    account_number: "",
+                    account_created: "",
+                    account_renew: "",
+                    contract_key: "",
+                    sign_key: "",
+                    signed_date: "",
+                    signature_type: "",
+                    refusal_comment: "",
+                    rejection_comment: ""
+                }),
+                effects: list_singleton(Effect::Queue(ET_ACCEPTANCE, client_id, "106"))
+            }
+    }
+
+fn accept_outbox_sent(state: Option<AppState>, event_type: Text) -> Transition
+    ensure true
+    body match state {
+        None => keep(state, list_empty()),
+        Some(s) =>
+            if event_type == ET_ACCEPTANCE and s.status == ST_RECEIVED then
+                keep(Some(with_status(s, ST_ACCEPTANCE_SENT)), list_empty())
+            else if event_type == ET_APPLICATION_ZM and s.status == ST_ACCEPTANCE_RECEIVED then
+                keep(Some(with_status(s, ST_APP_SENT_TO_ZM)), list_empty())
+            else if event_type == ET_AGREEMENT and s.status == ST_AGREEMENT_RECEIVED then
+                keep(Some(with_status(s, ST_AGREEMENT_SENT)), list_empty())
+            else if event_type == ET_SIGNED_RECEIPT and s.status == ST_SIGNED_RECEIVED then
+                keep(Some(with_status(s, ST_SIGNED_RECEIPT_SENT)), list_empty())
+            else if event_type == ET_SIGNED_ZM and s.status == ST_SIGNED_RECEIPT_RECEIVED then
+                keep(Some(with_status(s, ST_SIGNED_SENT_TO_ZM)), list_empty())
+            else if event_type == ET_REFUSAL_RECEIPT and s.status == ST_REFUSAL_RECEIVED then
+                keep(Some(with_status(s, ST_REFUSAL_RECEIPT_SENT)), list_empty())
+            else if event_type == ET_REFUSAL_ZM and s.status == ST_REFUSAL_RECEIPT_RECEIVED then
+                keep(Some(with_status(s, ST_REFUSAL_SENT_TO_ZM)), list_empty())
+            else if event_type == ET_REJECTION and s.status == ST_ZM_REFUSAL_RECEIVED then
+                keep(Some(with_status(s, ST_REJECTION_SENT)), list_empty())
+            else if event_type == ET_SERVICE_PROVIDED and s.status == ST_DEPOSIT_OPENED then
+                keep(Some(with_status(s, ST_SERVICE_PROVIDED_SENT)), list_empty())
+            else if event_type == ET_ACCOUNT_DETAILS and s.status == ST_SERVICE_PROVIDED_RECEIVED then
+                keep(Some(with_status(s, ST_ACCOUNT_DETAILS_SENT)), list_empty())
+            else if event_type == ET_DEPOSIT_INFO then
+                keep(state, list_singleton(Effect::Close(ET_DEPOSIT_INFO)))
+            else keep(state, list_empty())
+    }
+
+fn retry_or_fail(state: Option<AppState>, reason: Text) -> Transition
+    ensure true
+    body keep(state, list_singleton(Effect::RetryLater(reason)))
+
+fn ticket_acceptance(s: AppState, client_id: Text) -> Transition
+    ensure true
+    body
+        if s.status == ST_ACCEPTANCE_SENT and client_id == s.client_id then Transition {
+            state: Some(with_status(s, ST_ACCEPTANCE_RECEIVED)),
+            effects: list_append(
+                list_singleton(Effect::Close(ET_ACCEPTANCE)),
+                list_singleton(Effect::Queue(ET_APPLICATION_ZM, s.client_id, "REQUEST_MODULE"))
+            )
+        } else keep(Some(s), list_empty())
+
+fn ticket_agreement(s: AppState, client_id: Text) -> Transition
+    ensure true
+    body
+        if client_id != s.client_id then keep(Some(s), list_singleton(Effect::DeadLetter("ticket clientId does not match sent message")))
+        else if s.status == ST_AGREEMENT_SENT then Transition {
+            state: Some(with_status(s, ST_AGREEMENT_RECEIVED_BY_EPGU)),
+            effects: list_singleton(Effect::Close(ET_AGREEMENT))
+        } else if s.status == ST_AGREEMENT_RECEIVED then retry_or_fail(Some(s), "ticket arrived before status update")
+        else if s.status == ST_AGREEMENT_RECEIVED_BY_EPGU or s.status == ST_SIGNED_RECEIVED or s.status == ST_SIGNED_RECEIPT_SENT or s.status == ST_SIGNED_RECEIPT_RECEIVED or s.status == ST_SIGNED_SENT_TO_ZM or s.status == ST_REFUSAL_RECEIVED or s.status == ST_REFUSAL_RECEIPT_SENT or s.status == ST_REFUSAL_RECEIPT_RECEIVED or s.status == ST_REFUSAL_SENT_TO_ZM then
+            Transition { state: Some(s), effects: list_singleton(Effect::Close(ET_AGREEMENT)) }
+        else keep(Some(s), list_empty())
+
+fn ticket_signed_receipt(s: AppState, client_id: Text) -> Transition
+    ensure true
+    body
+        if s.signed_client_id != "" and client_id != s.signed_client_id then keep(Some(s), list_singleton(Effect::DeadLetter("ticket clientId does not match sent message")))
+        else if s.status == ST_SIGNED_RECEIPT_SENT then Transition {
+            state: Some(with_status(s, ST_SIGNED_RECEIPT_RECEIVED)),
+            effects: list_append(
+                list_singleton(Effect::Close(ET_SIGNED_RECEIPT)),
+                list_singleton(Effect::Queue(ET_SIGNED_ZM, s.signed_client_id, "REQUEST_MODULE"))
+            )
+        } else if s.status == ST_SIGNED_RECEIVED then retry_or_fail(Some(s), "ticket arrived before status update")
+        else if s.status == ST_SIGNED_RECEIPT_RECEIVED or s.status == ST_SIGNED_SENT_TO_ZM then
+            Transition { state: Some(s), effects: list_singleton(Effect::Close(ET_SIGNED_RECEIPT)) }
+        else keep(Some(s), list_empty())
+
+fn ticket_refusal_receipt(s: AppState, client_id: Text) -> Transition
+    ensure true
+    body
+        if s.refusal_client_id != "" and client_id != s.refusal_client_id then keep(Some(s), list_singleton(Effect::DeadLetter("ticket clientId does not match sent message")))
+        else if s.status == ST_REFUSAL_RECEIPT_SENT then Transition {
+            state: Some(with_status(s, ST_REFUSAL_RECEIPT_RECEIVED)),
+            effects: list_append(
+                list_singleton(Effect::Close(ET_REFUSAL_RECEIPT)),
+                list_singleton(Effect::Queue(ET_REFUSAL_ZM, s.refusal_client_id, "REQUEST_MODULE"))
+            )
+        } else if s.status == ST_REFUSAL_RECEIVED then retry_or_fail(Some(s), "ticket arrived before status update")
+        else if s.status == ST_REFUSAL_RECEIPT_RECEIVED or s.status == ST_REFUSAL_SENT_TO_ZM then
+            Transition { state: Some(s), effects: list_singleton(Effect::Close(ET_REFUSAL_RECEIPT)) }
+        else keep(Some(s), list_empty())
+
+fn ticket_rejection(s: AppState) -> Transition
+    ensure true
+    body
+        if s.status == ST_REJECTION_SENT then Transition {
+            state: Some(with_status(s, ST_REJECTION_RECEIVED)),
+            effects: list_singleton(Effect::Close(ET_REJECTION))
+        } else if s.status == ST_ZM_REFUSAL_RECEIVED then retry_or_fail(Some(s), "ticket arrived before status update")
+        else if s.status == ST_REJECTION_RECEIVED then
+            Transition { state: Some(s), effects: list_singleton(Effect::Close(ET_REJECTION)) }
+        else keep(Some(s), list_empty())
+
+fn ticket_service_provided(s: AppState, client_id: Text) -> Transition
+    ensure true
+    body
+        if s.signed_client_id != "" and client_id != s.signed_client_id then keep(Some(s), list_singleton(Effect::DeadLetter("ticket clientId does not match sent message")))
+        else if s.status == ST_SERVICE_PROVIDED_SENT then Transition {
+            state: Some(with_status(s, ST_SERVICE_PROVIDED_RECEIVED)),
+            effects: list_append(
+                list_singleton(Effect::Close(ET_SERVICE_PROVIDED)),
+                list_singleton(Effect::Queue(ET_ACCOUNT_DETAILS, s.signed_client_id, "ACCOUNT_DETAILS"))
+            )
+        } else if s.status == ST_DEPOSIT_OPENED then retry_or_fail(Some(s), "ticket arrived before status update")
+        else if s.status == ST_SERVICE_PROVIDED_RECEIVED or s.status == ST_ACCOUNT_DETAILS_SENT or s.status == ST_ACCOUNT_DETAILS_RECEIVED or s.status == ST_ACCOUNT_DETAILS_RESPONSE_RECEIVED then
+            Transition { state: Some(s), effects: list_singleton(Effect::Close(ET_SERVICE_PROVIDED)) }
+        else keep(Some(s), list_empty())
+
+fn ticket_account_details(s: AppState) -> Transition
+    ensure true
+    body
+        if s.status == ST_ACCOUNT_DETAILS_SENT then Transition {
+            state: Some(with_status(s, ST_ACCOUNT_DETAILS_RECEIVED)),
+            effects: list_singleton(Effect::Close(ET_ACCOUNT_DETAILS))
+        } else if s.status == ST_SERVICE_PROVIDED_RECEIVED then retry_or_fail(Some(s), "ticket arrived before status update")
+        else if s.status == ST_ACCOUNT_DETAILS_RECEIVED or s.status == ST_ACCOUNT_DETAILS_RESPONSE_RECEIVED then
+            Transition { state: Some(s), effects: list_singleton(Effect::Close(ET_ACCOUNT_DETAILS)) }
+        else keep(Some(s), list_empty())
+
+fn accept_ticket(state: Option<AppState>, tech_code: Text, client_id: Text, ticket_result: Text, smev_code: Text) -> Transition
+    ensure true
+    body match state {
+        None => invalid_application(state, "ticket for unknown application"),
+        Some(s) =>
+            if ticket_result != "ACCEPTED" then retry_or_fail(Some(s), "ticket not accepted")
+            else if tech_code == "106" then ticket_acceptance(s, client_id)
+            else if tech_code == "19" then ticket_agreement(s, client_id)
+            else if tech_code == "206" then ticket_signed_receipt(s, client_id)
+            else if tech_code == "0" then ticket_refusal_receipt(s, client_id)
+            else if tech_code == "4" then ticket_rejection(s)
+            else if tech_code == "3" then ticket_service_provided(s, client_id)
+            else if tech_code == "ACCOUNT_DETAILS" or tech_code == "" then ticket_account_details(s)
+            else invalid_application(Some(s), "ticket for unknown techCode")
+    }
+
+fn accept_agreement(state: Option<AppState>, client_id: Text, contract_key: Text, sign_key: Text, sign_date: Text) -> Transition
+    ensure true
+    body match state {
+        None => invalid_application(state, "application not found"),
+        Some(s) =>
+            if contract_key == "" or sign_key == "" then invalid_application(Some(s), "contractKey or signKey is blank")
+            else if s.status == ST_APP_SENT_TO_ZM then Transition {
+                state: Some(AppState {
+                    status: ST_AGREEMENT_RECEIVED,
+                    client_id: s.client_id,
+                    signed_client_id: s.signed_client_id,
+                    refusal_client_id: s.refusal_client_id,
+                    rejection_client_id: s.rejection_client_id,
+                    product: s.product,
+                    snils: s.snils,
+                    birth_date: s.birth_date,
+                    account_number: s.account_number,
+                    account_created: s.account_created,
+                    account_renew: s.account_renew,
+                    contract_key: contract_key,
+                    sign_key: sign_key,
+                    signed_date: sign_date,
+                    signature_type: s.signature_type,
+                    refusal_comment: s.refusal_comment,
+                    rejection_comment: s.rejection_comment
+                }),
+                effects: list_singleton(Effect::Queue(ET_AGREEMENT, s.client_id, "19"))
+            } else if s.status == ST_ACCEPTANCE_RECEIVED then retry_or_fail(Some(s), "agreement arrived before application was marked as sent")
+            else if s.status == ST_AGREEMENT_RECEIVED or s.status == ST_AGREEMENT_SENT or s.status == ST_AGREEMENT_RECEIVED_BY_EPGU or s.status == ST_SIGNED_RECEIVED or s.status == ST_SIGNED_RECEIPT_SENT or s.status == ST_SIGNED_RECEIPT_RECEIVED or s.status == ST_SIGNED_SENT_TO_ZM or s.status == ST_REFUSAL_RECEIVED or s.status == ST_REFUSAL_RECEIPT_SENT or s.status == ST_REFUSAL_RECEIPT_RECEIVED or s.status == ST_REFUSAL_SENT_TO_ZM or s.status == ST_DEPOSIT_OPENED or s.status == ST_SERVICE_PROVIDED_SENT or s.status == ST_SERVICE_PROVIDED_RECEIVED or s.status == ST_ACCOUNT_DETAILS_SENT or s.status == ST_ACCOUNT_DETAILS_RECEIVED or s.status == ST_ACCOUNT_DETAILS_RESPONSE_RECEIVED then keep(Some(s), list_empty())
+            else invalid_application(Some(s), "application is in invalid status for agreement")
+    }
+
+fn accept_signed(state: Option<AppState>, client_id: Text, tech_code: Text, comment: Text, sign_date: Text) -> Transition
+    ensure true
+    body match state {
+        None => invalid_application(state, "application not found"),
+        Some(s) =>
+            if client_id == "" then invalid_application(Some(s), "clientId is blank")
+            else if tech_code != "ACCEPTED" then invalid_application(Some(s), "techCode is not ACCEPTED")
+            else if comment != "GOSKEY_UKEP" and comment != "GOSKEY_UNEP" and comment != "PEP_SMS" then invalid_application(Some(s), "comment is not a supported signature type")
+            else if s.status == ST_AGREEMENT_SENT or s.status == ST_AGREEMENT_RECEIVED_BY_EPGU then Transition {
+                state: Some(AppState {
+                    status: ST_SIGNED_RECEIVED,
+                    client_id: s.client_id,
+                    signed_client_id: client_id,
+                    refusal_client_id: s.refusal_client_id,
+                    rejection_client_id: s.rejection_client_id,
+                    product: s.product,
+                    snils: s.snils,
+                    birth_date: s.birth_date,
+                    account_number: s.account_number,
+                    account_created: s.account_created,
+                    account_renew: s.account_renew,
+                    contract_key: s.contract_key,
+                    sign_key: s.sign_key,
+                    signed_date: sign_date,
+                    signature_type: comment,
+                    refusal_comment: s.refusal_comment,
+                    rejection_comment: s.rejection_comment
+                }),
+                effects: list_singleton(Effect::Queue(ET_SIGNED_RECEIPT, client_id, "206"))
+            } else if s.status == ST_AGREEMENT_RECEIVED then retry_or_fail(Some(s), "signed agreement arrived before agreement was marked as sent")
+            else if s.status == ST_SIGNED_RECEIVED or s.status == ST_SIGNED_RECEIPT_SENT or s.status == ST_SIGNED_RECEIPT_RECEIVED or s.status == ST_SIGNED_SENT_TO_ZM then keep(Some(s), list_empty())
+            else invalid_application(Some(s), "application is in invalid status for signed agreement")
+    }
+
+fn accept_signing_refusal(state: Option<AppState>, client_id: Text, tech_code: Text, comment: Text) -> Transition
+    ensure true
+    body match state {
+        None => invalid_application(state, "application not found"),
+        Some(s) =>
+            if client_id == "" then invalid_application(Some(s), "clientId is blank")
+            else if tech_code != "ERROR" then invalid_application(Some(s), "techCode is not ERROR")
+            else if s.status == ST_AGREEMENT_SENT or s.status == ST_AGREEMENT_RECEIVED_BY_EPGU then Transition {
+                state: Some(AppState {
+                    status: ST_REFUSAL_RECEIVED,
+                    client_id: s.client_id,
+                    signed_client_id: s.signed_client_id,
+                    refusal_client_id: client_id,
+                    rejection_client_id: s.rejection_client_id,
+                    product: s.product,
+                    snils: s.snils,
+                    birth_date: s.birth_date,
+                    account_number: s.account_number,
+                    account_created: s.account_created,
+                    account_renew: s.account_renew,
+                    contract_key: s.contract_key,
+                    sign_key: s.sign_key,
+                    signed_date: s.signed_date,
+                    signature_type: s.signature_type,
+                    refusal_comment: comment,
+                    rejection_comment: s.rejection_comment
+                }),
+                effects: list_singleton(Effect::Queue(ET_REFUSAL_RECEIPT, client_id, "0"))
+            } else if s.status == ST_AGREEMENT_RECEIVED then retry_or_fail(Some(s), "signing refusal arrived before agreement was marked as sent")
+            else if s.status == ST_REFUSAL_RECEIVED or s.status == ST_REFUSAL_RECEIPT_SENT or s.status == ST_REFUSAL_RECEIPT_RECEIVED or s.status == ST_REFUSAL_SENT_TO_ZM then keep(Some(s), list_empty())
+            else invalid_application(Some(s), "application is in invalid status for signing refusal")
+    }
+
+fn accept_zm_refusal(state: Option<AppState>, comment: Text) -> Transition
+    ensure true
+    body match state {
+        None => invalid_application(state, "application not found"),
+        Some(s) =>
+            if comment == "" or length(comment) > 2000 then invalid_application(Some(s), "comment is blank or too long")
+            else if s.status == ST_APP_SENT_TO_ZM or s.status == ST_AGREEMENT_SENT or s.status == ST_AGREEMENT_RECEIVED_BY_EPGU or s.status == ST_SIGNED_SENT_TO_ZM then Transition {
+                state: Some(AppState {
+                    status: ST_ZM_REFUSAL_RECEIVED,
+                    client_id: s.client_id,
+                    signed_client_id: s.signed_client_id,
+                    refusal_client_id: s.refusal_client_id,
+                    rejection_client_id: if s.status == ST_SIGNED_SENT_TO_ZM then s.signed_client_id else s.client_id,
+                    product: s.product,
+                    snils: s.snils,
+                    birth_date: s.birth_date,
+                    account_number: s.account_number,
+                    account_created: s.account_created,
+                    account_renew: s.account_renew,
+                    contract_key: s.contract_key,
+                    sign_key: s.sign_key,
+                    signed_date: s.signed_date,
+                    signature_type: s.signature_type,
+                    refusal_comment: s.refusal_comment,
+                    rejection_comment: comment
+                }),
+                effects: list_singleton(Effect::Queue(ET_REJECTION, if s.status == ST_SIGNED_SENT_TO_ZM then s.signed_client_id else s.client_id, "4"))
+            } else if s.status == ST_ACCEPTANCE_RECEIVED then retry_or_fail(Some(s), "refusal arrived before application was marked as sent to request module")
+            else if s.status == ST_ZM_REFUSAL_RECEIVED or s.status == ST_REJECTION_SENT or s.status == ST_REJECTION_RECEIVED then keep(Some(s), list_empty())
+            else invalid_application(Some(s), "application is in invalid status for request module refusal")
+    }
+
+fn accept_deposit_opened(state: Option<AppState>, account_number: Text, created: Text, renew: Text, snils: Text, birth_date: Text) -> Transition
+    ensure true
+    body match state {
+        None => invalid_application(state, "application not found"),
+        Some(s) =>
+            if s.status == ST_SIGNED_SENT_TO_ZM then Transition {
+                state: Some(AppState {
+                    status: ST_DEPOSIT_OPENED,
+                    client_id: s.client_id,
+                    signed_client_id: s.signed_client_id,
+                    refusal_client_id: s.refusal_client_id,
+                    rejection_client_id: s.rejection_client_id,
+                    product: s.product,
+                    snils: snils,
+                    birth_date: birth_date,
+                    account_number: account_number,
+                    account_created: created,
+                    account_renew: renew,
+                    contract_key: s.contract_key,
+                    sign_key: s.sign_key,
+                    signed_date: s.signed_date,
+                    signature_type: s.signature_type,
+                    refusal_comment: s.refusal_comment,
+                    rejection_comment: s.rejection_comment
+                }),
+                effects: list_singleton(Effect::Queue(ET_SERVICE_PROVIDED, s.signed_client_id, "3"))
+            } else if s.status == ST_SIGNED_RECEIPT_RECEIVED then retry_or_fail(Some(s), "deposit opened event arrived before signed agreement was marked as sent")
+            else if s.status == ST_DEPOSIT_OPENED or s.status == ST_SERVICE_PROVIDED_SENT or s.status == ST_SERVICE_PROVIDED_RECEIVED or s.status == ST_ACCOUNT_DETAILS_SENT or s.status == ST_ACCOUNT_DETAILS_RECEIVED or s.status == ST_ACCOUNT_DETAILS_RESPONSE_RECEIVED then keep(Some(s), list_empty())
+            else invalid_application(Some(s), "application is in invalid status for deposit opened event")
+    }
+
+fn accept_account_info_response(state: Option<AppState>, client_id: Text, info_status: Text) -> Transition
+    ensure true
+    body match state {
+        None => invalid_application(state, "no application with this orderId"),
+        Some(s) =>
+            if client_id == "" then invalid_application(Some(s), "clientId is blank")
+            else if s.status == ST_ACCOUNT_DETAILS_SENT or s.status == ST_ACCOUNT_DETAILS_RECEIVED then Transition {
+                state: Some(with_status(s, if info_status == "SUCCESS" then ST_ACCOUNT_DETAILS_RESPONSE_RECEIVED else ST_NEED_MANUAL_REVIEW)),
+                effects: list_singleton(Effect::Close(ET_ACCOUNT_DETAILS))
+            } else if s.status == ST_ACCOUNT_DETAILS_RESPONSE_RECEIVED or s.status == ST_NEED_MANUAL_REVIEW then keep(Some(s), list_empty())
+            else if s.status == ST_SERVICE_PROVIDED_RECEIVED then retry_or_fail(Some(s), "account info response arrived before account details were sent")
+            else if s.status == ST_SERVICE_PROVIDED_SENT then invalid_application(Some(s), "application does not wait for this response")
+            else invalid_application(Some(s), "application is in invalid status for account info response")
+    }
+
+proc handle(state: Option<AppState>, event: Event) -> Transition
+    ensure match result.state {
+        Some(s) => s.status >= 0 and s.status <= 24 and s.product >= 0 and s.product <= 1,
+        None => true
+    }
+{
+    return match event {
+        Open(client_id, snils, birth_date, name_ok, subjects_ok, kind) =>
+            accept_open(state, client_id, snils, birth_date, name_ok, subjects_ok, kind),
+        OutboxSent(event_type) => accept_outbox_sent(state, event_type),
+        Ticket(tech_code, client_id, ticket_result, smev_code) => accept_ticket(state, tech_code, client_id, ticket_result, smev_code),
+        Agreement(client_id, contract_key, sign_key, sign_date) => accept_agreement(state, client_id, contract_key, sign_key, sign_date),
+        Signed(client_id, tech_code, comment, sign_date) => accept_signed(state, client_id, tech_code, comment, sign_date),
+        SigningRefusal(client_id, tech_code, comment) => accept_signing_refusal(state, client_id, tech_code, comment),
+        RequestModuleRefusal(comment) => accept_zm_refusal(state, comment),
+        DepositOpened(account_number, created, renew, snils, birth_date) => accept_deposit_opened(state, account_number, created, renew, snils, birth_date),
+        AccountInfoResponse(client_id, info_status) => accept_account_info_response(state, client_id, info_status),
+        DepositClosed(message_id, client_id, order_id, snils, birth_date, account_number, account_created) =>
+            Transition {
+                state: state,
+                effects: if message_id == "" or snils == "" or birth_date == "" or account_number == "" or account_created == "" then
+                    list_singleton(Effect::DeadLetter("invalid social deposit event"))
+                else list_singleton(Effect::Queue(ET_DEPOSIT_INFO, message_id, "DEPOSIT_ACCOUNT_INFO"))
+            }
+    };
+}
+
+service SocialAdapterCore {
+    handler: handle
+    key: Text
+}

@@ -15,6 +15,14 @@ x-app-env: &app-env
   KAFKA_TOPIC: deposit.events
   AXIOM_PG_WAIT_MS: "60000"
 
+x-file-env: &file-env
+  AXIOM_SERVICE_BACKEND: file
+  AXIOM_SERVICE_DATA: /data/deposit-store.json
+  AXIOM_SERVICE_ADDR: 0.0.0.0:8080
+
+volumes:
+  deposit-service-file:
+
 services:
   postgres:
     image: postgres:17-alpine
@@ -140,6 +148,75 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+
+  # Lightweight profile: the same compiled service binary backed by the shared
+  # file store (AXIOM_SERVICE_BACKEND=file), without PostgreSQL or Kafka.
+  file-api1:
+    <<: *app
+    profiles: ["file"]
+    command: ["api"]
+    environment:
+      <<: *file-env
+      REPLICA_ID: file-api1
+    ports:
+      - "28181:8080"
+    volumes:
+      - deposit-service-file:/data
+
+  file-api2:
+    <<: *app
+    profiles: ["file"]
+    command: ["api"]
+    environment:
+      <<: *file-env
+      REPLICA_ID: file-api2
+    ports:
+      - "28182:8080"
+    volumes:
+      - deposit-service-file:/data
+
+  file-api3:
+    <<: *app
+    profiles: ["file"]
+    command: ["api"]
+    environment:
+      <<: *file-env
+      REPLICA_ID: file-api3
+    ports:
+      - "28183:8080"
+    volumes:
+      - deposit-service-file:/data
+
+  file-publisher:
+    <<: *app
+    profiles: ["file"]
+    command: ["publisher"]
+    environment:
+      <<: *file-env
+      AXIOM_EFFECT_SINK: /data/effects.jsonl
+    volumes:
+      - deposit-service-file:/data
+
+  loadtest-service:
+    profiles: ["file"]
+    build:
+      context: ../..
+      dockerfile: prototype/deposits/Dockerfile.loadtest_service
+    image: axiomforge-deposits-loadtest-service:local
+    command: ["python", "loadtest_service.py"]
+    environment:
+      API_URLS: http://file-api1:8080,http://file-api2:8080,http://file-api3:8080
+      EFFECT_SINK_FILE: /data/effects.jsonl
+      STORE_FILE: /data/deposit-store.json
+      PYTHONUNBUFFERED: "1"
+    volumes:
+      - deposit-service-file:/data:ro
+    restart: "no"
+    depends_on:
+      - file-api1
+      - file-api2
+      - file-api3
+      - file-publisher
 
   loadtest:
     profiles: ["tools"]

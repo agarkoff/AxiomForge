@@ -1,0 +1,10 @@
+FROM python:3.11-slim
+
+WORKDIR /app
+COPY prototype/deposits/loadtest_service.py /app/loadtest_service.py
+
+ENV PYTHONUNBUFFERED=1 \
+    EFFECT_SINK_FILE=/data/effects.jsonl \
+    STORE_FILE=/data/deposit-store.json
+
+CMD ["python", "loadtest_service.py"]

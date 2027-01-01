@@ -319,12 +319,23 @@ fn check_expr(
             }
         }
         "==" | "!=" => {
-            let a = arg(0)?;
-            let b = arg(1)?;
-            if kind_compatible(&a, &b) && matches!(a, Ty::Bool | Ty::Int(..) | Ty::Text) {
+            if x.1.len() != 2 {
+                return Err("equality expects two arguments".into());
+            }
+            let pair = check_arg(0, None).and_then(|a| check_arg(1, Some(&a)).map(|b| (a, b)));
+            let (a, b) = match pair {
+                Ok(pair) => pair,
+                Err(first) => {
+                    match check_arg(1, None).and_then(|b| check_arg(0, Some(&b)).map(|a| (a, b))) {
+                        Ok(pair) => pair,
+                        Err(_) => return Err(first),
+                    }
+                }
+            };
+            if kind_compatible(&a, &b) && !matches!(a, Ty::Array(_) | Ty::Slice(_)) {
                 Ok(Ty::Bool)
             } else {
-                Err("equality expects matching scalar types".into())
+                Err("equality expects matching scalar or structural types".into())
             }
         }
         "<" | "<=" | ">" | ">=" => {
@@ -3241,9 +3252,12 @@ impl Vc<'_> {
                 Ok((term, and_s(da, db)))
             }
             "==" | "!=" => {
-                let lty = self.infer_ty(&x.1[0], state, bound, result)?;
-                let (a, da) = enc(self, &x.1[0])?;
-                let (b, db) = enc(self, &x.1[1])?;
+                let lty = match self.infer_ty(&x.1[0], state, bound, result) {
+                    Ok(ty) => ty,
+                    Err(_) => self.infer_ty(&x.1[1], state, bound, result)?,
+                };
+                let (a, da) = self.encode_typed(&x.1[0], state, old, bound, result, Some(&lty))?;
+                let (b, db) = self.encode_typed(&x.1[1], state, old, bound, result, Some(&lty))?;
                 let s = if op == "==" { "=" } else { "distinct" };
                 let term = format!("({s} {a} {b})");
                 if matches!(lty, Ty::Int(..)) {

@@ -148,6 +148,40 @@ Kafka-доставка инъецирует `Duplicate`, если вариант
 `consumer_deliveries`/`consumer_duplicates`/`consumer_processed` и метрики арен
 шага.
 
+### Быстрый файловый профиль (без PostgreSQL и Kafka)
+
+Для быстрой проверки сервисного бинарника в прототипе добавлен отдельный
+Docker-профиль `file`: тот же `service.ax` работает с `AXIOM_SERVICE_BACKEND=file`,
+три процесса `api` делят один файл состояния через файловую блокировку
+библиотеки поддержки, а `publisher` пишет доставленные эффекты в общий
+`effects.jsonl`. PostgreSQL и Kafka для этого профиля не нужны.
+
+```powershell
+docker compose -f prototype\deposits\docker-compose.yml --profile file up -d --build `
+  file-api1 file-api2 file-api3 file-publisher
+docker compose -f prototype\deposits\docker-compose.yml --profile file run --rm loadtest-service
+```
+
+API файлового профиля доступны на `localhost:28181`, `28182`, `28183`;
+состояние и журнал эффектов лежат в Docker-томе
+`axiom-deposits_deposit-service-file` (`/data/deposit-store.json` и
+`/data/effects.jsonl`). `loadtest-service` (`loadtest_service.py`) проверяет
+конкурентные списания через три реплики, дубликаты `op_id`, двойное списание,
+закрытие депозита, одинаковое состояние во всех репликах, доставку всех
+`Effect` в файл-приёмник и воспроизведение потока эффектов в итоговое
+состояние. Успешный прогон печатает `ALL CHECKS PASSED`.
+
+Остановить файловый профиль без остановки остальных сервисов проекта:
+
+```powershell
+docker compose -f prototype\deposits\docker-compose.yml --profile file stop `
+  file-api1 file-api2 file-api3 file-publisher
+```
+
+Файловый backend предназначен для одного хоста (файловая блокировка не
+координирует реплики между машинами); для нескольких хостов и полноценной
+Kafka-доставки используется профиль по умолчанию с PostgreSQL/Kafka выше.
+
 Сквозной стенд и проверка (PostgreSQL + Kafka + три реплики `api` + publisher +
 projection consumer + projection-api):
 

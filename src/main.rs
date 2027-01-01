@@ -11,6 +11,9 @@ mod incremental;
 mod inspect;
 mod modules;
 mod proofs;
+#[allow(dead_code)]
+#[path = "protocol.rs"]
+mod protocol_codec;
 mod registry;
 pub(crate) use cli::{args_format_json, sha256_hex, write_stdout_json};
 use registry::{builtin_enums_map, builtin_json_enum, builtin_records, builtin_records_map};
@@ -19,6 +22,7 @@ enum Ty {
     Bool,
     Int(Option<N>, Option<N>),
     Text,
+    Bytes,
     Array(Box<Ty>),
     Slice(Box<Ty>),
     Record(String),
@@ -514,6 +518,7 @@ impl Parser {
             }
             "Integer" => Ok(Ty::Int(None, None)),
             "Text" | "String" => Ok(Ty::Text),
+            "Bytes" => Ok(Ty::Bytes),
             "Array" => {
                 self.need("<")?;
                 let inner = self.ty()?;
@@ -1644,7 +1649,7 @@ fn is_item_start(token: &str) -> bool {
     )
 }
 fn is_reserved_keyword(s: &str) -> bool {
-    "fn proc type entry extern Array Integer Bool Text String Slice Option Result true false if then else not and or in result require requires ensure ensures var let while invariant decreases assert return reads modifies effects forall exists old length call break continue record enum match import as const test provide"
+    "fn proc type entry extern Array Integer Bool Text String Bytes Slice Option Result true false if then else not and or in result require requires ensure ensures var let while invariant decreases assert return reads modifies effects forall exists old length call break continue record enum match import as const test provide"
         .split_whitespace()
         .any(|w| w == s)
 }
@@ -1657,6 +1662,7 @@ fn encode_ty(ty: &Ty) -> String {
             h.as_ref().map(ToString::to_string).unwrap_or_default()
         ),
         Ty::Text => "Text".into(),
+        Ty::Bytes => "Bytes".into(),
         Ty::Array(inner) => format!("Array({})", encode_ty(inner)),
         Ty::Slice(inner) => format!("Slice({})", encode_ty(inner)),
         Ty::Record(name) => format!("Record({name})"),
@@ -1677,6 +1683,10 @@ fn decode_ty(text: &str) -> R<Ty> {
         if rest.starts_with("Text") {
             *pos += 4;
             return Ok(Ty::Text);
+        }
+        if rest.starts_with("Bytes") {
+            *pos += 5;
+            return Ok(Ty::Bytes);
         }
         for (prefix, kind) in [("Array(", 0u8), ("Slice(", 1), ("Option(", 2), ("List(", 3)] {
             if rest.starts_with(prefix) {
