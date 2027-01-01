@@ -546,7 +546,7 @@ entry proc main()
         Ok(_) => \"unexpected\",
         Err(message) => \"rejected\"
     });
-    let bad4: Result<Json, Text> = json_parse(\"1.5\");
+    let bad4: Result<Json, Text> = json_parse(\"1.\");
     call println(match bad4 {
         Ok(_) => \"unexpected\",
         Err(message) => \"rejected\"
@@ -626,7 +626,7 @@ entry proc main()
     assert_eq!(
         stdout_text(&out),
         concat!(
-            "{\"name\":\"de\\\"pos\\\\it\\n\",\"items\":[null,true,-123456789012345678901234567890],\"ok\":false}\n",
+            "{\"items\":[null,true,-123456789012345678901234567890],\"name\":\"de\\\"pos\\\\it\\n\",\"ok\":false}\n",
             "{\"a\":1,\"b\":[true,false,null,\"x\"],\"c\":{\"k\":\"v\"}}\n",
             "{\"a\":2}\n",
             "\"\\\"\\\\/\\b\\f\\n\\r\\tAé😀\"\n",

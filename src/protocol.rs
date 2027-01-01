@@ -5,6 +5,126 @@
 
 use std::collections::BTreeMap;
 
+pub const MAX_JSON_DEPTH: usize = 512;
+pub const MAX_DECIMAL_LEN: usize = 4096;
+const MAX_HTTP_HEAD_BYTES: usize = 1 << 20;
+
+/// Normalizes a JSON number token into the canonical decimal form used by
+/// `Json::Decimal`: plain decimal notation with a fractional part, no leading
+/// zeros, no trailing zeros in the fraction (except one digit for integers),
+/// and no negative zero. `-0.0` and `1.50` normalize to `0.0` and `1.5`;
+/// `1e3` normalizes to `1000.0`.
+pub fn normalize_json_decimal(token: &str) -> Result<String, String> {
+    let bytes = token.as_bytes();
+    let mut pos = 0usize;
+    let negative = if bytes.get(pos) == Some(&b'-') {
+        pos += 1;
+        true
+    } else {
+        false
+    };
+    let int_start = pos;
+    while bytes.get(pos).is_some_and(u8::is_ascii_digit) {
+        pos += 1;
+    }
+    if pos == int_start {
+        return Err("expected digits in JSON number".into());
+    }
+    if bytes[int_start] == b'0' && pos - int_start > 1 {
+        return Err("leading zero in JSON number".into());
+    }
+    let int_digits = &token[int_start..pos];
+    let mut frac_digits = "";
+    if bytes.get(pos) == Some(&b'.') {
+        pos += 1;
+        let frac_start = pos;
+        while bytes.get(pos).is_some_and(u8::is_ascii_digit) {
+            pos += 1;
+        }
+        if pos == frac_start {
+            return Err("expected digits after decimal point".into());
+        }
+        frac_digits = &token[frac_start..pos];
+    }
+    let mut exponent: i64 = 0;
+    if matches!(bytes.get(pos), Some(b'e' | b'E')) {
+        pos += 1;
+        let mut exp_negative = false;
+        if matches!(bytes.get(pos), Some(b'+' | b'-')) {
+            exp_negative = bytes[pos] == b'-';
+            pos += 1;
+        }
+        let exp_start = pos;
+        while bytes.get(pos).is_some_and(u8::is_ascii_digit) {
+            pos += 1;
+        }
+        if pos == exp_start {
+            return Err("expected exponent digits".into());
+        }
+        if pos - exp_start > 9 {
+            return Err("decimal exponent is out of range".into());
+        }
+        let magnitude: i64 = token[exp_start..pos]
+            .parse()
+            .map_err(|_| "decimal exponent is out of range".to_string())?;
+        exponent = if exp_negative { -magnitude } else { magnitude };
+    }
+    if pos != bytes.len() {
+        return Err("unexpected character in JSON number".into());
+    }
+    let mut digits = String::with_capacity(int_digits.len() + frac_digits.len());
+    digits.push_str(int_digits);
+    digits.push_str(frac_digits);
+    let frac_len = frac_digits.len() as i64;
+    let mut exp10 = exponent - frac_len;
+    let Some(first_nonzero) = digits.bytes().position(|b| b != b'0') else {
+        return Ok("0.0".into());
+    };
+    let mut sig = digits[first_nonzero..].to_string();
+    while sig.ends_with('0') {
+        sig.pop();
+        exp10 += 1;
+    }
+    let n = sig.len() as i64;
+    let point = n + exp10;
+    let total_len = if point <= 0 {
+        2 + (-point) as usize + sig.len()
+    } else if point >= n {
+        point as usize + 2
+    } else {
+        sig.len() + 1
+    };
+    if total_len > MAX_DECIMAL_LEN {
+        return Err(format!(
+            "decimal number exceeds {MAX_DECIMAL_LEN} characters"
+        ));
+    }
+    let mut out = String::with_capacity(total_len + usize::from(negative));
+    if negative {
+        out.push('-');
+    }
+    if point <= 0 {
+        out.push_str("0.");
+        for _ in 0..(-point) {
+            out.push('0');
+        }
+        out.push_str(&sig);
+    } else if point >= n {
+        out.push_str(&sig);
+        for _ in 0..(point - n) {
+            out.push('0');
+        }
+        out.push_str(".0");
+    } else {
+        let split = point as usize;
+        out.push_str(&sig[..split]);
+        out.push('.');
+        out.push_str(&sig[split..]);
+    }
+    Ok(out)
+}
+
+
 pub const MAX_HTTP_WIRE_BYTES: usize = 65_536;
 pub const MAX_HTTP_HEADERS: usize = 100;
 pub const MAX_HTTP_HEADER_NAME: usize = 256;

@@ -1994,13 +1994,43 @@ impl JsonParser {
         if self.pos - digits_start > 1 && self.chars[digits_start] == '0' {
             return Err(self.err("leading zero"));
         }
-        if matches!(self.peek(), Some('.' | 'e' | 'E')) {
-            return Err(self.err("non-integer JSON numbers are not supported"));
+        let mut decimal = false;
+        if self.peek() == Some('.') {
+            decimal = true;
+            self.pos += 1;
+            let frac_start = self.pos;
+            while matches!(self.peek(), Some(c) if c.is_ascii_digit()) {
+                self.pos += 1;
+            }
+            if self.pos == frac_start {
+                return Err(self.err("expected digits after decimal point"));
+            }
+        }
+        if matches!(self.peek(), Some('e' | 'E')) {
+            decimal = true;
+            self.pos += 1;
+            if matches!(self.peek(), Some('+' | '-')) {
+                self.pos += 1;
+            }
+            let exp_start = self.pos;
+            while matches!(self.peek(), Some(c) if c.is_ascii_digit()) {
+                self.pos += 1;
+            }
+            if self.pos == exp_start {
+                return Err(self.err("expected exponent digits"));
+            }
         }
         let token: String = self.chars[start..self.pos].iter().collect();
-        match Big::parse(&token) {
-            Ok(value) => Ok(encode_big(value)),
-            Err(message) => Err(self.err(message)),
+        if decimal {
+            match protocol_codec::normalize_json_decimal(&token) {
+                Ok(canonical) => Ok(json_leaf(6, make_text(canonical))),
+                Err(message) => Err(self.err(&message)),
+            }
+        } else {
+            match Big::parse(&token) {
+                Ok(value) => Ok(json_leaf(2, encode_big(value))),
+                Err(message) => Err(self.err(message)),
+            }
         }
     }
     fn parse_array(&mut self) -> Result<u64, String> {
@@ -2093,10 +2123,7 @@ impl JsonParser {
             }
             Some('[') => self.parse_array(),
             Some('{') => self.parse_object(),
-            Some('-' | '0'..='9') => {
-                let value = self.parse_number()?;
-                Ok(json_leaf(2, value))
-            }
+            Some('-' | '0'..='9') => self.parse_number(),
             Some(other) => Err(self.err(&format!("unexpected character {other:?}"))),
             None => Err(self.err("unexpected end of input")),
         }
@@ -2176,16 +2203,30 @@ fn encode_json_value(value: u64, out: &mut String) {
             if arr.len % 2 != 0 {
                 fault("corrupt json object");
             }
-            out.push('{');
+            let mut pairs: Vec<(u64, u64)> = Vec::with_capacity((arr.len / 2) as usize);
             for pair in (0..arr.len as usize).step_by(2) {
-                if pair > 0 {
+                pairs.push((
+                    unsafe { *arr.data.add(pair) },
+                    unsafe { *arr.data.add(pair + 1) },
+                ));
+            }
+            pairs.sort_by(|a, b| text_ref(a.0).cmp(text_ref(b.0)));
+            out.push('{');
+            for (index, (key, value)) in pairs.into_iter().enumerate() {
+                if index > 0 {
                     out.push(',');
                 }
-                write_json_string(text_ref(unsafe { *arr.data.add(pair) }), out);
+                write_json_string(text_ref(key), out);
                 out.push(':');
-                encode_json_value(unsafe { *arr.data.add(pair + 1) }, out);
+                encode_json_value(value, out);
             }
             out.push('}');
+        }
+        6 => {
+            let payload = unsafe { *ptr.add(1) };
+            let canonical = protocol_codec::normalize_json_decimal(text_ref(payload))
+                .unwrap_or_else(|error| fault(&format!("invalid Json::Decimal payload: {error}")));
+            out.push_str(&canonical);
         }
         _ => fault("invalid json tag"),
     }
@@ -2196,6 +2237,31 @@ pub extern "C" fn axiom_json_encode(value: u64) -> u64 {
     let mut out = String::new();
     encode_json_value(value, &mut out);
     make_text(out)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_json_decimal(text: u64) -> u64 {
+    match protocol_codec::normalize_json_decimal(text_ref(text)) {
+        Ok(canonical) => make_tagged(0, json_leaf(6, make_text(canonical))),
+        Err(message) => make_tagged(1, make_text(message)),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_json_decimal_text(value: u64) -> u64 {
+    if value == 0 {
+        return make_tagged(1, make_text("invalid json value".into()));
+    }
+    let ptr = value as *const u64;
+    let tag = unsafe { *ptr };
+    if tag != 6 {
+        return make_tagged(1, make_text("expected Json::Decimal".into()));
+    }
+    let payload = unsafe { *ptr.add(1) };
+    match protocol_codec::normalize_json_decimal(text_ref(payload)) {
+        Ok(canonical) => make_tagged(0, make_text(canonical)),
+        Err(message) => make_tagged(1, make_text(message)),
+    }
 }
 
 fn make_record(fields: Vec<u64>) -> u64 {
