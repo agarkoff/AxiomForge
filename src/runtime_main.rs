@@ -1469,34 +1469,183 @@ pub extern "C" fn axiom_list_append(left: u64, right: u64) -> u64 {
     make_array(values)
 }
 
+fn list_values(list: u64) -> Vec<u64> {
+    let arr = array_ref(list);
+    let mut values = Vec::with_capacity(arr.len as usize);
+    for i in 0..arr.len as usize {
+        values.push(unsafe { *arr.data.add(i) });
+    }
+    values
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_list_head(list: u64) -> u64 {
+    let values = list_values(list);
+    match values.first() {
+        Some(&first) => axiom_make_some(first),
+        None => axiom_make_none(0),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_list_tail(list: u64) -> u64 {
+    let values = list_values(list);
+    if values.len() <= 1 {
+        make_array(vec![])
+    } else {
+        make_array(values[1..].to_vec())
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_list_reverse(list: u64) -> u64 {
+    let mut values = list_values(list);
+    values.reverse();
+    make_array(values)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_list_slice(list: u64, lo: u64, hi: u64) -> u64 {
+    let lower = decode_index(lo);
+    let upper = decode_index(hi);
+    let values = list_values(list);
+    if lower > upper || upper > values.len() {
+        fault("list slice out of bounds");
+    }
+    make_array(values[lower..upper].to_vec())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_list_slice_unchecked(list: u64, lo: u64, hi: u64) -> u64 {
+    let lower = decode_index(lo);
+    let upper = decode_index(hi);
+    let values = list_values(list);
+    make_array(values[lower..upper].to_vec())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_list_contains(list: u64, item: u64, desc: u64) -> u64 {
+    let values = list_values(list);
+    let found = values
+        .iter()
+        .any(|&value| value_eq(desc as u32, value, item));
+    bool_value(found)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_list_index_of(list: u64, item: u64, desc: u64) -> u64 {
+    let values = list_values(list);
+    for (index, &value) in values.iter().enumerate() {
+        if value_eq(desc as u32, value, item) {
+            return encode_count(index);
+        }
+    }
+    encode_small(-1)
+}
+
+fn optional_index(value: u64) -> Option<usize> {
+    let n = if is_small(value) {
+        decode_small(value)
+    } else {
+        decode(value).to_small()?
+    };
+    usize::try_from(n).ok()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_list_insert(list: u64, idx: u64, item: u64) -> u64 {
+    let Some(index) = optional_index(idx) else {
+        return axiom_make_none(0);
+    };
+    let mut values = list_values(list);
+    if index > values.len() {
+        return axiom_make_none(0);
+    }
+    values.insert(index, item);
+    axiom_make_some(make_array(values))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_list_remove(list: u64, idx: u64) -> u64 {
+    let Some(index) = optional_index(idx) else {
+        return axiom_make_none(0);
+    };
+    let mut values = list_values(list);
+    if index >= values.len() {
+        return axiom_make_none(0);
+    }
+    values.remove(index);
+    axiom_make_some(make_array(values))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_list_sort(list: u64, desc: u64) -> u64 {
+    let mut values = list_values(list);
+    let d = desc_of(desc as u32);
+    match d.kind {
+        1 => values.sort_by(|&a, &b| compare(a, b)),
+        2 => values.sort_by(|&a, &b| text_ref(a).cmp(text_ref(b))),
+        _ => fault("list_sort expects Integer or Text elements"),
+    }
+    make_array(values)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_array_to_list(array: u64) -> u64 {
+    make_array(list_values(array))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_list_to_array(list: u64) -> u64 {
+    make_array(list_values(list))
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn axiom_map_empty() -> u64 {
     make_array(vec![])
 }
 
-fn map_key_eq(kind: u64, a: u64, b: u64) -> bool {
-    match kind {
-        0 => (a != 0) == (b != 0),
-        1 => compare(a, b) == Ordering::Equal,
-        2 => text_ref(a) == text_ref(b),
-        _ => fault("invalid map key kind"),
-    }
+fn map_key_eq(desc: u64, a: u64, b: u64) -> bool {
+    value_eq(desc as u32, a, b)
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn axiom_map_put(map: u64, key: u64, value: u64, kind: u64) -> u64 {
+fn map_values(map: u64) -> Vec<u64> {
     let arr = array_ref(map);
     let len = arr.len as usize;
     if len % 2 != 0 {
         fault("corrupt map value");
     }
-    let mut values = Vec::with_capacity(len + 2);
-    let mut replaced = false;
+    let mut values = Vec::with_capacity(len);
     for i in 0..len {
         values.push(unsafe { *arr.data.add(i) });
     }
+    values
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_map_put(map: u64, key: u64, value: u64, desc: u64) -> u64 {
+    let mut values = map_values(map);
+    let len = values.len();
+    let mut replaced = false;
     for pair in (0..len).step_by(2) {
-        if map_key_eq(kind, values[pair], key) {
+        if map_key_eq(desc, values[pair], key) {
+            values[pair + 1] = value;
+            replaced = true;
+            break;
+        }
+    }
+    if !replaced {
+        values.push(key);
+        values.push(value);
+    }
+    make_array(values)
+}
+
+fn map_put_text(map: u64, key: u64, value: u64) -> u64 {
+    let mut values = map_values(map);
+    let mut replaced = false;
+    for pair in (0..values.len()).step_by(2) {
+        if text_ref(values[pair]) == text_ref(key) {
             values[pair + 1] = value;
             replaced = true;
             break;
@@ -1510,35 +1659,81 @@ pub extern "C" fn axiom_map_put(map: u64, key: u64, value: u64, kind: u64) -> u6
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn axiom_map_get(map: u64, key: u64, kind: u64) -> u64 {
-    let arr = array_ref(map);
-    let len = arr.len as usize;
-    if len % 2 != 0 {
-        fault("corrupt map value");
-    }
-    for pair in (0..len).step_by(2) {
-        let candidate = unsafe { *arr.data.add(pair) };
-        if map_key_eq(kind, candidate, key) {
-            return axiom_make_some(unsafe { *arr.data.add(pair + 1) });
+pub extern "C" fn axiom_map_get(map: u64, key: u64, desc: u64) -> u64 {
+    let values = map_values(map);
+    for pair in (0..values.len()).step_by(2) {
+        if map_key_eq(desc, values[pair], key) {
+            return axiom_make_some(values[pair + 1]);
         }
     }
     axiom_make_none(0)
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn axiom_map_contains(map: u64, key: u64, kind: u64) -> u64 {
-    let arr = array_ref(map);
-    let len = arr.len as usize;
-    if len % 2 != 0 {
-        fault("corrupt map value");
-    }
-    for pair in (0..len).step_by(2) {
-        let candidate = unsafe { *arr.data.add(pair) };
-        if map_key_eq(kind, candidate, key) {
+pub extern "C" fn axiom_map_contains(map: u64, key: u64, desc: u64) -> u64 {
+    let values = map_values(map);
+    for pair in (0..values.len()).step_by(2) {
+        if map_key_eq(desc, values[pair], key) {
             return 1;
         }
     }
     0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_map_remove(map: u64, key: u64, desc: u64) -> u64 {
+    let values = map_values(map);
+    let mut out = Vec::with_capacity(values.len());
+    let mut removed = false;
+    for pair in (0..values.len()).step_by(2) {
+        if !removed && map_key_eq(desc, values[pair], key) {
+            removed = true;
+            continue;
+        }
+        out.push(values[pair]);
+        out.push(values[pair + 1]);
+    }
+    make_array(out)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_map_keys(map: u64) -> u64 {
+    let values = map_values(map);
+    let keys: Vec<u64> = (0..values.len()).step_by(2).map(|i| values[i]).collect();
+    make_array(keys)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_map_values(map: u64) -> u64 {
+    let values = map_values(map);
+    let vals: Vec<u64> = (0..values.len())
+        .step_by(2)
+        .map(|i| values[i + 1])
+        .collect();
+    make_array(vals)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_map_merge(left: u64, right: u64, desc: u64) -> u64 {
+    let mut merged = map_values(left);
+    let other = map_values(right);
+    for pair in (0..other.len()).step_by(2) {
+        let key = other[pair];
+        let value = other[pair + 1];
+        let mut replaced = false;
+        for existing in (0..merged.len()).step_by(2) {
+            if map_key_eq(desc, merged[existing], key) {
+                merged[existing + 1] = value;
+                replaced = true;
+                break;
+            }
+        }
+        if !replaced {
+            merged.push(key);
+            merged.push(value);
+        }
+    }
+    make_array(merged)
 }
 
 #[unsafe(no_mangle)]
@@ -1753,7 +1948,7 @@ impl JsonParser {
             }
             let value = self.parse_value()?;
             let key_value = make_text(key);
-            map = axiom_map_put(map, key_value, value, 2);
+            map = map_put_text(map, key_value, value);
             self.skip_ws();
             match self.bump() {
                 Some(',') => {
@@ -2322,6 +2517,133 @@ fn deep_copy(desc_id: u32, value: u64) -> u64 {
         10 => alloc_bytes_box(bytes_ref(value).to_vec()),
         _ => fault("invalid type descriptor kind"),
     }
+}
+
+fn value_eq(desc_id: u32, a: u64, b: u64) -> bool {
+    let d = desc_of(desc_id);
+    match d.kind {
+        0 => (a != 0) == (b != 0),
+        1 => compare(a, b) == Ordering::Equal,
+        2 => text_ref(a) == text_ref(b),
+        3 | 8 => {
+            let left = array_ref(a);
+            let right = array_ref(b);
+            if left.len != right.len {
+                return false;
+            }
+            for i in 0..left.len as usize {
+                let lv = unsafe { *left.data.add(i) };
+                let rv = unsafe { *right.data.add(i) };
+                if !value_eq(d.a, lv, rv) {
+                    return false;
+                }
+            }
+            true
+        }
+        4 => {
+            if a == 0 || b == 0 {
+                fault("invalid record value");
+            }
+            for (i, &field_desc) in d.fields.iter().enumerate() {
+                let lv = unsafe { *(a as *const u64).add(i) };
+                let rv = unsafe { *(b as *const u64).add(i) };
+                if !value_eq(field_desc, lv, rv) {
+                    return false;
+                }
+            }
+            true
+        }
+        5 => {
+            if a == 0 || b == 0 {
+                fault("invalid enum value");
+            }
+            let lt = unsafe { *(a as *const u64) };
+            let rt = unsafe { *(b as *const u64) };
+            if lt != rt {
+                return false;
+            }
+            let variant = d
+                .variants
+                .get(lt as usize)
+                .copied()
+                .unwrap_or_else(|| fault("invalid enum tag"));
+            for (i, &payload_desc) in variant.iter().enumerate() {
+                let lv = unsafe { *(a as *const u64).add(1 + i) };
+                let rv = unsafe { *(b as *const u64).add(1 + i) };
+                if !value_eq(payload_desc, lv, rv) {
+                    return false;
+                }
+            }
+            true
+        }
+        6 => {
+            if a == 0 || b == 0 {
+                fault("invalid option value");
+            }
+            let lt = unsafe { *(a as *const u64) };
+            let rt = unsafe { *(b as *const u64) };
+            if lt != rt {
+                return false;
+            }
+            if lt == 1 {
+                let lv = unsafe { *(a as *const u64).add(1) };
+                let rv = unsafe { *(b as *const u64).add(1) };
+                value_eq(d.a, lv, rv)
+            } else {
+                true
+            }
+        }
+        7 => {
+            if a == 0 || b == 0 {
+                fault("invalid result value");
+            }
+            let lt = unsafe { *(a as *const u64) };
+            let rt = unsafe { *(b as *const u64) };
+            if lt != rt {
+                return false;
+            }
+            let inner = if lt == 0 { d.a } else { d.b };
+            let lv = unsafe { *(a as *const u64).add(1) };
+            let rv = unsafe { *(b as *const u64).add(1) };
+            value_eq(inner, lv, rv)
+        }
+        9 => {
+            let left = array_ref(a);
+            let right = array_ref(b);
+            if left.len % 2 != 0 || right.len % 2 != 0 {
+                fault("corrupt map value");
+            }
+            if left.len != right.len {
+                return false;
+            }
+            for i in (0..left.len as usize).step_by(2) {
+                let lk = unsafe { *left.data.add(i) };
+                let lv = unsafe { *left.data.add(i + 1) };
+                let mut found = false;
+                for j in (0..right.len as usize).step_by(2) {
+                    let rk = unsafe { *right.data.add(j) };
+                    if value_eq(d.a, lk, rk) {
+                        let rv = unsafe { *right.data.add(j + 1) };
+                        if !value_eq(d.b, lv, rv) {
+                            return false;
+                        }
+                        found = true;
+                        break;
+                    }
+                }
+                if !found {
+                    return false;
+                }
+            }
+            true
+        }
+        _ => fault("invalid type descriptor kind"),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_value_eq(desc_id: u64, a: u64, b: u64) -> u64 {
+    bool_value(value_eq(desc_id as u32, a, b))
 }
 
 #[unsafe(no_mangle)]

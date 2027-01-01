@@ -205,8 +205,30 @@ fn builtin_group(b: &Builtin) -> &'static str {
         BuiltinKind::Special => "Специальные формы",
         BuiltinKind::Proc => "Прочее",
         BuiltinKind::Function => match b.name {
-            "list_empty" | "list_singleton" | "list_prepend" | "list_append" => "Списки",
-            "map_empty" | "map_put" | "map_get" | "map_contains" | "map_size" => "Отображения",
+            "list_empty"
+            | "list_singleton"
+            | "list_prepend"
+            | "list_append"
+            | "list_head"
+            | "list_tail"
+            | "list_reverse"
+            | "list_slice"
+            | "list_contains"
+            | "list_index_of"
+            | "list_insert"
+            | "list_remove"
+            | "list_sort"
+            | "array_to_list"
+            | "list_to_array" => "Списки",
+            "map_empty"
+            | "map_put"
+            | "map_get"
+            | "map_contains"
+            | "map_size"
+            | "map_remove"
+            | "map_keys"
+            | "map_values"
+            | "map_merge" => "Отображения",
             "json_parse" | "json_encode" => "JSON",
             "int_to_text" | "parse_int" | "parse_bool" => "Разбор и преобразование",
             "text_to_bytes" | "bytes_to_text" | "bytes_to_hex" | "bytes_from_hex"
@@ -282,8 +304,9 @@ fn section_builtins() -> String {
 fn section_limits() -> String {
     String::from(
         "## 7. Подводные камни и границы доверия\n\n\
-- `json_parse`/`json_encode`, операции `Text`/`List`/`Map` и часть арифметики коллекций аксиоматизированы в SMT, а не доказаны из нативной реализации; конкретное поведение обеспечивает рантайм и тесты.\n\
-- `==`/`!=` и `<`/`<=`/`>`/`>=` поддерживают скаляры и структурные типы (записи, перечисления, `Option`, `Result`, `List`, `Map`, `Json`, HTTP-записи, `Bytes`): записи и коллекции сравниваются лексикографически, `None < Some`, `Ok < Err`, варианты перечислений по порядку объявления, `Map` — по каноническим отсортированным парам; `Array`/`Slice` не сравниваются; ключи `Map` — только `Bool`/`Integer`/`Text`; вложенные шаблоны `match` не поддерживаются.\n\
+- `json_parse`/`json_encode`, операции `Text`/`List`/`Map` и часть арифметики коллекций аксиоматизированы в SMT, а не доказаны из нативной реализации; конкретное поведение обеспечивает рантайм и тесты. Расширенные операции `List`/`Map` и структурное равенство элементов/ключей в рантайме используют дескрипторы типов; SMT-модель задаёт их аксиомами (длины, индексы, вхождения, порядок `list_sort`, ключи/значения `Map`), поэтому `list_sort`, порядок обхода `Map` и сравнение составных ключей — граница доверия рантайма.\n\
+- `==`/`!=` и `<`/`<=`/`>`/`>=` поддерживают скаляры и структурные типы (записи, перечисления, `Option`, `Result`, `List`, `Map`, `Json`, HTTP-записи, `Bytes`): записи и коллекции сравниваются лексикографически, `None < Some`, `Ok < Err`, варианты перечислений по порядку объявления, `Map` — по каноническим отсортированным парам; `Array`/`Slice` не сравниваются; вложенные шаблоны `match` не поддерживаются.\n\
+- Ключи `Map` — `Bool`/`Integer`/`Text` или структурный тип без `Array`/`Slice` (записи, перечисления, `Option`/`Result`/`List`/`Map`), а элементы `list_contains`/`list_index_of` — тот же класс типов; `Array`/`Slice` ключами и элементами этих операций не служат. `list_slice` несёт обязательство `0 <= lo <= hi <= length(xs)`; `list_insert`/`list_remove` возвращают `None` вне диапазона, `list_sort` работает только для `List<Integer>`/`List<Text>`, порядок `map_keys`/`map_values` — порядок первого добавления ключа.\n\
 - `Text` и срезы: `length` и индексы считаются в символах Unicode; срез массива `slice` — неизменяемый снимок. Равенство `Array`/`Slice` не поддерживается.\n\
 - `parse_int`, `parse_bool`, `json_parse` и файловые/консольные операции — доверенная часть рантайма; ошибка ввода-вывода завершает программу кодом 4, ошибка разбора возвращает `Result::Err`.\n\
 - `Bytes`, `HttpRequest`/`HttpResponse` (тело `Bytes`) и `Url` — значения рантайма; `text_to_bytes`/`bytes_to_text`, `percent_encode`/`percent_decode`, `url_*` и `http_*` в SMT аксиоматизированы частично (непустота `Err`, инварианты разобранных HTTP-записей, `bytes_from_hex`/`bytes_from_base64`-roundtrip, длина hex/slice/concat). Обратность `text_to_bytes`/`bytes_to_text` и `percent_encode`/`percent_decode` гарантируется рантаймом и тестами, а не SMT-аксиомами. Лимиты HTTP: 65536 байт wire, 100 заголовков, имя 256, значение 8192, 1024 chunk-а; URL/query — 4096 байт, 256 параметров.\n\
