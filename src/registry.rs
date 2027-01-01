@@ -1639,6 +1639,10 @@ pub(super) const KEYWORDS: &[Keyword] = &[
         name: "provide",
         docs: "Привязка провайдеров эффектов внутри теста.",
     },
+    Keyword {
+        name: "concurrent",
+        docs: "Проверяемый конкурентный контракт: действия задач, инварианты, линейность и liveness.",
+    },
 ];
 
 pub(super) fn is_reserved_word(name: &str) -> bool {

@@ -297,6 +297,7 @@ struct Module {
     aliases: Vec<(String, Ty)>,
     services: Vec<ServiceDecl>,
     tests: Vec<TestDecl>,
+    concurrents: Vec<ConcurrentDecl>,
     span: Span,
 }
 #[derive(Clone, Debug)]
@@ -304,6 +305,44 @@ struct ServiceDecl {
     name: String,
     handler: String,
     key: Ty,
+    loc: Box<Loc>,
+}
+#[derive(Clone, Debug)]
+struct ConcurrentDecl {
+    name: String,
+    state: Ty,
+    init: String,
+    invariants: Vec<E>,
+    terminal: Option<E>,
+    tasks: Vec<TaskDecl>,
+    abstract_ty: Option<Ty>,
+    abstract_init: Option<String>,
+    relation: Option<String>,
+    liveness: Vec<LivenessDecl>,
+    loc: Box<Loc>,
+}
+#[derive(Clone, Debug)]
+struct TaskDecl {
+    name: String,
+    environment: bool,
+    actions: Vec<ActionDecl>,
+    rely: Option<E>,
+    guarantee: Option<E>,
+    loc: Box<Loc>,
+}
+#[derive(Clone, Debug)]
+struct ActionDecl {
+    func: String,
+    maps: Option<String>,
+    loc: Box<Loc>,
+}
+#[derive(Clone, Debug)]
+struct LivenessDecl {
+    name: String,
+    from: E,
+    to: E,
+    measure: E,
+    fairness: String,
     loc: Box<Loc>,
 }
 #[derive(Clone, Debug)]
@@ -981,6 +1020,213 @@ impl Parser {
         }
         Ok((name, args))
     }
+    fn clause_name(&mut self) -> R<String> {
+        let s = self.pop()?;
+        if !ident(&s) {
+            return Err(format!("invalid clause {s}").into());
+        }
+        Ok(s)
+    }
+    fn parse_concurrent_task(&mut self) -> R<TaskDecl> {
+        let decl_start = self.i - 1;
+        let name = self.name()?;
+        self.need("{")?;
+        let mut environment = false;
+        let mut actions = vec![];
+        let mut rely = None;
+        let mut guarantee = None;
+        loop {
+            if self.take("}") {
+                break;
+            }
+            let clause_start = self.i;
+            let clause = self.clause_name()?;
+            match clause.as_str() {
+                "action" => {
+                    self.need(":")?;
+                    let func = self.name()?;
+                    let mut maps = None;
+                    if self.take("maps") {
+                        maps = Some(self.name()?);
+                    }
+                    actions.push(ActionDecl {
+                        func,
+                        maps,
+                        loc: Box::new(Loc::named(self.span_since(clause_start), &name)),
+                    });
+                }
+                "rely" => {
+                    if rely.is_some() {
+                        return Err("duplicate task rely".into());
+                    }
+                    self.need(":")?;
+                    rely = Some(self.expr(0)?);
+                }
+                "guarantee" => {
+                    if guarantee.is_some() {
+                        return Err("duplicate task guarantee".into());
+                    }
+                    self.need(":")?;
+                    guarantee = Some(self.expr(0)?);
+                }
+                "environment" => {
+                    self.need(":")?;
+                    if self.take("true") {
+                        environment = true;
+                    } else if self.take("false") {
+                        environment = false;
+                    } else {
+                        return Err("environment expects true or false".into());
+                    }
+                }
+                _ => return Err(format!("unknown task clause {clause}").into()),
+            }
+            let _ = self.take(";");
+            let _ = self.take(",");
+        }
+        Ok(TaskDecl {
+            name,
+            environment,
+            actions,
+            rely,
+            guarantee,
+            loc: Box::new(Loc::named(self.span_since(decl_start), "task")),
+        })
+    }
+    fn parse_concurrent_liveness(&mut self) -> R<LivenessDecl> {
+        let decl_start = self.i - 1;
+        let name = self.name()?;
+        self.need("{")?;
+        let mut from = None;
+        let mut to = None;
+        let mut measure = None;
+        let mut fairness = None;
+        loop {
+            if self.take("}") {
+                break;
+            }
+            let clause = self.clause_name()?;
+            match clause.as_str() {
+                "from" => {
+                    self.need(":")?;
+                    from = Some(self.expr(0)?);
+                }
+                "to" => {
+                    self.need(":")?;
+                    to = Some(self.expr(0)?);
+                }
+                "measure" => {
+                    self.need(":")?;
+                    measure = Some(self.expr(0)?);
+                }
+                "fairness" => {
+                    self.need(":")?;
+                    let _ = self.take("task");
+                    fairness = Some(self.name()?);
+                }
+                _ => return Err(format!("unknown liveness clause {clause}").into()),
+            }
+            let _ = self.take(";");
+            let _ = self.take(",");
+        }
+        Ok(LivenessDecl {
+            name,
+            from: from.ok_or("liveness requires from: expr")?,
+            to: to.ok_or("liveness requires to: expr")?,
+            measure: measure.ok_or("liveness requires measure: expr")?,
+            fairness: fairness.ok_or("liveness requires fairness: task")?,
+            loc: Box::new(Loc::named(self.span_since(decl_start), "liveness")),
+        })
+    }
+    fn parse_concurrent(&mut self, decl_start: usize) -> R<ConcurrentDecl> {
+        let name = self.name()?;
+        self.need("{")?;
+        let mut state: Option<Ty> = None;
+        let mut init: Option<String> = None;
+        let mut invariants = vec![];
+        let mut terminal = None;
+        let mut tasks = vec![];
+        let mut abstract_ty = None;
+        let mut abstract_init = None;
+        let mut relation = None;
+        let mut liveness = vec![];
+        loop {
+            if self.take("}") {
+                break;
+            }
+            let clause = self.clause_name()?;
+            match clause.as_str() {
+                "state" => {
+                    if state.is_some() {
+                        return Err("duplicate concurrent state".into());
+                    }
+                    self.need(":")?;
+                    state = Some(self.ty()?);
+                }
+                "init" => {
+                    if init.is_some() {
+                        return Err("duplicate concurrent init".into());
+                    }
+                    self.need(":")?;
+                    init = Some(self.name()?);
+                }
+                "invariant" => {
+                    self.need(":")?;
+                    invariants.push(self.expr(0)?);
+                }
+                "terminal" => {
+                    if terminal.is_some() {
+                        return Err("duplicate concurrent terminal".into());
+                    }
+                    self.need(":")?;
+                    terminal = Some(self.expr(0)?);
+                }
+                "task" => {
+                    tasks.push(self.parse_concurrent_task()?);
+                }
+                "abstract" => {
+                    if abstract_ty.is_some() {
+                        return Err("duplicate concurrent abstract".into());
+                    }
+                    self.need(":")?;
+                    abstract_ty = Some(self.ty()?);
+                }
+                "abstract_init" => {
+                    if abstract_init.is_some() {
+                        return Err("duplicate concurrent abstract_init".into());
+                    }
+                    self.need(":")?;
+                    abstract_init = Some(self.name()?);
+                }
+                "relation" => {
+                    if relation.is_some() {
+                        return Err("duplicate concurrent relation".into());
+                    }
+                    self.need(":")?;
+                    relation = Some(self.name()?);
+                }
+                "liveness" => {
+                    liveness.push(self.parse_concurrent_liveness()?);
+                }
+                _ => return Err(format!("unknown concurrent clause {clause}").into()),
+            }
+            let _ = self.take(";");
+            let _ = self.take(",");
+        }
+        Ok(ConcurrentDecl {
+            name,
+            state: state.ok_or("concurrent requires state: type")?,
+            init: init.ok_or("concurrent requires init: name")?,
+            invariants,
+            terminal,
+            tasks,
+            abstract_ty,
+            abstract_init,
+            relation,
+            liveness,
+            loc: Box::new(Loc::named(self.span_since(decl_start), "concurrent")),
+        })
+    }
     fn parse_binding(&mut self, mutable: bool) -> R<Stmt> {
         let name = self.name()?;
         self.need(":")?;
@@ -1276,6 +1522,28 @@ impl Parser {
                         key,
                         loc,
                     });
+                    return Ok(());
+                }
+                if self.peek() == "concurrent" {
+                    let decl_start = self.i;
+                    self.i += 1;
+                    let saved = self.i;
+                    let candidate = self.name()?;
+                    self.i = saved;
+                    if module.imports.iter().any(|i| i.alias == candidate)
+                        || self.types.contains_key(&candidate)
+                        || module.funs.iter().any(|f| f.name == candidate)
+                        || module.procs.iter().any(|p| p.name == candidate)
+                        || module.records.iter().any(|r| r.name == candidate)
+                        || module.enums.iter().any(|e| e.name == candidate)
+                        || module.consts.iter().any(|c| c.name == candidate)
+                        || module.services.iter().any(|s| s.name == candidate)
+                        || module.concurrents.iter().any(|c| c.name == candidate)
+                    {
+                        return Err(format!("duplicate {candidate}").into());
+                    }
+                    let decl = self.parse_concurrent(decl_start)?;
+                    module.concurrents.push(decl);
                     return Ok(());
                 }
                 let is_entry = self.take("entry");
@@ -1669,10 +1937,11 @@ fn is_item_start(token: &str) -> bool {
             | "fn"
             | "proc"
             | "test"
+            | "concurrent"
     )
 }
 fn is_reserved_keyword(s: &str) -> bool {
-    "fn proc type entry extern Array Integer Bool Text String Bytes Slice Option Result true false if then else not and or in result require requires ensure ensures var let while invariant decreases assert return reads modifies effects forall exists old length call break continue record enum match import as const test provide"
+    "fn proc type entry extern Array Integer Bool Text String Bytes Slice Option Result true false if then else not and or in result require requires ensure ensures var let while invariant decreases assert return reads modifies effects forall exists old length call break continue record enum match import as const test provide concurrent"
         .split_whitespace()
         .any(|w| w == s)
 }

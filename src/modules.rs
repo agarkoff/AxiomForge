@@ -756,10 +756,14 @@ fn build_raws(program: &LoadedProgram) -> R<Vec<RawInfo>> {
                 .context(format!("module {} ({})", source.name, chains[index])));
         }
         if !is_root && !parsed.services.is_empty() {
-            return Err(
-                Diagnostic::from("service is only allowed in the root module")
-                    .context(format!("module {} ({})", source.name, chains[index])),
-            );
+            let diagnostic = Diagnostic::from("service is only allowed in the root module")
+                .context(format!("module {} ({})", source.name, chains[index]));
+            return Err(diagnostic);
+        }
+        if !is_root && !parsed.concurrents.is_empty() {
+            let diagnostic = Diagnostic::from("concurrent is only allowed in the root module")
+                .context(format!("module {} ({})", source.name, chains[index]));
+            return Err(diagnostic);
         }
         if parsed.imports.len() != source.imports.len() {
             return Err(Diagnostic::from(format!(
@@ -1553,6 +1557,80 @@ fn assign_node_ids(module: &mut Module) {
     }
 }
 
+fn translate_concurrent(
+    decl: &ConcurrentDecl,
+    index: usize,
+    raws: &[RawInfo],
+    const_exprs: &[Map<String, E>],
+) -> R<ConcurrentDecl> {
+    let raw = &raws[index];
+    let state = resolve_ty_new(index, &decl.state, raws)?;
+    let locals: BTreeSet<String> = ["state".to_string()].into_iter().collect();
+    let tr = |x: &E| translate_expr(x, index, raws, const_exprs, &locals);
+    let mut loc = decl.loc.clone();
+    loc.set_origin(&raw.file, &raw.name, &raw.chain);
+    let invariants = decl.invariants.iter().map(tr).collect::<R<Vec<_>>>()?;
+    let terminal = decl.terminal.as_ref().map(tr).transpose()?;
+    let mut tasks = Vec::with_capacity(decl.tasks.len());
+    for task in &decl.tasks {
+        let rely = task.rely.as_ref().map(tr).transpose()?;
+        let guarantee = task.guarantee.as_ref().map(tr).transpose()?;
+        let mut tloc = task.loc.clone();
+        tloc.set_origin(&raw.file, &raw.name, &raw.chain);
+        tasks.push(TaskDecl {
+            name: task.name.clone(),
+            environment: task.environment,
+            actions: task
+                .actions
+                .iter()
+                .map(|a| {
+                    let mut aloc = a.loc.clone();
+                    aloc.set_origin(&raw.file, &raw.name, &raw.chain);
+                    ActionDecl {
+                        func: a.func.clone(),
+                        maps: a.maps.clone(),
+                        loc: aloc,
+                    }
+                })
+                .collect(),
+            rely,
+            guarantee,
+            loc: tloc,
+        });
+    }
+    let abstract_ty = decl
+        .abstract_ty
+        .as_ref()
+        .map(|ty| resolve_ty_new(index, ty, raws))
+        .transpose()?;
+    let mut liveness = Vec::with_capacity(decl.liveness.len());
+    for item in &decl.liveness {
+        let mut lloc = item.loc.clone();
+        lloc.set_origin(&raw.file, &raw.name, &raw.chain);
+        liveness.push(LivenessDecl {
+            name: item.name.clone(),
+            from: tr(&item.from)?,
+            to: tr(&item.to)?,
+            measure: tr(&item.measure)?,
+            fairness: item.fairness.clone(),
+            loc: lloc,
+        });
+    }
+    Ok(ConcurrentDecl {
+        name: decl.name.clone(),
+        state,
+        init: decl.init.clone(),
+        invariants,
+        terminal,
+        tasks,
+        abstract_ty,
+        abstract_init: decl.abstract_init.clone(),
+        relation: decl.relation.clone(),
+        liveness,
+        loc,
+    })
+}
+
 pub(super) fn link_program(program: &LoadedProgram) -> R<LinkedProgram> {
     let raws = build_raws(program)?;
     let n = raws.len();
@@ -1720,6 +1798,10 @@ pub(super) fn link_program(program: &LoadedProgram) -> R<LinkedProgram> {
                 loc,
             });
         }
+        for decl in &raw.parsed.concurrents {
+            let translated = translate_concurrent(decl, program.root, &raws, &const_exprs)?;
+            combined.concurrents.push(translated);
+        }
     }
 
     if has_consts {
@@ -1832,6 +1914,15 @@ fn build_raws_all(program: &LoadedProgram) -> (Vec<RawInfo>, Vec<Diagnostic>) {
                 &chains[index],
                 source.span,
                 "service is only allowed in the root module",
+            ));
+            valid = false;
+        }
+        if !is_root && !parsed.concurrents.is_empty() {
+            errors.push(module_error(
+                source,
+                &chains[index],
+                source.span,
+                "concurrent is only allowed in the root module",
             ));
             valid = false;
         }
@@ -2135,6 +2226,12 @@ pub(super) fn link_program_all(
             })();
             match built {
                 Ok(service) => combined.services.push(service),
+                Err(error) => errors.push(error),
+            }
+        }
+        for decl in &raw.parsed.concurrents {
+            match translate_concurrent(decl, program.root, &raws, &const_exprs) {
+                Ok(translated) => combined.concurrents.push(translated),
                 Err(error) => errors.push(error),
             }
         }

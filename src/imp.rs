@@ -1841,6 +1841,253 @@ fn check_stmts(
     Ok(())
 }
 
+fn concurrent_ty_ok(actual: &Ty, expected: &Ty) -> bool {
+    kind_compatible(actual, expected) && kind_compatible(expected, actual)
+}
+
+fn validate_concurrent(
+    decl: &ConcurrentDecl,
+    funs: &Map<String, Fun>,
+    records: &Map<String, RecordDecl>,
+    enums: &Map<String, EnumDecl>,
+) -> R<()> {
+    let ctx = TypeCtx {
+        funs,
+        records,
+        enums,
+        compared: RefCell::new(BTreeSet::new()),
+    };
+    let name = &decl.name;
+    let state = decl.state.clone();
+    let mut env_state: Map<String, Ty> = Map::new();
+    env_state.insert("state".into(), state.clone());
+    let check_pred = |expr: &E, allow_old: bool, what: &str| -> R<()> {
+        let ty = check_expr(
+            expr,
+            &env_state,
+            &ctx,
+            &Map::new(),
+            allow_old,
+            true,
+            Some(&Ty::Bool),
+        )?;
+        if ty != Ty::Bool {
+            return Err(format!("{name}: {what} must be Bool").into());
+        }
+        Ok(())
+    };
+    let init = funs
+        .get(&decl.init)
+        .ok_or_else(|| format!("{name}: unknown init function {}", decl.init))?;
+    if !init.args.is_empty() {
+        return Err(format!("{name}: init function {} must take no arguments", decl.init).into());
+    }
+    if !concurrent_ty_ok(&init.out, &state) {
+        return Err(format!("{name}: init function {} must return state type", decl.init).into());
+    }
+    if init.body.is_none() {
+        return Err(format!(
+            "{name}: init function {} requires an explicit body",
+            decl.init
+        )
+        .into());
+    }
+    for inv in &decl.invariants {
+        check_pred(inv, false, "invariant")?;
+    }
+    if let Some(term) = &decl.terminal {
+        check_pred(term, false, "terminal")?;
+    }
+    if decl.tasks.is_empty() {
+        return Err(format!("{name}: concurrent requires at least one task").into());
+    }
+    let mut task_names = BTreeSet::new();
+    let mut action_names = BTreeSet::new();
+    let abstract_enabled = decl.abstract_ty.is_some()
+        || decl.abstract_init.is_some()
+        || decl.relation.is_some()
+        || decl
+            .tasks
+            .iter()
+            .any(|t| t.actions.iter().any(|a| a.maps.is_some()));
+    if abstract_enabled
+        && (decl.abstract_ty.is_none() || decl.abstract_init.is_none() || decl.relation.is_none())
+    {
+        return Err(format!(
+            "{name}: abstract, abstract_init and relation must be declared together"
+        )
+        .into());
+    }
+    let mut abstract_ty: Option<Ty> = None;
+    if let Some(ty) = &decl.abstract_ty {
+        let init_name = decl.abstract_init.as_ref().expect("checked");
+        let ainit = funs
+            .get(init_name)
+            .ok_or_else(|| format!("{name}: unknown abstract_init function {init_name}"))?;
+        if !ainit.args.is_empty() {
+            return Err(format!("{name}: abstract_init {init_name} must take no arguments").into());
+        }
+        if !concurrent_ty_ok(&ainit.out, ty) {
+            return Err(
+                format!("{name}: abstract_init {init_name} must return the abstract type").into(),
+            );
+        }
+        if ainit.body.is_none() {
+            return Err(
+                format!("{name}: abstract_init {init_name} requires an explicit body").into(),
+            );
+        }
+        let rel_name = decl.relation.as_ref().expect("checked");
+        let rel = funs
+            .get(rel_name)
+            .ok_or_else(|| format!("{name}: unknown relation function {rel_name}"))?;
+        if rel.args.len() != 2
+            || !concurrent_ty_ok(&rel.args[0].1, &state)
+            || !concurrent_ty_ok(&rel.args[1].1, ty)
+            || rel.out != Ty::Bool
+        {
+            return Err(format!(
+                "{name}: relation {rel_name} must have signature (state, abstract) -> Bool"
+            )
+            .into());
+        }
+        if rel.body.is_none() {
+            return Err(format!("{name}: relation {rel_name} requires an explicit body").into());
+        }
+        abstract_ty = Some(ty.clone());
+    }
+    for task in &decl.tasks {
+        if !task_names.insert(task.name.clone()) {
+            return Err(format!("{name}: duplicate task {}", task.name).into());
+        }
+        if task.actions.is_empty() {
+            return Err(format!("{name}: task {} requires at least one action", task.name).into());
+        }
+        if let Some(rely) = &task.rely {
+            check_pred(rely, true, &format!("rely of task {}", task.name))?;
+        }
+        if let Some(guarantee) = &task.guarantee {
+            check_pred(guarantee, true, &format!("guarantee of task {}", task.name))?;
+        }
+        for action in &task.actions {
+            if !action_names.insert(action.func.clone()) {
+                return Err(
+                    format!("{name}: action {} belongs to multiple tasks", action.func).into(),
+                );
+            }
+            let f = funs
+                .get(&action.func)
+                .ok_or_else(|| format!("{name}: unknown action function {}", action.func))?;
+            if f.args.len() != 1
+                || !concurrent_ty_ok(&f.args[0].1, &state)
+                || !concurrent_ty_ok(&f.out, &state)
+            {
+                return Err(format!(
+                    "{name}: action {} must have signature (state) -> state",
+                    action.func
+                )
+                .into());
+            }
+            if f.body.is_none() {
+                return Err(
+                    format!("{name}: action {} requires an explicit body", action.func).into(),
+                );
+            }
+            match (&action.maps, &abstract_ty) {
+                (Some(maps), Some(abstract_ty)) => {
+                    if maps != "stutter" {
+                        let g = funs.get(maps).ok_or_else(|| {
+                            format!("{name}: unknown abstract action {maps} for {}", action.func)
+                        })?;
+                        if g.args.len() != 1
+                            || !concurrent_ty_ok(&g.args[0].1, abstract_ty)
+                            || !concurrent_ty_ok(&g.out, abstract_ty)
+                        {
+                            return Err(format!(
+                                "{name}: abstract action {maps} must have signature (abstract) -> abstract"
+                            )
+                            .into());
+                        }
+                        if g.body.is_none() {
+                            return Err(format!(
+                                "{name}: abstract action {maps} requires an explicit body"
+                            )
+                            .into());
+                        }
+                    }
+                }
+                (Some(_), None) => {
+                    return Err(format!(
+                        "{name}: action {} declares maps without an abstract spec",
+                        action.func
+                    )
+                    .into());
+                }
+                (None, Some(_)) => {
+                    return Err(format!(
+                        "{name}: action {} must declare maps abstract_action or maps stutter",
+                        action.func
+                    )
+                    .into());
+                }
+                (None, None) => {}
+            }
+        }
+    }
+    let any_rely = decl.tasks.iter().any(|t| t.rely.is_some());
+    if any_rely {
+        if decl.tasks.len() < 2 {
+            return Err(format!("{name}: rely-guarantee requires at least two tasks").into());
+        }
+        for task in &decl.tasks {
+            if task.rely.is_some() {
+                for other in &decl.tasks {
+                    if other.name != task.name && other.guarantee.is_none() {
+                        return Err(format!(
+                            "{name}: task {} must declare guarantee because task {} declares rely",
+                            other.name, task.name
+                        )
+                        .into());
+                    }
+                }
+            }
+        }
+    }
+    let mut live_names = BTreeSet::new();
+    for live in &decl.liveness {
+        if !live_names.insert(live.name.clone()) {
+            return Err(format!("{name}: duplicate liveness {}", live.name).into());
+        }
+        let fair = decl
+            .tasks
+            .iter()
+            .find(|t| t.name == live.fairness)
+            .ok_or_else(|| format!("{name}: unknown fairness task {}", live.fairness))?;
+        if fair.environment {
+            return Err(format!(
+                "{name}: liveness {} cannot rely on fairness of environment task {}",
+                live.name, live.fairness
+            )
+            .into());
+        }
+        check_pred(&live.from, false, &format!("liveness {} from", live.name))?;
+        check_pred(&live.to, false, &format!("liveness {} to", live.name))?;
+        let mty = check_expr(
+            &live.measure,
+            &env_state,
+            &ctx,
+            &Map::new(),
+            false,
+            true,
+            Some(&int_ty()),
+        )?;
+        if !kind_compatible(&mty, &int_ty()) {
+            return Err(format!("{name}: liveness {} measure must be Integer", live.name).into());
+        }
+    }
+    Ok(())
+}
+
 fn typecheck_module_collect(
     module: &Module,
     all_errors: bool,
@@ -1932,6 +2179,13 @@ fn typecheck_module_collect(
             })(),
             &rec.loc,
             &rec.name
+        );
+    }
+    for decl in &module.concurrents {
+        record!(
+            validate_concurrent(decl, &funs, &records, &enums),
+            &decl.loc,
+            &decl.name
         );
     }
     fn unsupported_entry_ty(t: &Ty) -> bool {
@@ -7664,6 +7918,31 @@ fn module_data_features(module: &Module) -> DataFeatures {
         scan_feature_expr(&p.q, &mut features);
         scan_feature_stmts(&p.body, &mut features);
     }
+    for decl in &module.concurrents {
+        scan_feature_ty(&decl.state, &mut features);
+        if let Some(ty) = &decl.abstract_ty {
+            scan_feature_ty(ty, &mut features);
+        }
+        for inv in &decl.invariants {
+            scan_feature_expr(inv, &mut features);
+        }
+        if let Some(term) = &decl.terminal {
+            scan_feature_expr(term, &mut features);
+        }
+        for task in &decl.tasks {
+            if let Some(rely) = &task.rely {
+                scan_feature_expr(rely, &mut features);
+            }
+            if let Some(guarantee) = &task.guarantee {
+                scan_feature_expr(guarantee, &mut features);
+            }
+        }
+        for live in &decl.liveness {
+            scan_feature_expr(&live.from, &mut features);
+            scan_feature_expr(&live.to, &mut features);
+            scan_feature_expr(&live.measure, &mut features);
+        }
+    }
     features
 }
 
@@ -7702,6 +7981,12 @@ fn datatype_declarations(
             collect_all_types(ty, records, enums, &mut seen, &mut types)?;
         }
         collect_stmt_all_types(&p.body, records, enums, &mut seen, &mut types)?;
+    }
+    for decl in &module.concurrents {
+        collect_all_types(&decl.state, records, enums, &mut seen, &mut types)?;
+        if let Some(ty) = &decl.abstract_ty {
+            collect_all_types(ty, records, enums, &mut seen, &mut types)?;
+        }
     }
     let mut roots = vec![
         Ty::Option(Box::new(Ty::Text)),
@@ -8234,6 +8519,552 @@ fn symbol_reused(cache: &axiom::cache::CacheSession, hits_before: u64, misses_be
         && cache.counters().hits > hits_before
 }
 
+fn conc_fun(vc: &Vc, name: &str) -> R<Fun> {
+    vc.funs
+        .get(name)
+        .cloned()
+        .ok_or_else(|| format!("unknown function {name}").into())
+}
+
+fn conc_state_env(term: &str, ty: &Ty) -> State {
+    let mut st = State::default();
+    st.vars.insert(
+        "state".to_string(),
+        SVal {
+            term: term.to_string(),
+            ty: ty.clone(),
+        },
+    );
+    st
+}
+
+fn conc_expr(
+    vc: &mut Vc,
+    expr: &E,
+    state: &State,
+    old: Option<&State>,
+    base: &[String],
+    label: &str,
+) -> R<String> {
+    let (term, def) = vc.encode(expr, state, old, &Map::new(), None)?;
+    check_defined(vc, base, def, label);
+    Ok(term)
+}
+
+fn conc_preds(
+    vc: &mut Vc,
+    exprs: &[E],
+    state: &State,
+    old: Option<&State>,
+    base: &[String],
+    label: &str,
+) -> R<String> {
+    let mut out = "true".to_string();
+    for (i, expr) in exprs.iter().enumerate() {
+        let l = if exprs.len() > 1 {
+            format!("{label} #{i}")
+        } else {
+            label.to_string()
+        };
+        let term = conc_expr(vc, expr, state, old, base, &l)?;
+        out = and_s(out, term);
+    }
+    Ok(out)
+}
+
+fn conc_guard(vc: &mut Vc, f: &Fun, state_term: &str, base: &[String], label: &str) -> R<String> {
+    let (param, pty) = f
+        .args
+        .first()
+        .cloned()
+        .ok_or("concurrent action requires one parameter")?;
+    let mut callee = State::default();
+    callee.vars.insert(
+        param,
+        SVal {
+            term: state_term.to_string(),
+            ty: pty,
+        },
+    );
+    let (term, def) = vc.encode(&f.p, &callee, None, &Map::new(), None)?;
+    check_defined(vc, base, def, label);
+    Ok(term)
+}
+
+fn conc_call(
+    vc: &mut Vc,
+    name: &str,
+    arg_names: &[&str],
+    state: &State,
+    out_ty: &Ty,
+) -> R<(String, String)> {
+    let expr = E(
+        format!("@{name}"),
+        arg_names.iter().map(|n| leaf(n)).collect(),
+    );
+    vc.encode_typed(&expr, state, None, &Map::new(), None, Some(out_ty))
+}
+
+struct ConcRel<'a> {
+    name: &'a str,
+    concrete_ty: &'a Ty,
+    abstract_ty: &'a Ty,
+}
+
+impl ConcRel<'_> {
+    fn check(
+        &self,
+        vc: &mut Vc,
+        concrete: &str,
+        abstract_state: &str,
+        base: &[String],
+        label: &str,
+    ) -> R<String> {
+        let mut env = State::default();
+        env.vars.insert(
+            "c".into(),
+            SVal {
+                term: concrete.to_string(),
+                ty: self.concrete_ty.clone(),
+            },
+        );
+        env.vars.insert(
+            "ab".into(),
+            SVal {
+                term: abstract_state.to_string(),
+                ty: self.abstract_ty.clone(),
+            },
+        );
+        let expr = E(format!("@{}", self.name), vec![leaf("c"), leaf("ab")]);
+        let (term, def) = vc.encode_typed(&expr, &env, None, &Map::new(), None, Some(&Ty::Bool))?;
+        check_defined(vc, base, def, label);
+        Ok(term)
+    }
+}
+
+struct ConcActionInfo {
+    task_idx: usize,
+    task_name: String,
+    func: String,
+    maps: Option<String>,
+    guard: String,
+    next: String,
+}
+
+fn verify_concurrent(vc: &mut Vc, decl: &ConcurrentDecl) -> R<()> {
+    let spec = decl.name.clone();
+    let state_ty = decl.state.clone();
+    let state_sort = sort_of(&state_ty)?;
+    let s = vc.smt.fresh_const("conc_state", &state_sort);
+    let st_s = conc_state_env(&s, &state_ty);
+    let mut base_dom: Vec<String> = vec![];
+    let dom_s = vc.domain(&state_ty, &s)?;
+    if dom_s != "true" {
+        base_dom.push(dom_s);
+    }
+    let inv_s = conc_preds(
+        vc,
+        &decl.invariants,
+        &st_s,
+        None,
+        &base_dom,
+        &format!("concurrent invariant {spec}"),
+    )?;
+    let mut ctx_inv = base_dom.clone();
+    if inv_s != "true" {
+        ctx_inv.push(inv_s.clone());
+    }
+
+    // Initial state satisfies the shared invariant.
+    let init_fun = conc_fun(vc, &decl.init)?;
+    let init_expr = format!("@{}", init_fun.name);
+    let (init_term, init_def) = vc.encode_typed(
+        &E(init_expr, vec![]),
+        &State::default(),
+        None,
+        &Map::new(),
+        None,
+        Some(&state_ty),
+    )?;
+    check_defined(vc, &[], init_def, &format!("concurrent init {spec}"));
+    let st_init = conc_state_env(&init_term, &state_ty);
+    let inv_init = conc_preds(
+        vc,
+        &decl.invariants,
+        &st_init,
+        None,
+        &[],
+        &format!("concurrent invariant initial {spec}"),
+    )?;
+    check_goal(
+        vc,
+        &[],
+        inv_init,
+        &format!("concurrent invariant initial {spec}"),
+    );
+
+    // Actions: safety (invariant preservation), guarantee, and metadata.
+    let mut infos: Vec<ConcActionInfo> = Vec::new();
+    for (task_idx, task) in decl.tasks.iter().enumerate() {
+        for action in &task.actions {
+            let f = conc_fun(vc, &action.func)?;
+            let guard_label = format!("concurrent guard {spec} {}.{}", task.name, action.func);
+            let guard = conc_guard(vc, &f, &s, &ctx_inv, &guard_label)?;
+            let mut ctx_act = ctx_inv.clone();
+            if guard != "true" {
+                ctx_act.push(guard.clone());
+            }
+            let (next, call_def) = conc_call(vc, &action.func, &["state"], &st_s, &state_ty)?;
+            check_defined(
+                vc,
+                &ctx_act,
+                call_def,
+                &format!("concurrent action {spec} {}.{}", task.name, action.func),
+            );
+            let st_next = conc_state_env(&next, &state_ty);
+            let step_label = format!(
+                "concurrent invariant preservation {spec} {}.{}",
+                task.name, action.func
+            );
+            let inv_next = conc_preds(vc, &decl.invariants, &st_next, None, &ctx_act, &step_label)?;
+            check_goal(vc, &ctx_act, inv_next, &step_label);
+            if let Some(guarantee) = &task.guarantee {
+                let label = format!("concurrent guarantee {spec} {}.{}", task.name, action.func);
+                let g_term = conc_expr(vc, guarantee, &st_next, Some(&st_s), &ctx_act, &label)?;
+                check_goal(vc, &ctx_act, g_term, &label);
+            }
+            infos.push(ConcActionInfo {
+                task_idx,
+                task_name: task.name.clone(),
+                func: action.func.clone(),
+                maps: action.maps.clone(),
+                guard,
+                next,
+            });
+        }
+    }
+
+    // Rely-guarantee: stability under the assumed environment relation, and
+    // adequacy of rely by the guarantees of all other tasks (or stuttering).
+    if decl.tasks.iter().any(|t| t.rely.is_some()) {
+        let env_sort = state_sort.clone();
+        let s_env = vc.smt.fresh_const("conc_env", &env_sort);
+        let st_env = conc_state_env(&s_env, &state_ty);
+        let mut env_base = base_dom.clone();
+        let dom_env = vc.domain(&state_ty, &s_env)?;
+        if dom_env != "true" {
+            env_base.push(dom_env.clone());
+        }
+        for task in &decl.tasks {
+            let Some(rely) = &task.rely else {
+                continue;
+            };
+            let mut ctx_rel = base_dom.clone();
+            if inv_s != "true" {
+                ctx_rel.push(inv_s.clone());
+            }
+            if dom_env != "true" {
+                ctx_rel.push(dom_env.clone());
+            }
+            let rely_label = format!("concurrent rely {spec} {}", task.name);
+            let r_term = conc_expr(vc, rely, &st_env, Some(&st_s), &env_base, &rely_label)?;
+            let mut ctx_stable = ctx_rel.clone();
+            if r_term != "true" {
+                ctx_stable.push(r_term.clone());
+            }
+            let stability_label = format!("concurrent rely stability {spec} {}", task.name);
+            let inv_env = conc_preds(
+                vc,
+                &decl.invariants,
+                &st_env,
+                None,
+                &ctx_stable,
+                &stability_label,
+            )?;
+            check_goal(vc, &ctx_stable, inv_env, &stability_label);
+
+            let mut steps: Vec<String> = Vec::new();
+            for other in &decl.tasks {
+                if other.name == task.name {
+                    continue;
+                }
+                if let Some(guarantee) = &other.guarantee {
+                    let g_label = format!(
+                        "concurrent rely input {spec} {} from {}",
+                        task.name, other.name
+                    );
+                    let g_term =
+                        conc_expr(vc, guarantee, &st_env, Some(&st_s), &env_base, &g_label)?;
+                    steps.push(g_term);
+                }
+            }
+            let adequacy_label = format!("concurrent rely adequacy {spec} {}", task.name);
+            let mut ctx_adequacy = ctx_rel.clone();
+            let step_any = if steps.is_empty() {
+                "false".to_string()
+            } else if steps.len() == 1 {
+                steps[0].clone()
+            } else {
+                format!("(or {})", steps.join(" "))
+            };
+            if step_any != "true" {
+                ctx_adequacy.push(step_any);
+            }
+            check_goal(vc, &ctx_adequacy, r_term, &adequacy_label);
+        }
+    }
+
+    // Deadlock freedom: from every reachable non-terminal state at least one
+    // action is enabled.
+    let terminal = if let Some(term_expr) = &decl.terminal {
+        conc_expr(
+            vc,
+            term_expr,
+            &st_s,
+            None,
+            &base_dom,
+            &format!("concurrent terminal {spec}"),
+        )?
+    } else {
+        "false".to_string()
+    };
+    let mut guards: Vec<String> = infos.iter().map(|i| i.guard.clone()).collect();
+    guards.retain(|g| g != "false");
+    let enabled = if guards.is_empty() {
+        "false".to_string()
+    } else if guards.len() == 1 {
+        guards[0].clone()
+    } else {
+        format!("(or {})", guards.join(" "))
+    };
+    let deadlock_goal = if terminal == "false" {
+        enabled.clone()
+    } else if enabled == "false" {
+        terminal.clone()
+    } else {
+        format!("(or {terminal} {enabled})")
+    };
+    check_goal(
+        vc,
+        &ctx_inv,
+        deadlock_goal,
+        &format!("concurrent deadlock freedom {spec}"),
+    );
+
+    // Linearizability by a refinement (simulation) relation between the
+    // concrete shared state and the abstract sequential specification.
+    if let (Some(abs_ty), Some(abs_init), Some(rel_fn)) =
+        (&decl.abstract_ty, &decl.abstract_init, &decl.relation)
+    {
+        let abs_sort = sort_of(abs_ty)?;
+        let a_init_fun = conc_fun(vc, abs_init)?;
+        let (a0_term, a0_def) = vc.encode_typed(
+            &E(format!("@{}", a_init_fun.name), vec![]),
+            &State::default(),
+            None,
+            &Map::new(),
+            None,
+            Some(abs_ty),
+        )?;
+        check_defined(vc, &[], a0_def, &format!("concurrent abstract init {spec}"));
+        let mut init_base = Vec::new();
+        let dom_a0 = vc.domain(abs_ty, &a0_term)?;
+        if dom_a0 != "true" {
+            init_base.push(dom_a0);
+        }
+        let rel = ConcRel {
+            name: rel_fn,
+            concrete_ty: &state_ty,
+            abstract_ty: abs_ty,
+        };
+        let rel_init = rel.check(
+            vc,
+            &init_term,
+            &a0_term,
+            &[],
+            &format!("concurrent linearizability init {spec}"),
+        )?;
+        check_goal(
+            vc,
+            &init_base,
+            rel_init,
+            &format!("concurrent linearizability init {spec}"),
+        );
+        let abs = vc.smt.fresh_const("conc_abs", &abs_sort);
+        let dom_abs = vc.domain(abs_ty, &abs)?;
+        let mut abs_base = base_dom.clone();
+        if dom_abs != "true" {
+            abs_base.push(dom_abs.clone());
+        }
+        let rel_pre = rel.check(
+            vc,
+            &s,
+            &abs,
+            &abs_base,
+            &format!("concurrent linearizability relation {spec}"),
+        )?;
+        for info in &infos {
+            let mut ctx = abs_base.clone();
+            if inv_s != "true" {
+                ctx.push(inv_s.clone());
+            }
+            if info.guard != "true" {
+                ctx.push(info.guard.clone());
+            }
+            if rel_pre != "true" {
+                ctx.push(rel_pre.clone());
+            }
+            let label = format!(
+                "concurrent linearizability {spec} {}.{}",
+                info.task_name, info.func
+            );
+            let abs_next = match info.maps.as_deref() {
+                Some("stutter") => abs.clone(),
+                Some(g) => {
+                    let mut env = State::default();
+                    env.vars.insert(
+                        "ab".into(),
+                        SVal {
+                            term: abs.clone(),
+                            ty: abs_ty.clone(),
+                        },
+                    );
+                    let (term, def) = conc_call(vc, g, &["ab"], &env, abs_ty)?;
+                    check_defined(vc, &ctx, def, &format!("{label} abstract action"));
+                    term
+                }
+                None => {
+                    return Err(
+                        format!("{spec}: action {} has no abstract mapping", info.func).into(),
+                    );
+                }
+            };
+            let rel_post = rel.check(vc, &info.next, &abs_next, &ctx, &label)?;
+            check_goal(vc, &ctx, rel_post, &label);
+        }
+    }
+
+    // Liveness: ranked progress for a designated weakly-fair task.
+    for live in &decl.liveness {
+        let lname = &live.name;
+        let from_t = conc_expr(
+            vc,
+            &live.from,
+            &st_s,
+            None,
+            &base_dom,
+            &format!("concurrent liveness {spec} {lname} from"),
+        )?;
+        let to_t = conc_expr(
+            vc,
+            &live.to,
+            &st_s,
+            None,
+            &base_dom,
+            &format!("concurrent liveness {spec} {lname} to"),
+        )?;
+        let measure_s = conc_expr(
+            vc,
+            &live.measure,
+            &st_s,
+            None,
+            &base_dom,
+            &format!("concurrent liveness {spec} {lname} measure"),
+        )?;
+        let mut ctx_live = ctx_inv.clone();
+        if from_t != "true" {
+            ctx_live.push(from_t.clone());
+        }
+        ctx_live.push(format!("(not {to_t})"));
+        check_goal(
+            vc,
+            &ctx_live,
+            format!("(>= {measure_s} 0)"),
+            &format!("concurrent liveness {spec} {lname} measure nonnegative"),
+        );
+        let fair_idx = decl
+            .tasks
+            .iter()
+            .position(|t| t.name == live.fairness)
+            .ok_or_else(|| format!("{spec}: unknown fairness task {}", live.fairness))?;
+        let mut fair_guards: Vec<String> = Vec::new();
+        for info in &infos {
+            let mut ctx_step = ctx_live.clone();
+            if info.guard != "true" {
+                ctx_step.push(info.guard.clone());
+            }
+            let st_next = conc_state_env(&info.next, &state_ty);
+            let from_next = conc_expr(
+                vc,
+                &live.from,
+                &st_next,
+                None,
+                &ctx_step,
+                &format!(
+                    "concurrent liveness {spec} {lname} stays {}.{}",
+                    info.task_name, info.func
+                ),
+            )?;
+            let to_next = conc_expr(
+                vc,
+                &live.to,
+                &st_next,
+                None,
+                &ctx_step,
+                &format!(
+                    "concurrent liveness {spec} {lname} reaches {}.{}",
+                    info.task_name, info.func
+                ),
+            )?;
+            let stays_goal = if from_next == "true" || to_next == "true" {
+                "true".to_string()
+            } else {
+                format!("(or {from_next} {to_next})")
+            };
+            let stays_label = format!(
+                "concurrent liveness {spec} {lname} stays {}.{}",
+                info.task_name, info.func
+            );
+            check_goal(vc, &ctx_step, stays_goal, &stays_label);
+            if info.task_idx == fair_idx {
+                fair_guards.push(info.guard.clone());
+                let measure_next = conc_expr(
+                    vc,
+                    &live.measure,
+                    &st_next,
+                    None,
+                    &ctx_step,
+                    &format!("concurrent liveness {spec} {lname} measure {}", info.func),
+                )?;
+                let label = format!(
+                    "concurrent liveness {spec} {lname} measure decreases {}.{}",
+                    info.task_name, info.func
+                );
+                check_goal(
+                    vc,
+                    &ctx_step,
+                    format!("(< {measure_next} {measure_s})"),
+                    &label,
+                );
+            }
+        }
+        let fair_enabled = if fair_guards.is_empty() {
+            "false".to_string()
+        } else if fair_guards.len() == 1 {
+            fair_guards[0].clone()
+        } else {
+            format!("(or {})", fair_guards.join(" "))
+        };
+        check_goal(
+            vc,
+            &ctx_live,
+            fair_enabled,
+            &format!("concurrent liveness {spec} {lname} fairness enabled"),
+        );
+    }
+    Ok(())
+}
+
 pub(super) struct VerifiedModule {
     pub module: Module,
     pub lines: Vec<String>,
@@ -8521,6 +9352,62 @@ pub(super) fn verify_module(
                 reused.push(p.name.clone());
             }
             lines.push(format!("{}: verified proc", p.name));
+        }
+    }
+    for c in &module.concurrents {
+        if stopped {
+            break;
+        }
+        if !selected(&c.name) {
+            continue;
+        }
+        if let Err(error) = budget::phase(format!("{}: concurrent verification", c.name)) {
+            let located = locate_verify(error, &c.loc, &c.name).context(c.name.clone());
+            diagnostics.push(located);
+            break;
+        }
+        let mut vc = Vc {
+            funs: &funs,
+            procs: &procs,
+            records: &records,
+            enums: &enums,
+            smt: SmtBuilder {
+                datatypes: datatypes.clone(),
+                ..Default::default()
+            },
+            current_fun: None,
+            current_measure: None,
+            current_symbol: c.name.clone(),
+            pending_sites: vec![],
+            pending_proofs: vec![],
+            proof_guards: vec![],
+            proof_queries: vec![],
+            rec_assumptions: vec![],
+            invariant_stack: vec![],
+        };
+        if let Err(error) = verify_concurrent(&mut vc, c) {
+            let located = locate_verify(error, &c.loc, &c.name).context(c.name.clone());
+            stopped = try_push_verify_diag(located, all_errors, &mut diagnostics);
+            continue;
+        }
+        let hits_before = cache.counters().hits;
+        let misses_before = cache.counters().misses;
+        let mut verified = true;
+        for error in run_solver(&vc.smt, z3, all_errors, strict_proofs, cache, None) {
+            let located = locate_verify(error, &c.loc, &c.name).context(c.name.clone());
+            if try_push_verify_diag(located, all_errors, &mut diagnostics) {
+                stopped = true;
+                verified = false;
+                break;
+            }
+            verified = false;
+        }
+        if verified && !stopped {
+            collect_proven(&vc, proof_solver, cache, &mut proven);
+            if symbol_reused(cache, hits_before, misses_before) {
+                reused.push(c.name.clone());
+            }
+            lines.push(format!("{}: verified concurrent contract", c.name));
         }
     }
     if !diagnostics.is_empty() {

@@ -1,0 +1,193 @@
+// Verified concurrent contracts for stage 6c.
+//
+// Each `concurrent` declaration describes an abstract shared state as a
+// record and a set of atomic actions (pure `state -> state` functions whose
+// `requires` clause is the action guard).  The checker proves, with SMT:
+//   * the shared invariant is inductive (initial state implies it, every
+//     guarded action preserves it) — hence holds under every interleaving;
+//   * rely/guarantee obligations: each step meets its task guarantee, the
+//     rely relation implies stability of the invariant, and rely is justified
+//     by the guarantees of the other tasks;
+//   * deadlock freedom: every reachable non-terminal state has an enabled
+//     action;
+//   * linearizability by a relation between concrete state and an abstract
+//     sequential specification (each action maps to an abstract operation or
+//     stutters);
+//   * liveness under weak fairness of a designated task via an integer rank.
+
+// ---- Rely-guarantee: two tasks adjusting a shared balance ----
+
+record Balance {
+    amount: Integer
+}
+
+fn zero() -> Balance
+    ensure result.amount == 0
+    body Balance { amount: 0 }
+
+fn add_one(s: Balance) -> Balance
+    ensure result.amount == s.amount + 1
+    body s { amount: s.amount + 1 }
+
+fn sub_one(s: Balance) -> Balance
+    require s.amount > 0
+    ensure result.amount == s.amount - 1
+    body s { amount: s.amount - 1 }
+
+concurrent RgBalance {
+    state: Balance
+    init: zero
+    invariant: state.amount >= 0
+
+    task Up {
+        action: add_one
+        guarantee: state.amount == old(state).amount + 1
+        rely: state.amount == old(state).amount + 1 or (state.amount == old(state).amount - 1 and old(state).amount > 0)
+    }
+    task Down {
+        action: sub_one
+        guarantee: state.amount == old(state).amount - 1 and old(state).amount > 0
+        rely: state.amount == old(state).amount + 1 or (state.amount == old(state).amount - 1 and old(state).amount > 0)
+    }
+}
+
+// ---- Linearizability: per-shard counters refine one total ----
+
+record ShardCounters {
+    a: Integer,
+    b: Integer
+}
+
+record TotalCounter {
+    total: Integer
+}
+
+fn shards_zero() -> ShardCounters
+    ensure result.a == 0 and result.b == 0
+    body ShardCounters { a: 0, b: 0 }
+
+fn total_zero() -> TotalCounter
+    ensure result.total == 0
+    body TotalCounter { total: 0 }
+
+fn inc_a(c: ShardCounters) -> ShardCounters
+    ensure result.a == c.a + 1 and result.b == c.b
+    body c { a: c.a + 1 }
+
+fn inc_b(c: ShardCounters) -> ShardCounters
+    ensure result.a == c.a and result.b == c.b + 1
+    body c { b: c.b + 1 }
+
+fn total_inc(s: TotalCounter) -> TotalCounter
+    ensure result.total == s.total + 1
+    body s { total: s.total + 1 }
+
+fn refines_total(c: ShardCounters, ab: TotalCounter) -> Bool
+    ensure result == (ab.total == c.a + c.b)
+    body ab.total == c.a + c.b
+
+concurrent ShardCounterSpec {
+    state: ShardCounters
+    init: shards_zero
+    invariant: state.a >= 0 and state.b >= 0
+    abstract: TotalCounter
+    abstract_init: total_zero
+    relation: refines_total
+
+    task A {
+        action: inc_a maps total_inc
+    }
+    task B {
+        action: inc_b maps total_inc
+    }
+}
+
+// ---- Liveness under weak fairness: a worker drains a job ----
+
+record Job {
+    remaining: Integer,
+    done: Bool
+}
+
+fn job_new() -> Job
+    ensure result.remaining == 3 and result.done == false
+    body Job { remaining: 3, done: false }
+
+fn work(s: Job) -> Job
+    require s.remaining > 0 and not s.done
+    ensure result.remaining == s.remaining - 1 and result.done == (s.remaining == 1)
+    body Job { remaining: s.remaining - 1, done: s.remaining == 1 }
+
+concurrent JobCompletion {
+    state: Job
+    init: job_new
+    terminal: state.done
+    invariant: state.remaining >= 0
+    invariant: state.done == (state.remaining == 0)
+
+    task Worker {
+        action: work
+    }
+
+    liveness Finish {
+        from: state.remaining > 0
+        to: state.done
+        measure: state.remaining
+        fairness: task Worker
+    }
+}
+
+// ---- Partial effects: timeout does not mean the operation did not happen ----
+
+record Payment {
+    applied: Integer,
+    timed_out: Bool,
+    observed: Integer
+}
+
+fn pay_new() -> Payment
+    ensure result.applied == 0 and result.timed_out == false and result.observed == 0
+    body Payment { applied: 0, timed_out: false, observed: 0 }
+
+fn pay_commit(s: Payment) -> Payment
+    require s.applied == 0
+    ensure result.applied == s.applied + 1 and result.observed == 1 and result.timed_out == false
+    body s { applied: s.applied + 1, observed: 1, timed_out: false }
+
+fn pay_timeout(s: Payment) -> Payment
+    require s.observed == 0
+    ensure result.observed == 2 and result.timed_out == true and result.applied == s.applied
+    body s { observed: 2, timed_out: true }
+
+fn pay_retry(s: Payment) -> Payment
+    require s.observed == 2 and s.applied == 0
+    ensure result.observed == 0 and result.applied == s.applied and result.timed_out == false
+    body s { observed: 0, timed_out: false }
+
+fn pay_late_commit(s: Payment) -> Payment
+    require s.observed == 2 and s.applied == 0
+    ensure result.applied == s.applied + 1 and result.observed == s.observed and result.timed_out == s.timed_out
+    body s { applied: s.applied + 1 }
+
+concurrent IdempotentPayment {
+    state: Payment
+    init: pay_new
+    terminal: (state.observed == 1 and state.applied == 1) or (state.observed == 2 and state.applied == 1)
+    invariant: state.applied >= 0 and state.applied <= 1
+    invariant: state.observed >= 0 and state.observed <= 2
+    invariant: state.observed == 0 ==> state.applied == 0
+    invariant: state.observed == 1 ==> state.applied == 1
+    invariant: state.timed_out == (state.observed == 2)
+
+    task Client {
+        action: pay_retry
+    }
+    task Server {
+        action: pay_commit
+    }
+    task Environment {
+        environment: true
+        action: pay_timeout
+        action: pay_late_commit
+    }
+}

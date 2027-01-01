@@ -261,6 +261,39 @@ fn test_hashes(t: &TestDecl) -> SymbolHashes {
     }
 }
 
+fn concurrent_hashes(c: &ConcurrentDecl) -> SymbolHashes {
+    SymbolHashes {
+        contract: hash_text(&format!(
+            "concurrent|{:?}|{}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}",
+            c.state,
+            c.init,
+            c.invariants,
+            c.terminal,
+            c.tasks
+                .iter()
+                .map(|t| (
+                    &t.name,
+                    t.environment,
+                    t.actions
+                        .iter()
+                        .map(|a| (&a.func, &a.maps))
+                        .collect::<Vec<_>>(),
+                    &t.rely,
+                    &t.guarantee
+                ))
+                .collect::<Vec<_>>(),
+            c.abstract_ty,
+            c.abstract_init,
+            c.relation,
+            c.liveness
+                .iter()
+                .map(|l| (&l.name, &l.from, &l.to, &l.measure, &l.fairness))
+                .collect::<Vec<_>>(),
+        )),
+        body: hash_text(""),
+    }
+}
+
 pub(super) fn analyze(module: &Module) -> Analysis {
     let mut analysis = Analysis::default();
     for rec in &module.records {
@@ -274,6 +307,12 @@ pub(super) fn analyze(module: &Module) -> Analysis {
     for proc in &module.procs {
         analysis.hashes.insert(proc.name.clone(), proc_hashes(proc));
         analysis.order.push(proc.name.clone());
+    }
+    for decl in &module.concurrents {
+        analysis
+            .hashes
+            .insert(decl.name.clone(), concurrent_hashes(decl));
+        analysis.order.push(decl.name.clone());
     }
     for decl in &module.enums {
         analysis.hashes.insert(decl.name.clone(), enum_hashes(decl));
@@ -338,6 +377,55 @@ pub(super) fn analyze(module: &Module) -> Analysis {
         let mut deps = BTreeSet::new();
         visit_stmts(&test.body, &known, &mut deps);
         analysis.test_deps.insert(test.name.clone(), deps);
+    }
+    for decl in &module.concurrents {
+        let mut deps = BTreeSet::new();
+        visit_type(&decl.state, &known, &mut deps);
+        if let Some(ty) = &decl.abstract_ty {
+            visit_type(ty, &known, &mut deps);
+        }
+        for name in [
+            Some(&decl.init),
+            decl.abstract_init.as_ref(),
+            decl.relation.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if known.contains(name) {
+                deps.insert(name.clone());
+            }
+        }
+        for inv in &decl.invariants {
+            visit_expr(inv, &known, &mut deps);
+        }
+        if let Some(term) = &decl.terminal {
+            visit_expr(term, &known, &mut deps);
+        }
+        for task in &decl.tasks {
+            if let Some(rely) = &task.rely {
+                visit_expr(rely, &known, &mut deps);
+            }
+            if let Some(guarantee) = &task.guarantee {
+                visit_expr(guarantee, &known, &mut deps);
+            }
+            for action in &task.actions {
+                if known.contains(&action.func) {
+                    deps.insert(action.func.clone());
+                }
+                if let Some(maps) = &action.maps
+                    && known.contains(maps)
+                {
+                    deps.insert(maps.clone());
+                }
+            }
+        }
+        for live in &decl.liveness {
+            visit_expr(&live.from, &known, &mut deps);
+            visit_expr(&live.to, &known, &mut deps);
+            visit_expr(&live.measure, &known, &mut deps);
+        }
+        analysis.deps.insert(decl.name.clone(), deps);
     }
 
     let named_deps: Vec<(String, BTreeSet<String>)> = analysis
