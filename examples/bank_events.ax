@@ -76,23 +76,29 @@ fn balance_of(s: BankState, account: Integer) -> Integer
 fn can_apply(s: BankState, kind: Integer, from: Integer, to: Integer, amount: Integer) -> Bool
     ensure result == (if kind == 1 then
         (from == 0 or from == 1) and amount > 0
-    else if kind == 2 then
+        else if kind == 2 then
         (from == 0 or from == 1) and amount > 0 and amount <= balance_of(s, from)
-    else if kind == 3 then
+        else if kind == 3 then
         (from == 0 or from == 1) and (to == 0 or to == 1) and from != to and amount > 0 and amount <= balance_of(s, from)
-    else
+        else
         false)
     body if kind == 1 then
         (from == 0 or from == 1) and amount > 0
-    else if kind == 2 then
+        else if kind == 2 then
         (from == 0 or from == 1) and amount > 0 and amount <= balance_of(s, from)
-    else if kind == 3 then
+        else if kind == 3 then
         (from == 0 or from == 1) and (to == 0 or to == 1) and from != to and amount > 0 and amount <= balance_of(s, from)
-    else
+        else
         false
 
 // Apply a validated financial operation to the two-account state.
-proc apply_checked(s: BankState, kind: Integer, from: Integer, to: Integer, amount: Integer) -> BankState
+proc apply_checked(
+    s: BankState,
+    kind: Integer,
+    from: Integer,
+    to: Integer,
+    amount: Integer
+) -> BankState
     require can_apply(s, kind, from, to, amount)
     ensure result.now_ms == s.now_ms
     ensure result.processed_count == s.processed_count
@@ -556,9 +562,9 @@ proc step(s: BankState, ev: Event, seen: Array<Integer>, timers: Array<Integer>)
             seen[op] := 1;
             let due_effect: Effect = if kind == 1 then
                 Effect { kind: 1, op: op, a: from, b: amount, c: 0 }
-            else if kind == 2 then
+                else if kind == 2 then
                 Effect { kind: 2, op: op, a: from, b: amount, c: 0 }
-            else
+                else
                 Effect { kind: 3, op: op, a: from, b: to, c: amount };
             return Transition {
                 state: BankState {
@@ -844,7 +850,9 @@ test "bank event core rules and provider console" effects console {
         state: s2,
         effect: Effect { kind: 1, op: 7, a: 0, b: 50, c: 0 }
     };
-    provide { console => con } {
+    provide {
+        console => con
+    } {
         call emit(tr);
         assert console_text(con) == "OK deposit acct=0 amount=50\n";
     }

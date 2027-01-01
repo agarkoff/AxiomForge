@@ -6,8 +6,8 @@ entry fn delivery(weight: Weight, remote: Bool, member: Bool) -> Cost
     ensure result >= 0
     ensure result <= 100
     ensure if member then result == 0
-           else if remote then result == 20 + 2 * weight
-           else result == 10 + weight
+        else if remote then result == 20 + 2 * weight
+        else result == 10 + weight
     body if member then 0
-         else if remote then 20 + 2 * weight
-         else 10 + weight
+        else if remote then 20 + 2 * weight
+        else 10 + weight

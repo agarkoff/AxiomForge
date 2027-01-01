@@ -6,6 +6,7 @@ use outcome::{Diagnostic, Kind, Position, Span};
 type R<T> = Result<T, Diagnostic>;
 type Env = Map<String, N>;
 mod budget;
+mod fmt;
 mod guide;
 mod incremental;
 mod inspect;
@@ -212,7 +213,7 @@ struct Fun {
     entry: bool,
     loc: Box<Loc>,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 enum Stmt {
     Let {
         name: String,
@@ -256,7 +257,7 @@ enum Stmt {
         mode: CallMode,
     },
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 enum CallMode {
     Discard,
     Bind { name: String, ty: Ty, mutable: bool },
