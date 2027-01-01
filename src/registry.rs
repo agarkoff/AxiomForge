@@ -20,6 +20,9 @@ pub(super) enum ParamTy {
     OptionText,
     NetworkRequest,
     ResultHttpResponseNetworkError,
+    TaskAny,
+    ChannelAny,
+    ListChannelAny,
 }
 
 impl ParamTy {
@@ -35,6 +38,9 @@ impl ParamTy {
                 Box::new(Ty::Record("HttpResponse".into())),
                 Box::new(Ty::Enum("NetworkError".into())),
             ),
+            Self::TaskAny => Ty::Task(Box::new(Ty::Int(None, None))),
+            Self::ChannelAny => Ty::Channel(Box::new(Ty::Int(None, None))),
+            Self::ListChannelAny => Ty::List(Box::new(Ty::Channel(Box::new(Ty::Int(None, None))))),
         }
     }
 }
@@ -131,6 +137,17 @@ pub(super) enum BuiltinProc {
     SchedulerTake,
     NetworkRequest,
     NetworkRetry,
+    ChannelNew,
+    ChannelSend,
+    ChannelRecv,
+    ChannelTryRecv,
+    ChannelClose,
+    ChannelIsClosed,
+    SelectRecv,
+    Await,
+    AwaitTimeout,
+    Cancel,
+    TaskCancelled,
 }
 
 #[derive(Debug)]
@@ -1002,6 +1019,138 @@ pub(super) const BUILTINS: &[Builtin] = &[
         "Ok кэшируется по idempotency_key: повтор возвращает сохранённый ответ без новой попытки.",
         "6c",
     ),
+    proc(
+        BuiltinProc::ChannelNew,
+        "channel_new",
+        "channel_new() -> Channel<T>",
+        &[],
+        Some(ParamTy::ChannelAny),
+        "async",
+        &[],
+        "Создаёт типизированный канал FIFO; элемент T задаётся контекстом типа.",
+        "T-элемент глубоко копируется при передаче между задачами.",
+        "6c",
+    ),
+    proc(
+        BuiltinProc::ChannelSend,
+        "channel_send",
+        "channel_send(ch: Channel<T>, value: T)",
+        &[ParamTy::ChannelAny, ParamTy::Int],
+        None,
+        "async",
+        &[],
+        "Отправляет значение в канал; буферизованные каналы не блокируют отправку.",
+        "Отправка в закрытый канал — отказ среды исполнения (код 4).",
+        "6c",
+    ),
+    proc(
+        BuiltinProc::ChannelRecv,
+        "channel_recv",
+        "channel_recv(ch: Channel<T>) -> Option<T>",
+        &[ParamTy::ChannelAny],
+        Some(ParamTy::OptionText),
+        "async",
+        &[],
+        "Ожидает значение из канала; None означает закрытый пустой канал или отмену задачи.",
+        "Блокирующая точка кооперативного планировщика.",
+        "6a",
+    ),
+    proc(
+        BuiltinProc::ChannelTryRecv,
+        "channel_try_recv",
+        "channel_try_recv(ch: Channel<T>) -> Option<T>",
+        &[ParamTy::ChannelAny],
+        Some(ParamTy::OptionText),
+        "async",
+        &[],
+        "Неблокирующее извлечение значения из канала; None если очередь пуста.",
+        "Проверить закрытие канала можно через channel_is_closed.",
+        "6c",
+    ),
+    proc(
+        BuiltinProc::ChannelClose,
+        "channel_close",
+        "channel_close(ch: Channel<T>)",
+        &[ParamTy::ChannelAny],
+        None,
+        "async",
+        &[],
+        "Закрывает канал; получатели дочитывают очередь и получают None.",
+        "",
+        "6c",
+    ),
+    proc(
+        BuiltinProc::ChannelIsClosed,
+        "channel_is_closed",
+        "channel_is_closed(ch: Channel<T>) -> Bool",
+        &[ParamTy::ChannelAny],
+        Some(ParamTy::Bool),
+        "async",
+        &[],
+        "Сообщает, закрыт ли канал.",
+        "",
+        "6c",
+    ),
+    proc(
+        BuiltinProc::SelectRecv,
+        "select_recv",
+        "select_recv(channels: List<Channel<T>>, timeout_ms: Integer) -> Option<T>",
+        &[ParamTy::ListChannelAny, ParamTy::Int],
+        Some(ParamTy::OptionText),
+        "async",
+        &["timeout_ms >= -1; -1 ждёт без тайм-аута"],
+        "Ждёт первое значение из любого канала списка в порядке индексов; None при тайм-ауте или когда все каналы закрыты.",
+        "Тайм-аут не отменяет другие задачи.",
+        "6c",
+    ),
+    proc(
+        BuiltinProc::Await,
+        "await",
+        "await(task: Task<T>) -> Option<T>",
+        &[ParamTy::TaskAny],
+        Some(ParamTy::OptionText),
+        "async",
+        &[],
+        "Ожидает завершения задачи; Some(result) или None для отменённой задачи.",
+        "Освобождает ресурсы задачи; повторный await того же handle — отказ среды исполнения.",
+        "6c",
+    ),
+    proc(
+        BuiltinProc::AwaitTimeout,
+        "await_timeout",
+        "await_timeout(task: Task<T>, timeout_ms: Integer) -> Option<T>",
+        &[ParamTy::TaskAny, ParamTy::Int],
+        Some(ParamTy::OptionText),
+        "async",
+        &["timeout_ms >= -1; -1 ждёт без тайм-аута"],
+        "Ожидает завершения задачи с тайм-аутом; None при тайм-ауте или отменённой задаче.",
+        "Тайм-аут не отменяет задачу и не освобождает её handle.",
+        "6c",
+    ),
+    proc(
+        BuiltinProc::Cancel,
+        "cancel",
+        "cancel(task: Task<T>)",
+        &[ParamTy::TaskAny],
+        None,
+        "async",
+        &[],
+        "Запрашивает кооперативную отмену задачи и всех её дочерних задач.",
+        "Идемпотентна; задача завершается на ближайшей точке приостановки или проверки отмены.",
+        "6c",
+    ),
+    proc(
+        BuiltinProc::TaskCancelled,
+        "task_cancelled",
+        "task_cancelled() -> Bool",
+        &[],
+        Some(ParamTy::Bool),
+        "async",
+        &[],
+        "Сообщает, запрошена ли отмена текущей задачи.",
+        "",
+        "6c",
+    ),
 ];
 
 pub(super) struct EffectSpec {
@@ -1073,6 +1222,29 @@ pub(super) const EFFECTS: &[EffectSpec] = &[
         docs: "Детерминированный планировщик одноразовых таймеров с явным временем.",
         limits: "Порядок событий — по (due_ms, event_id).",
         since: "6a",
+    },
+    EffectSpec {
+        name: "async",
+        ops: &[
+            "channel_new",
+            "channel_send",
+            "channel_recv",
+            "channel_try_recv",
+            "channel_close",
+            "channel_is_closed",
+            "select_recv",
+            "await",
+            "await_timeout",
+            "cancel",
+            "task_cancelled",
+        ],
+        contracts: &[
+            "select_recv/await_timeout: timeout_ms >= -1",
+            "channel_recv/await возвращают None при закрытии канала или отмене задачи",
+        ],
+        docs: "Кооперативные задачи, типизированные каналы, ожидание и отмена.",
+        limits: "Детерминированный однопоточный планировщик: в каждый момент выполняется одна задача; переключение — в точках приостановки. Отмена кооперативная.",
+        since: "6c",
     },
     EffectSpec {
         name: "network",
@@ -1239,6 +1411,20 @@ pub(super) const TYPES: &[BuiltinType] = &[
         docs: "Встроенная запись разобранного абсолютного URL.",
         limits: "userinfo не поддерживается; port = 0 означает отсутствие порта.",
         since: "6a.2",
+    },
+    BuiltinType {
+        name: "Task",
+        syntax: "Task<T>",
+        docs: "Дескриптор задачи, возвращающей T; создаётся оператором spawn.",
+        limits: "Дескриптор действителен внутри создавшей его области; нельзя сравнивать через == и возвращать из области.",
+        since: "6c",
+    },
+    BuiltinType {
+        name: "Channel",
+        syntax: "Channel<T>",
+        docs: "Дескриптор типизированного FIFO-канала значений T.",
+        limits: "Значения копируются в хранилище канала и из него; нельзя сравнивать через ==.",
+        since: "6c",
     },
 ];
 
@@ -1643,6 +1829,10 @@ pub(super) const KEYWORDS: &[Keyword] = &[
         name: "concurrent",
         docs: "Проверяемый конкурентный контракт: действия задач, инварианты, линейность и liveness.",
     },
+    Keyword {
+        name: "spawn",
+        docs: "Запуск задачи-процедуры в структурированной области.",
+    },
 ];
 
 pub(super) fn is_reserved_word(name: &str) -> bool {
@@ -1772,6 +1962,8 @@ pub(super) fn format_ty(ty: &Ty) -> String {
         Ty::List(inner) => format!("List<{}>", format_ty(inner)),
         Ty::Map(key, value) => format!("Map<{}, {}>", format_ty(key), format_ty(value)),
         Ty::Set(inner) => format!("Set<{}>", format_ty(inner)),
+        Ty::Task(inner) => format!("Task<{}>", format_ty(inner)),
+        Ty::Channel(inner) => format!("Channel<{}>", format_ty(inner)),
     }
 }
 
@@ -1867,6 +2059,17 @@ mod tests {
             "scheduler_take",
             "network_request",
             "network_retry",
+            "channel_new",
+            "channel_send",
+            "channel_recv",
+            "channel_try_recv",
+            "channel_close",
+            "channel_is_closed",
+            "select_recv",
+            "await",
+            "await_timeout",
+            "cancel",
+            "task_cancelled",
         ];
         for name in expected {
             assert!(names.contains(name), "missing builtin {name}");
@@ -1895,7 +2098,7 @@ mod tests {
             }
         }
         assert_eq!(fn_ids.len(), 63);
-        assert_eq!(proc_ids.len(), 17);
+        assert_eq!(proc_ids.len(), 28);
         assert_eq!(builtin_fn_id("length"), Some(BuiltinFn::Length));
         assert_eq!(builtin_proc_id("read_file"), Some(BuiltinProc::ReadFile));
         assert!(is_data_builtin_op("@split"));

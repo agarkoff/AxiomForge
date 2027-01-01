@@ -1950,6 +1950,12 @@ impl Eval {
                         return Ok(control);
                     }
                 }
+                Stmt::Spawn { .. } => {
+                    return Err(Fault::Internal(
+                        "spawn is not supported by the interpreter test runner; compile the program natively"
+                            .into(),
+                    ));
+                }
                 Stmt::Call { proc, args, mode } => {
                     let mut values = Vec::with_capacity(args.len());
                     for arg in args {
@@ -1996,10 +2002,36 @@ impl Eval {
             | P::SchedulerNextDue
             | P::SchedulerTake => "scheduler",
             P::NetworkRequest | P::NetworkRetry => "network",
+            P::ChannelNew
+            | P::ChannelSend
+            | P::ChannelRecv
+            | P::ChannelTryRecv
+            | P::ChannelClose
+            | P::ChannelIsClosed
+            | P::SelectRecv
+            | P::Await
+            | P::AwaitTimeout
+            | P::Cancel
+            | P::TaskCancelled => "async",
         };
         self.record_provider_use(effect);
         let bound = self.bound_provider(effect);
         match id {
+            P::ChannelNew
+            | P::ChannelSend
+            | P::ChannelRecv
+            | P::ChannelTryRecv
+            | P::ChannelClose
+            | P::ChannelIsClosed
+            | P::SelectRecv
+            | P::Await
+            | P::AwaitTimeout
+            | P::Cancel
+            | P::TaskCancelled => {
+                return Err(Fault::Internal(
+                    "async builtins are not supported by the interpreter test runner".into(),
+                ));
+            }
             P::ReadLine => {
                 if let Some(pid) = bound {
                     let Provider::Console { input, .. } = self.provider_mut(pid)? else {
@@ -2962,6 +2994,9 @@ fn decode_json_typed(
             }
             Ok(Val::Set(s))
         }
+        Ty::Task(_) | Ty::Channel(_) => Err(Fault::Internal(
+            "task and channel handles are not supported by the interpreter test runner".into(),
+        )),
     }
 }
 
@@ -3304,6 +3339,9 @@ impl InputGen {
                 }
                 Ok(Val::Set(set))
             }
+            Ty::Task(_) | Ty::Channel(_) => Err(Fault::Internal(
+                "task and channel values are not generated".into(),
+            )),
         }
     }
 }
@@ -3513,6 +3551,9 @@ fn json_to_typed_input(
             }
             _ => Err("Set input must be a JSON array".into()),
         },
+        Ty::Task(_) | Ty::Channel(_) => {
+            Err("task and channel inputs are not supported".into())
+        }
     }
 }
 
@@ -4129,6 +4170,7 @@ fn default_value(ty: &Ty) -> Val {
         Ty::List(_) | Ty::Slice(_) | Ty::Array(_) => Val::List(vec![]),
         Ty::Map(_, _) => Val::Map(OrderedMap::new()),
         Ty::Set(_) => Val::Set(Vec::new()),
+        Ty::Task(_) | Ty::Channel(_) => Val::none(),
     }
 }
 
@@ -5957,5 +5999,6 @@ fn boundary_value(ty: &Ty, eval: &mut Eval) -> Option<Val> {
         Ty::Array(_) => Some(Val::Array(Rc::new(RefCell::new(vec![])))),
         Ty::Map(_, _) => Some(Val::Map(OrderedMap::new())),
         Ty::Set(_) => Some(Val::Set(Vec::new())),
+        Ty::Task(_) | Ty::Channel(_) => None,
     }
 }

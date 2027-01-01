@@ -1183,6 +1183,12 @@ fn collect_calls_stmts(stmts: &[Stmt], out: &mut Vec<String>) {
                     collect_calls_expr(arg, out);
                 }
             }
+            Stmt::Spawn { proc, args, .. } => {
+                out.push(proc.clone());
+                for arg in args {
+                    collect_calls_expr(arg, out);
+                }
+            }
         }
     }
 }

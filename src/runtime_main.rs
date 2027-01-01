@@ -71,6 +71,11 @@ impl Arena {
             + self.raws.len()
     }
 }
+impl Drop for Arena {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
 #[derive(Clone, Copy)]
 struct LoopFrame {
     a: usize,
@@ -948,6 +953,18 @@ pub extern "C" fn axiom_sleep_ms(value: u64) -> u64 {
     };
     if ms < 0 {
         fault("sleep_ms duration must be non-negative");
+    }
+    if TASK_ID.with(|c| c.get()) != 0 {
+        let me = current_task_id();
+        {
+            let mut rt = run_rt();
+            let deadline = Instant::now() + Duration::from_millis(ms as u64);
+            rt.timers.push((deadline, me));
+        }
+        block_current();
+        let mut rt = run_rt();
+        rt.timers.retain(|(_, id)| *id != me);
+        return 0;
     }
     std::thread::sleep(Duration::from_millis(ms as u64));
     0
@@ -2462,7 +2479,7 @@ fn desc_int_value(d: &AxiomDesc, text: &str) -> Result<Big, String> {
 fn deep_copy(desc_id: u32, value: u64) -> u64 {
     let d = desc_of(desc_id);
     match d.kind {
-        0 => value,
+        0 | 10 => value,
         1 => {
             if is_small(value) || value == 0 {
                 value
@@ -3182,6 +3199,18 @@ fn print_arena_stats() {
             );
         });
     }
+    if std::env::var_os("AXIOM_TASK_STATS").is_some() {
+        use std::sync::atomic::Ordering as O;
+        let created = TASK_CREATED.load(O::Relaxed);
+        let finished = TASK_FINISHED.load(O::Relaxed);
+        eprintln!(
+            "tasks: created={} finished={} live={} peak_live={}",
+            created,
+            finished,
+            created.saturating_sub(finished),
+            TASK_PEAK.load(O::Relaxed)
+        );
+    }
 }
 
 fn parse_array_int(text: &str, min: &str, max: &str) -> Result<u64, (i32, String)> {
@@ -3780,6 +3809,852 @@ pub extern "C" fn axiom_ext_call(
         return 0;
     }
     json_to_value(res_desc as u32, ok)
+}
+
+
+// ---- Cooperative task runtime (slice 6c) ----
+unsafe impl Send for Arena {}
+
+fn run_rt() -> std::sync::MutexGuard<'static, RtState> {
+    static RT: std::sync::OnceLock<std::sync::Mutex<RtState>> = std::sync::OnceLock::new();
+    RT.get_or_init(|| {
+        std::sync::Mutex::new(RtState {
+            next_task: 1,
+            next_channel: 1,
+            current: 0,
+            tasks: std::collections::BTreeMap::new(),
+            channels: std::collections::BTreeMap::new(),
+            ready: std::collections::VecDeque::new(),
+            in_ready: std::collections::BTreeSet::new(),
+            timers: Vec::new(),
+        })
+    })
+    .lock()
+    .unwrap_or_else(|e| e.into_inner())
+}
+
+struct AwaitWake {
+    generation: std::sync::Mutex<u64>,
+    cv: std::sync::Condvar,
+}
+
+impl AwaitWake {
+    fn new() -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            generation: std::sync::Mutex::new(0),
+            cv: std::sync::Condvar::new(),
+        })
+    }
+    fn notify(&self) {
+        let mut g = self
+            .generation
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *g = g.wrapping_add(1);
+        self.cv.notify_one();
+    }
+    fn seen(&self) -> u64 {
+        *self
+            .generation
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+    fn wait_after(&self, seen: u64) {
+        let mut g = self
+            .generation
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        while *g == seen {
+            g = self.cv.wait(g).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+struct Message {
+    desc: u32,
+    value: u64,
+    arenas: Vec<Arena>,
+}
+
+struct ChannelState {
+    desc: u32,
+    queue: std::collections::VecDeque<Message>,
+    closed: bool,
+    waiters: Vec<u64>,
+}
+
+struct TaskEntry {
+    parent: Option<u64>,
+    wake: std::sync::Arc<AwaitWake>,
+    done: bool,
+    cancelled: bool,
+    result_cancelled: bool,
+    result_desc: u32,
+    result: u64,
+    owned_arenas: Vec<Arena>,
+    waiters: Vec<u64>,
+    scopes: Vec<Vec<u64>>,
+    children: std::collections::BTreeSet<u64>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+struct RtState {
+    next_task: u64,
+    next_channel: u64,
+    current: u64,
+    tasks: std::collections::BTreeMap<u64, TaskEntry>,
+    channels: std::collections::BTreeMap<u64, ChannelState>,
+    ready: std::collections::VecDeque<u64>,
+    in_ready: std::collections::BTreeSet<u64>,
+    timers: Vec<(Instant, u64)>,
+}
+
+thread_local! {
+    static TASK_ID: Cell<u64> = const { Cell::new(0) };
+    static TASK_WAKE: RefCell<Option<std::sync::Arc<AwaitWake>>> = const { RefCell::new(None) };
+}
+
+static TASK_CREATED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static TASK_FINISHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static TASK_PEAK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn task_created_note() {
+    use std::sync::atomic::Ordering as O;
+    let created = TASK_CREATED.fetch_add(1, O::Relaxed) + 1;
+    let finished = TASK_FINISHED.load(O::Relaxed);
+    let live = created.saturating_sub(finished);
+    let mut peak = TASK_PEAK.load(O::Relaxed);
+    while live > peak {
+        match TASK_PEAK.compare_exchange_weak(peak, live, O::Relaxed, O::Relaxed) {
+            Ok(_) => break,
+            Err(now) => peak = now,
+        }
+    }
+}
+fn task_finished_note() {
+    TASK_FINISHED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn current_task_id() -> u64 {
+    let existing = TASK_ID.with(|c| c.get());
+    if existing != 0 {
+        return existing;
+    }
+    let wake = AwaitWake::new();
+    let mut rt = run_rt();
+    if rt.current == 0 {
+        rt.tasks.insert(
+            1,
+            TaskEntry {
+                parent: None,
+                wake: wake.clone(),
+                done: false,
+                cancelled: false,
+                result_cancelled: false,
+                result_desc: u32::MAX,
+                result: 0,
+                owned_arenas: Vec::new(),
+                waiters: Vec::new(),
+                scopes: vec![Vec::new()],
+                children: std::collections::BTreeSet::new(),
+                thread: None,
+            },
+        );
+        rt.next_task = 2;
+        rt.current = 1;
+    }
+    drop(rt);
+    TASK_ID.with(|c| c.set(1));
+    TASK_WAKE.with(|w| *w.borrow_mut() = Some(wake));
+    1
+}
+
+fn current_wake() -> std::sync::Arc<AwaitWake> {
+    current_task_id();
+    TASK_WAKE.with(|w| w.borrow().clone().expect("task wake"))
+}
+
+fn ready_push(rt: &mut RtState, id: u64) {
+    let Some(t) = rt.tasks.get(&id) else {
+        return;
+    };
+    if t.done {
+        return;
+    }
+    if rt.in_ready.insert(id) {
+        rt.ready.push_back(id);
+    }
+}
+
+fn ready_pop(rt: &mut RtState) -> Option<u64> {
+    while let Some(id) = rt.ready.pop_front() {
+        rt.in_ready.remove(&id);
+        if rt.tasks.get(&id).is_some_and(|t| !t.done) {
+            return Some(id);
+        }
+    }
+    None
+}
+
+fn wake_due_timers(rt: &mut RtState) {
+    let now = Instant::now();
+    let mut due = Vec::new();
+    let mut keep = Vec::new();
+    for (dl, id) in rt.timers.drain(..) {
+        if dl <= now {
+            due.push((dl, id));
+        } else {
+            keep.push((dl, id));
+        }
+    }
+    rt.timers = keep;
+    due.sort();
+    for (_, id) in due {
+        ready_push(rt, id);
+    }
+}
+
+fn block_current() {
+    let me = current_task_id();
+    let wake = current_wake();
+    let mut rt = run_rt();
+    let seen = wake.seen();
+    loop {
+        wake_due_timers(&mut rt);
+        if let Some(next) = ready_pop(&mut rt) {
+            rt.current = next;
+            if next == me {
+                drop(rt);
+                return;
+            }
+            let next_wake = rt.tasks.get(&next).map(|t| t.wake.clone());
+            if let Some(nw) = next_wake {
+                nw.notify();
+            }
+            drop(rt);
+            wake.wait_after(seen);
+            return;
+        }
+        if let Some((dl, _)) = rt.timers.iter().min().copied() {
+            let now = Instant::now();
+            if dl > now {
+                let wait = dl - now;
+                drop(rt);
+                std::thread::sleep(wait);
+                rt = run_rt();
+                continue;
+            }
+        }
+        drop(rt);
+        fault("deadlock: all tasks are blocked");
+    }
+}
+
+fn detached_copy(desc: u32, value: u64) -> (Arena, u64) {
+    let outer = ARENA.with(|cell| {
+        std::mem::replace(&mut *cell.borrow_mut(), ArenaManager::new())
+    });
+    let copied = deep_copy(desc, value);
+    let arena = ARENA.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let mut inner = std::mem::replace(&mut *slot, outer);
+        let mut first = Arena::default();
+        if !inner.arenas.is_empty() {
+            std::mem::swap(&mut first, &mut inner.arenas[0]);
+        }
+        first
+    });
+    (arena, copied)
+}
+
+fn take_current_arenas() -> Vec<Arena> {
+    ARENA.with(|cell| {
+        let mut m = cell.borrow_mut();
+        let old = std::mem::replace(&mut m.arenas, vec![Arena::default()]);
+        m.frames.clear();
+        m.override_target = None;
+        old
+    })
+}
+
+fn wait_for_turn(id: u64, wake: &AwaitWake) {
+    let mut rt = run_rt();
+    loop {
+        if rt.current == id {
+            drop(rt);
+            return;
+        }
+        let seen = wake.seen();
+        drop(rt);
+        wake.wait_after(seen);
+        rt = run_rt();
+    }
+}
+
+fn task_thread_main(id: u64, thunk: u64, args: Vec<u64>, wake: std::sync::Arc<AwaitWake>) {
+    TASK_ID.with(|c| c.set(id));
+    TASK_WAKE.with(|w| *w.borrow_mut() = Some(wake.clone()));
+    wait_for_turn(id, &wake);
+    let entry: extern "C" fn(*const u64) -> u64 = unsafe { std::mem::transmute(thunk as *const ()) };
+    let result = entry(args.as_ptr());
+    drop(args);
+    finish_current_task(result);
+}
+
+fn finish_current_task(result: u64) {
+    let me = current_task_id();
+    let mut thread_arenas = take_current_arenas();
+    let mut rt = run_rt();
+    let cancelled = rt.tasks.get(&me).map(|t| t.cancelled).unwrap_or(false);
+    let waiters;
+    {
+        let t = rt.tasks.get_mut(&me).expect("current task entry");
+        t.done = true;
+        t.result = result;
+        t.result_cancelled = cancelled;
+        t.owned_arenas.append(&mut thread_arenas);
+        waiters = std::mem::take(&mut t.waiters);
+    }
+    for w in waiters {
+        ready_push(&mut rt, w);
+    }
+    task_finished_note();
+    loop {
+        wake_due_timers(&mut rt);
+        if let Some(next) = ready_pop(&mut rt) {
+            rt.current = next;
+            let next_wake = rt.tasks.get(&next).map(|t| t.wake.clone());
+            if let Some(nw) = next_wake {
+                nw.notify();
+            }
+            drop(rt);
+            return;
+        }
+        if let Some((dl, _)) = rt.timers.iter().min().copied() {
+            let now = Instant::now();
+            if dl > now {
+                let wait = dl - now;
+                drop(rt);
+                std::thread::sleep(wait);
+                rt = run_rt();
+                continue;
+            }
+        }
+        drop(rt);
+        fault("deadlock: all tasks are blocked");
+    }
+}
+
+fn take_finished_task(rt: &mut RtState, id: u64) -> Option<TaskEntry> {
+    let t = rt.tasks.remove(&id)?;
+    if let Some(p) = t.parent {
+        if let Some(pt) = rt.tasks.get_mut(&p) {
+            pt.children.remove(&id);
+            for frame in &mut pt.scopes {
+                frame.retain(|c| *c != id);
+            }
+        }
+    }
+    Some(t)
+}
+
+fn dispose_task(t: TaskEntry) {
+    if let Some(handle) = t.thread {
+        if handle.thread().id() != std::thread::current().id() {
+            let _ = handle.join();
+        }
+    }
+    drop(t.owned_arenas);
+}
+
+fn request_cancel_locked(rt: &mut RtState, id: u64) {
+    let (children, wake) = {
+        let Some(t) = rt.tasks.get_mut(&id) else {
+            return;
+        };
+        if t.done {
+            return;
+        }
+        t.cancelled = true;
+        let children: Vec<u64> = t.children.iter().copied().collect();
+        let wake = id != rt.current;
+        (children, wake)
+    };
+    if wake {
+        ready_push(rt, id);
+    }
+    for c in children {
+        request_cancel_locked(rt, c);
+    }
+}
+
+fn decode_timeout_ms(value: u64) -> Option<u64> {
+    if is_small(value) {
+        let v = decode_small(value);
+        if v == -1 {
+            return None;
+        }
+        if v < -1 {
+            fault("timeout_ms must be >= -1");
+        }
+        return Some(v as u64);
+    }
+    if value == 0 {
+        return Some(0);
+    }
+    let text = decode(value).text();
+    if text == "-1" {
+        return None;
+    }
+    if text.starts_with('-') {
+        fault("timeout_ms must be >= -1");
+    }
+    Some(text.parse::<u64>().unwrap_or(u64::MAX / 4))
+}
+
+fn deadline_from(timeout_ms: u64) -> Option<Instant> {
+    decode_timeout_ms(timeout_ms).map(|ms| {
+        let capped = ms.min(86_400_000u64 * 365);
+        Instant::now() + Duration::from_millis(capped)
+    })
+}
+
+fn take_message(rt: &mut RtState, ch: u64) -> Option<(u32, Message)> {
+    let c = rt.channels.get_mut(&ch)?;
+    let msg = c.queue.pop_front()?;
+    let desc = c.desc;
+    Some((desc, msg))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_task_scope_enter() -> u64 {
+    let me = current_task_id();
+    let mut rt = run_rt();
+    if let Some(t) = rt.tasks.get_mut(&me) {
+        t.scopes.push(Vec::new());
+    }
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_task_scope_exit() -> u64 {
+    let me = current_task_id();
+    let frame = {
+        let mut rt = run_rt();
+        let frame = rt
+            .tasks
+            .get_mut(&me)
+            .and_then(|t| t.scopes.pop())
+            .unwrap_or_default();
+        let cancelled = rt.tasks.get(&me).is_some_and(|t| t.cancelled);
+        if cancelled {
+            for &c in &frame {
+                request_cancel_locked(&mut rt, c);
+            }
+        }
+        frame
+    };
+    for child in frame {
+        loop {
+            let mut rt = run_rt();
+            if !rt.tasks.contains_key(&child) {
+                break;
+            }
+            let done = rt.tasks.get(&child).is_some_and(|t| t.done);
+            if done {
+                let t = take_finished_task(&mut rt, child).unwrap();
+                drop(rt);
+                dispose_task(t);
+                break;
+            }
+            let cancelled = rt.tasks.get(&me).is_some_and(|t| t.cancelled);
+            if cancelled {
+                request_cancel_locked(&mut rt, child);
+            }
+            if let Some(t) = rt.tasks.get_mut(&child) {
+                if !t.waiters.contains(&me) {
+                    t.waiters.push(me);
+                }
+            }
+            drop(rt);
+            block_current();
+        }
+    }
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_task_cancelled() -> u64 {
+    if TASK_ID.with(|c| c.get()) == 0 {
+        return 0;
+    }
+    let me = current_task_id();
+    let rt = run_rt();
+    let cancelled = rt.tasks.get(&me).is_some_and(|t| t.cancelled);
+    bool_value(cancelled)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_channel_new(elem_desc: u64) -> u64 {
+    let mut rt = run_rt();
+    let id = rt.next_channel;
+    rt.next_channel += 1;
+    rt.channels.insert(
+        id,
+        ChannelState {
+            desc: elem_desc as u32,
+            queue: std::collections::VecDeque::new(),
+            closed: false,
+            waiters: Vec::new(),
+        },
+    );
+    id
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_channel_send(ch: u64, value: u64) -> u64 {
+    let me = current_task_id();
+    let desc = {
+        let rt = run_rt();
+        if rt.tasks.get(&me).is_some_and(|t| t.cancelled) {
+            return 0;
+        }
+        let Some(c) = rt.channels.get(&ch) else {
+            drop(rt);
+            fault("invalid channel handle");
+        };
+        if c.closed {
+            drop(rt);
+            fault("send on closed channel");
+        }
+        c.desc
+    };
+    let (arena, copied) = detached_copy(desc, value);
+    let mut rt = run_rt();
+    if let Some(c) = rt.channels.get_mut(&ch) {
+        if c.closed {
+            drop(rt);
+            fault("send on closed channel");
+        }
+        c.queue.push_back(Message {
+            desc,
+            value: copied,
+            arenas: vec![arena],
+        });
+        let ws = std::mem::take(&mut c.waiters);
+        for w in ws {
+            ready_push(&mut rt, w);
+        }
+    }
+    0
+}
+
+fn channel_recv_impl(ch: u64, blocking: bool) -> u64 {
+    let me = current_task_id();
+    loop {
+        let mut rt = run_rt();
+        if rt.tasks.get(&me).is_some_and(|t| t.cancelled) {
+            drop(rt);
+            return make_tagged(0, 0);
+        }
+        let Some(c) = rt.channels.get(&ch) else {
+            drop(rt);
+            fault("invalid channel handle");
+        };
+        let desc = c.desc;
+        let closed = c.closed;
+        let has_msg = !c.queue.is_empty();
+        if has_msg {
+            let msg = take_message(&mut rt, ch).unwrap().1;
+            drop(rt);
+            let copied = deep_copy(desc, msg.value);
+            drop(msg);
+            return make_tagged(1, copied);
+        }
+        if closed {
+            drop(rt);
+            return make_tagged(0, 0);
+        }
+        if !blocking {
+            drop(rt);
+            return make_tagged(0, 0);
+        }
+        if let Some(c) = rt.channels.get_mut(&ch) {
+            if !c.waiters.contains(&me) {
+                c.waiters.push(me);
+            }
+        }
+        drop(rt);
+        block_current();
+        let mut rt = run_rt();
+        if let Some(c) = rt.channels.get_mut(&ch) {
+            c.waiters.retain(|w| *w != me);
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_channel_recv(ch: u64) -> u64 {
+    channel_recv_impl(ch, true)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_channel_try_recv(ch: u64) -> u64 {
+    channel_recv_impl(ch, false)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_channel_close(ch: u64) -> u64 {
+    let mut rt = run_rt();
+    let Some(c) = rt.channels.get_mut(&ch) else {
+        drop(rt);
+        fault("invalid channel handle");
+    };
+    c.closed = true;
+    let ws = std::mem::take(&mut c.waiters);
+    for w in ws {
+        ready_push(&mut rt, w);
+    }
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_channel_is_closed(ch: u64) -> u64 {
+    let rt = run_rt();
+    let Some(c) = rt.channels.get(&ch) else {
+        drop(rt);
+        fault("invalid channel handle");
+    };
+    bool_value(c.closed)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_select_recv(channels_list: u64, timeout_ms: u64) -> u64 {
+    let me = current_task_id();
+    let arr = array_ref(channels_list);
+    let mut handles = Vec::with_capacity(arr.len as usize);
+    for i in 0..arr.len as usize {
+        handles.push(unsafe { *arr.data.add(i) });
+    }
+    {
+        let rt = run_rt();
+        for &h in &handles {
+            if !rt.channels.contains_key(&h) {
+                drop(rt);
+                fault("invalid channel handle in select_recv");
+            }
+        }
+    }
+    let deadline = deadline_from(timeout_ms);
+    loop {
+        let mut rt = run_rt();
+        if rt.tasks.get(&me).is_some_and(|t| t.cancelled) {
+            drop(rt);
+            return make_tagged(0, 0);
+        }
+        let mut found: Option<(u64, u32)> = None;
+        let mut all_closed = !handles.is_empty();
+        for &h in &handles {
+            let c = rt.channels.get(&h).unwrap();
+            if !c.queue.is_empty() {
+                found = Some((h, c.desc));
+                break;
+            }
+            if !c.closed {
+                all_closed = false;
+            }
+        }
+        if let Some((h, desc)) = found {
+            let msg = take_message(&mut rt, h).unwrap().1;
+            drop(rt);
+            let copied = deep_copy(desc, msg.value);
+            drop(msg);
+            return make_tagged(1, copied);
+        }
+        if handles.is_empty() || all_closed {
+            drop(rt);
+            return make_tagged(0, 0);
+        }
+        if let Some(dl) = deadline {
+            if Instant::now() >= dl {
+                drop(rt);
+                return make_tagged(0, 0);
+            }
+            rt.timers.push((dl, me));
+        }
+        for &h in &handles {
+            if let Some(c) = rt.channels.get_mut(&h) {
+                if !c.waiters.contains(&me) {
+                    c.waiters.push(me);
+                }
+            }
+        }
+        drop(rt);
+        block_current();
+        let mut rt = run_rt();
+        for &h in &handles {
+            if let Some(c) = rt.channels.get_mut(&h) {
+                c.waiters.retain(|w| *w != me);
+            }
+        }
+        rt.timers.retain(|(_, id)| *id != me);
+        if let Some(dl) = deadline {
+            if Instant::now() >= dl {
+                drop(rt);
+                return make_tagged(0, 0);
+            }
+        }
+    }
+}
+
+fn await_impl(task_id: u64, timeout_ms: Option<u64>) -> u64 {
+    let me = current_task_id();
+    let deadline = timeout_ms.and_then(deadline_from);
+    loop {
+        let mut rt = run_rt();
+        if rt.tasks.get(&me).is_some_and(|t| t.cancelled) {
+            drop(rt);
+            return make_tagged(0, 0);
+        }
+        if !rt.tasks.contains_key(&task_id) {
+            drop(rt);
+            fault("await on invalid or already joined task");
+        }
+        let done = rt.tasks.get(&task_id).unwrap().done;
+        if done {
+            let (cancelled, desc, value) = {
+                let t = rt.tasks.get(&task_id).unwrap();
+                (t.result_cancelled, t.result_desc, t.result)
+            };
+            let copied = if !cancelled && desc != u32::MAX {
+                Some(deep_copy(desc, value))
+            } else {
+                None
+            };
+            let t = take_finished_task(&mut rt, task_id).unwrap();
+            drop(rt);
+            dispose_task(t);
+            return match copied {
+                Some(v) => make_tagged(1, v),
+                None => make_tagged(0, 0),
+            };
+        }
+        if let Some(dl) = deadline {
+            if Instant::now() >= dl {
+                drop(rt);
+                return make_tagged(0, 0);
+            }
+            rt.timers.push((dl, me));
+        }
+        if let Some(t) = rt.tasks.get_mut(&task_id) {
+            if !t.waiters.contains(&me) {
+                t.waiters.push(me);
+            }
+        }
+        drop(rt);
+        block_current();
+        let mut rt = run_rt();
+        rt.timers.retain(|(_, id)| *id != me);
+        if let Some(t) = rt.tasks.get_mut(&task_id) {
+            t.waiters.retain(|w| *w != me);
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_await(task_id: u64) -> u64 {
+    await_impl(task_id, None)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_await_timeout(task_id: u64, timeout_ms: u64) -> u64 {
+    await_impl(task_id, Some(timeout_ms))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_cancel(task_id: u64) -> u64 {
+    let mut rt = run_rt();
+    request_cancel_locked(&mut rt, task_id);
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn axiom_spawn(
+    thunk: u64,
+    nargs: u64,
+    ret_desc: u64,
+    d0: u64,
+    v0: u64,
+    d1: u64,
+    v1: u64,
+    d2: u64,
+    v2: u64,
+    d3: u64,
+    v3: u64,
+    d4: u64,
+    v4: u64,
+    d5: u64,
+    v5: u64,
+    d6: u64,
+    v6: u64,
+    d7: u64,
+    v7: u64,
+) -> u64 {
+    let parent = current_task_id();
+    let n = nargs as usize;
+    if n > 8 {
+        fault("spawn supports at most 8 arguments");
+    }
+    let descs = [d0, d1, d2, d3, d4, d5, d6, d7];
+    let vals = [v0, v1, v2, v3, v4, v5, v6, v7];
+    let mut arg_arenas = Vec::with_capacity(n);
+    let mut args = Vec::with_capacity(n);
+    for i in 0..n {
+        let (arena, copied) = detached_copy(descs[i] as u32, vals[i]);
+        arg_arenas.push(arena);
+        args.push(copied);
+    }
+    let wake = AwaitWake::new();
+    let mut rt = run_rt();
+    let id = rt.next_task;
+    rt.next_task += 1;
+    rt.tasks.insert(
+        id,
+        TaskEntry {
+            parent: Some(parent),
+            wake: wake.clone(),
+            done: false,
+            cancelled: false,
+            result_cancelled: false,
+            result_desc: ret_desc as u32,
+            result: 0,
+            owned_arenas: arg_arenas,
+            waiters: Vec::new(),
+            scopes: vec![Vec::new()],
+            children: std::collections::BTreeSet::new(),
+            thread: None,
+        },
+    );
+    if let Some(p) = rt.tasks.get_mut(&parent) {
+        p.children.insert(id);
+        if let Some(frame) = p.scopes.last_mut() {
+            frame.push(id);
+        } else {
+            p.scopes.push(vec![id]);
+        }
+    }
+    let t_wake = wake.clone();
+    let builder = std::thread::Builder::new().name(format!("axiom-task-{id}"));
+    let handle = builder
+        .spawn(move || task_thread_main(id, thunk, args, t_wake))
+        .unwrap_or_else(|e| fault(&format!("cannot start task thread: {e}")));
+    if let Some(t) = rt.tasks.get_mut(&id) {
+        t.thread = Some(handle);
+    }
+    ready_push(&mut rt, id);
+    task_created_note();
+    drop(rt);
+    id
 }
 
 #[cfg(not(axiom_service))]

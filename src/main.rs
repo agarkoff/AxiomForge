@@ -33,6 +33,8 @@ enum Ty {
     List(Box<Ty>),
     Map(Box<Ty>, Box<Ty>),
     Set(Box<Ty>),
+    Task(Box<Ty>),
+    Channel(Box<Ty>),
 }
 impl Ty {
     fn boolean(&self) -> bool {
@@ -256,6 +258,13 @@ enum Stmt {
         args: Vec<E>,
         mode: CallMode,
     },
+    Spawn {
+        name: Option<String>,
+        ty: Option<Ty>,
+        mutable: bool,
+        proc: String,
+        args: Vec<E>,
+    },
 }
 #[derive(Clone, Debug, PartialEq)]
 enum CallMode {
@@ -405,6 +414,7 @@ fn map_key_supported(ty: &Ty) -> bool {
         Ty::Result(ok, err) => map_key_supported(ok) && map_key_supported(err),
         Ty::Map(key, value) => map_key_supported(key) && map_key_supported(value),
         Ty::Set(inner) => map_key_supported(inner),
+        Ty::Task(_) | Ty::Channel(_) => false,
     }
 }
 
@@ -629,6 +639,18 @@ impl Parser {
                     return Err("Set element must be Bool, Integer or Text".into());
                 }
                 Ok(Ty::Set(Box::new(inner)))
+            }
+            "Task" => {
+                self.need("<")?;
+                let inner = self.ty()?;
+                self.need(">")?;
+                Ok(Ty::Task(Box::new(inner)))
+            }
+            "Channel" => {
+                self.need("<")?;
+                let inner = self.ty()?;
+                self.need(">")?;
+                Ok(Ty::Channel(Box::new(inner)))
             }
             _ => self
                 .types
@@ -1227,6 +1249,22 @@ impl Parser {
             loc: Box::new(Loc::named(self.span_since(decl_start), "concurrent")),
         })
     }
+    fn parse_spawn_args(&mut self) -> R<(String, Vec<E>)> {
+        let proc = self.name()?;
+        self.need("(")?;
+        let mut args = vec![];
+        if !self.take(")") {
+            loop {
+                args.push(self.expr(0)?);
+                if self.take(")") {
+                    break;
+                }
+                self.need(",")?;
+            }
+        }
+        self.need(";")?;
+        Ok((proc, args))
+    }
     fn parse_binding(&mut self, mutable: bool) -> R<Stmt> {
         let name = self.name()?;
         self.need(":")?;
@@ -1235,6 +1273,16 @@ impl Parser {
             self.need(":=")?;
         } else {
             self.need("=")?;
+        }
+        if self.take("spawn") {
+            let (proc, args) = self.parse_spawn_args()?;
+            return Ok(Stmt::Spawn {
+                name: Some(name),
+                ty: Some(ty),
+                mutable,
+                proc,
+                args,
+            });
         }
         if self.take("call") {
             let (proc, args) = self.parse_call_args()?;
@@ -1348,6 +1396,16 @@ impl Parser {
         }
         if self.peek() == "{" {
             return Ok(Stmt::Block(self.parse_block()?));
+        }
+        if self.take("spawn") {
+            let (proc, args) = self.parse_spawn_args()?;
+            return Ok(Stmt::Spawn {
+                name: None,
+                ty: None,
+                mutable: false,
+                proc,
+                args,
+            });
         }
         if self.take("call") {
             let (proc, args) = self.parse_call_args()?;
@@ -1941,7 +1999,7 @@ fn is_item_start(token: &str) -> bool {
     )
 }
 fn is_reserved_keyword(s: &str) -> bool {
-    "fn proc type entry extern Array Integer Bool Text String Bytes Slice Option Result true false if then else not and or in result require requires ensure ensures var let while invariant decreases assert return reads modifies effects forall exists old length call break continue record enum match import as const test provide concurrent"
+    "fn proc type entry extern Array Integer Bool Text String Bytes Slice Option Result Set Task Channel true false if then else not and or in result require requires ensure ensures var let while invariant decreases assert return reads modifies effects forall exists old length call break continue record enum match import as const test provide concurrent spawn"
         .split_whitespace()
         .any(|w| w == s)
 }
@@ -1964,6 +2022,8 @@ fn encode_ty(ty: &Ty) -> String {
         Ty::List(inner) => format!("List({})", encode_ty(inner)),
         Ty::Map(key, value) => format!("Map({},{})", encode_ty(key), encode_ty(value)),
         Ty::Set(inner) => format!("Set({})", encode_ty(inner)),
+        Ty::Task(inner) => format!("Task({})", encode_ty(inner)),
+        Ty::Channel(inner) => format!("Channel({})", encode_ty(inner)),
     }
 }
 fn decode_ty(text: &str) -> R<Ty> {
@@ -1987,6 +2047,8 @@ fn decode_ty(text: &str) -> R<Ty> {
             ("Option(", 2),
             ("List(", 3),
             ("Set(", 4),
+            ("Task(", 5),
+            ("Channel(", 6),
         ] {
             if rest.starts_with(prefix) {
                 *pos += prefix.len();
@@ -2001,7 +2063,9 @@ fn decode_ty(text: &str) -> R<Ty> {
                     1 => Ty::Slice(inner),
                     2 => Ty::Option(inner),
                     3 => Ty::List(inner),
-                    _ => Ty::Set(inner),
+                    4 => Ty::Set(inner),
+                    5 => Ty::Task(inner),
+                    _ => Ty::Channel(inner),
                 });
             }
         }

@@ -155,6 +155,20 @@ struct Runtime {
     http_header_get: FuncId,
     http_header_put: FuncId,
     http_header_remove: FuncId,
+    channel_new: FuncId,
+    channel_send: FuncId,
+    channel_recv: FuncId,
+    channel_try_recv: FuncId,
+    channel_close: FuncId,
+    channel_is_closed: FuncId,
+    select_recv: FuncId,
+    await_task: FuncId,
+    await_timeout: FuncId,
+    cancel_task: FuncId,
+    task_cancelled: FuncId,
+    task_scope_enter: FuncId,
+    task_scope_exit: FuncId,
+    spawn: FuncId,
 }
 
 fn declare_runtime(module: &mut ObjectModule) -> R<Runtime> {
@@ -212,6 +226,13 @@ fn declare_runtime(module: &mut ObjectModule) -> R<Runtime> {
         "axiom_http_format_request",
         "axiom_http_parse_response",
         "axiom_http_format_response",
+        "axiom_channel_new",
+        "axiom_channel_recv",
+        "axiom_channel_try_recv",
+        "axiom_channel_close",
+        "axiom_channel_is_closed",
+        "axiom_await",
+        "axiom_cancel",
     ];
     let binary = [
         "axiom_add",
@@ -254,6 +275,9 @@ fn declare_runtime(module: &mut ObjectModule) -> R<Runtime> {
         "axiom_http_header_remove",
         "axiom_list_remove",
         "axiom_list_sort",
+        "axiom_channel_send",
+        "axiom_select_recv",
+        "axiom_await_timeout",
     ];
     let ternary = [
         "axiom_array_set",
@@ -290,6 +314,9 @@ fn declare_runtime(module: &mut ObjectModule) -> R<Runtime> {
         "axiom_list_empty",
         "axiom_map_empty",
         "axiom_set_empty",
+        "axiom_task_cancelled",
+        "axiom_task_scope_enter",
+        "axiom_task_scope_exit",
     ];
     let mut ids: Map<String, FuncId> = Map::new();
     for name in zeroarg {
@@ -363,6 +390,14 @@ fn declare_runtime(module: &mut ObjectModule) -> R<Runtime> {
     ext_sig.returns.push(AbiParam::new(I64));
     let ext_call = module
         .declare_function("axiom_ext_call", Linkage::Import, &ext_sig)
+        .map_err(|e| format!("codegen: {e}"))?;
+    let mut spawn_sig = module.make_signature();
+    for _ in 0..19 {
+        spawn_sig.params.push(AbiParam::new(I64));
+    }
+    spawn_sig.returns.push(AbiParam::new(I64));
+    let spawn = module
+        .declare_function("axiom_spawn", Linkage::Import, &spawn_sig)
         .map_err(|e| format!("codegen: {e}"))?;
     Ok(Runtime {
         neg: ids["axiom_neg"],
@@ -493,12 +528,55 @@ fn declare_runtime(module: &mut ObjectModule) -> R<Runtime> {
         http_header_get: ids["axiom_http_header_get"],
         http_header_put: ids["axiom_http_header_put"],
         http_header_remove: ids["axiom_http_header_remove"],
+        channel_new: ids["axiom_channel_new"],
+        channel_send: ids["axiom_channel_send"],
+        channel_recv: ids["axiom_channel_recv"],
+        channel_try_recv: ids["axiom_channel_try_recv"],
+        channel_close: ids["axiom_channel_close"],
+        channel_is_closed: ids["axiom_channel_is_closed"],
+        select_recv: ids["axiom_select_recv"],
+        await_task: ids["axiom_await"],
+        await_timeout: ids["axiom_await_timeout"],
+        cancel_task: ids["axiom_cancel"],
+        task_cancelled: ids["axiom_task_cancelled"],
+        task_scope_enter: ids["axiom_task_scope_enter"],
+        task_scope_exit: ids["axiom_task_scope_exit"],
+        spawn,
     })
 }
 
 fn truthy(b: &mut FunctionBuilder, value: Value) -> Value {
     let zero = b.ins().iconst(I64, 0);
     b.ins().icmp(IntCC::NotEqual, value, zero)
+}
+
+fn async_builtin_kind(name: &str) -> Option<&'static str> {
+    match name {
+        "channel_new"
+        | "channel_send"
+        | "channel_recv"
+        | "channel_try_recv"
+        | "channel_close"
+        | "channel_is_closed"
+        | "select_recv"
+        | "await"
+        | "await_timeout"
+        | "cancel"
+        | "task_cancelled" => Some(match name {
+            "channel_new" => "channel_new",
+            "channel_send" => "channel_send",
+            "channel_recv" => "channel_recv",
+            "channel_try_recv" => "channel_try_recv",
+            "channel_close" => "channel_close",
+            "channel_is_closed" => "channel_is_closed",
+            "select_recv" => "select_recv",
+            "await" => "await",
+            "await_timeout" => "await_timeout",
+            "cancel" => "cancel",
+            _ => "task_cancelled",
+        }),
+        _ => None,
+    }
 }
 
 #[derive(Clone)]
@@ -580,6 +658,9 @@ impl DescTable {
                     ..
                 } => {
                     let _ = proc;
+                    self.intern(ty, module)?;
+                }
+                Stmt::Spawn { ty: Some(ty), .. } => {
                     self.intern(ty, module)?;
                 }
                 Stmt::If {
@@ -773,6 +854,17 @@ impl DescTable {
                 variants: vec![],
                 variant_names: vec![],
             },
+            Ty::Task(inner) | Ty::Channel(inner) => DescDef {
+                lo: String::new(),
+                hi: String::new(),
+                kind: 12,
+                a: self.intern(inner, module)?,
+                b: 0,
+                fields: vec![],
+                field_names: vec![],
+                variants: vec![],
+                variant_names: vec![],
+            },
         };
         self.defs[id as usize] = def;
         Ok(id)
@@ -824,6 +916,8 @@ struct Layout {
     enum_variants: Map<String, Vec<(String, Vec<Ty>)>>,
     proc_modifies: Map<String, Vec<usize>>,
     extern_procs: Map<String, (Vec<Ty>, Option<Ty>)>,
+    proc_signatures: Map<String, (Vec<Ty>, Option<Ty>)>,
+    has_concurrency: bool,
     module: Module,
     descs: RefCell<DescTable>,
 }
@@ -837,6 +931,21 @@ impl Layout {
     fn desc_source(&self) -> String {
         self.descs.borrow().source()
     }
+}
+
+fn stmts_have_spawn(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(|stmt| match stmt {
+        Stmt::Spawn { .. } => true,
+        Stmt::If {
+            then_body,
+            else_body,
+            ..
+        } => stmts_have_spawn(then_body) || stmts_have_spawn(else_body),
+        Stmt::While { body, .. } | Stmt::Block(body) | Stmt::Provide { body, .. } => {
+            stmts_have_spawn(body)
+        }
+        _ => false,
+    })
 }
 
 fn build_layout(module: &Module) -> R<Layout> {
@@ -873,14 +982,32 @@ fn build_layout(module: &Module) -> R<Layout> {
             .collect::<Vec<_>>();
         proc_modifies.insert(p.name.clone(), indices);
     }
-    let descs = DescTable::build(module)?;
+    let mut proc_signatures: Map<String, (Vec<Ty>, Option<Ty>)> = Map::new();
+    let mut has_concurrency = false;
+    for p in &module.procs {
+        if !p.external {
+            proc_signatures.insert(
+                p.name.clone(),
+                (
+                    p.args.iter().map(|(_, ty)| ty.clone()).collect(),
+                    p.out.clone(),
+                ),
+            );
+        }
+        if p.effects.iter().any(|e| e == "async") || stmts_have_spawn(&p.body) {
+            has_concurrency = true;
+        }
+    }
+    let descs = RefCell::new(DescTable::build(module)?);
     Ok(Layout {
         record_fields,
         enum_variants,
         proc_modifies,
         extern_procs,
+        proc_signatures,
+        has_concurrency,
         module: module.clone(),
-        descs: RefCell::new(descs),
+        descs,
     })
 }
 
@@ -895,6 +1022,7 @@ struct Cg<'a> {
     mode: ElisionMode,
     stats: &'a RefCell<ElisionStats>,
     symbol: &'a str,
+    task_thunks: Option<&'a Map<String, FuncId>>,
 }
 
 impl Cg<'_> {
@@ -2274,6 +2402,7 @@ fn define_function(
                 mode,
                 stats,
                 symbol: &f.name,
+                task_thunks: None,
             };
             cg.emit(&mut b, body, &vals, &types)?
         };
@@ -2344,6 +2473,7 @@ fn define_entry(
                 mode,
                 stats,
                 symbol: &f.name,
+                task_thunks: None,
             };
             for (name, ty) in &f.args {
                 if let Ty::Int(lower, upper) = ty {
@@ -2576,6 +2706,9 @@ fn emit_proc_stmts(
                 let desc_val = b.ins().iconst(I64, desc as i64);
                 let depth = b.ins().iconst(I64, loops.len() as i64);
                 let escaped = cg.call_rt(b, cg.rt.return_escape, &[desc_val, result, depth]);
+                if cg.layout.has_concurrency {
+                    let _ = cg.call_rt(b, cg.rt.task_scope_exit, &[]);
+                }
                 b.ins().return_(&[escaped]);
                 terminated = true;
             }
@@ -2726,6 +2859,63 @@ fn emit_proc_stmts(
                 b.ins().jump(ctx.next_block, &[]);
                 terminated = true;
             }
+            Stmt::Spawn {
+                name,
+                ty,
+                proc,
+                args,
+                ..
+            } => {
+                let vals = snapshot(b, vars);
+                let arg_vals = args
+                    .iter()
+                    .map(|a| cg.emit(b, a, &vals, types))
+                    .collect::<R<Vec<_>>>()?;
+                if arg_vals.len() > 8 {
+                    return Err(format!("codegen: spawn of {proc} supports at most 8 arguments").into());
+                }
+                let (arg_types, out_ty) = cg
+                    .layout
+                    .proc_signatures
+                    .get(proc)
+                    .cloned()
+                    .ok_or_else(|| format!("codegen: spawn target {proc} not found"))?;
+                if arg_types.len() != arg_vals.len() {
+                    return Err(format!("codegen: spawn arity mismatch for {proc}").into());
+                }
+                let thunk_id = *cg
+                    .task_thunks
+                    .and_then(|m| m.get(proc))
+                    .ok_or_else(|| format!("codegen: missing task thunk for {proc}"))?;
+                let fref = cg.module.declare_func_in_func(thunk_id, b.func);
+                let addr = b.ins().func_addr(I64, fref);
+                let nargs_val = b.ins().iconst(I64, arg_vals.len() as i64);
+                let ret_desc = match &out_ty {
+                    Some(t) => cg.layout.desc_id(t)? as i64,
+                    None => u32::MAX as i64,
+                };
+                let ret_desc_val = b.ins().iconst(I64, ret_desc);
+                let mut spawn_args = vec![addr, nargs_val, ret_desc_val];
+                for i in 0..8 {
+                    if i < arg_vals.len() {
+                        let desc = cg.layout.desc_id(&arg_types[i])? as i64;
+                        let desc_val = b.ins().iconst(I64, desc);
+                        spawn_args.push(desc_val);
+                        spawn_args.push(arg_vals[i]);
+                    } else {
+                        let zero = b.ins().iconst(I64, 0);
+                        spawn_args.push(zero);
+                        spawn_args.push(zero);
+                    }
+                }
+                let task = cg.call_rt(b, cg.rt.spawn, &spawn_args);
+                if let (Some(var), Some(var_ty)) = (name, ty) {
+                    let v = b.declare_var(I64);
+                    b.def_var(v, task);
+                    vars.insert(var.clone(), v);
+                    types.insert(var.clone(), var_ty.clone());
+                }
+            }
             Stmt::Call { proc, args, mode } => {
                 let vals = snapshot(b, vars);
                 let arg_vals = args
@@ -2768,6 +2958,39 @@ fn emit_proc_stmts(
                     }
                     ext_args.push(b.ins().iconst(I64, res_desc));
                     cg.call_rt(b, cg.rt.ext_call, &ext_args)
+                } else if let Some(kind) = async_builtin_kind(proc) {
+                    let rt = cg.rt;
+                    match kind {
+                        "channel_new" => {
+                            let elem_ty = match mode {
+                                CallMode::Bind { ty, .. } => match ty {
+                                    Ty::Channel(inner) => (**inner).clone(),
+                                    _ => return Err("codegen: channel_new requires Channel<T>".into()),
+                                },
+                                CallMode::Assign { name } => match types.get(name) {
+                                    Some(Ty::Channel(inner)) => (**inner).clone(),
+                                    _ => return Err("codegen: channel_new requires Channel<T>".into()),
+                                },
+                                CallMode::Discard => {
+                                    return Err("codegen: channel_new result must be bound".into());
+                                }
+                            };
+                            let desc = cg.layout.desc_id(&elem_ty)? as i64;
+                            let desc_val = b.ins().iconst(I64, desc);
+                            cg.call_rt(b, rt.channel_new, &[desc_val])
+                        }
+                        "channel_send" => cg.call_rt(b, rt.channel_send, &[arg_vals[0], arg_vals[1]]),
+                        "channel_recv" => cg.call_rt(b, rt.channel_recv, &[arg_vals[0]]),
+                        "channel_try_recv" => cg.call_rt(b, rt.channel_try_recv, &[arg_vals[0]]),
+                        "channel_close" => cg.call_rt(b, rt.channel_close, &[arg_vals[0]]),
+                        "channel_is_closed" => cg.call_rt(b, rt.channel_is_closed, &[arg_vals[0]]),
+                        "select_recv" => cg.call_rt(b, rt.select_recv, &[arg_vals[0], arg_vals[1]]),
+                        "await" => cg.call_rt(b, rt.await_task, &[arg_vals[0]]),
+                        "await_timeout" => cg.call_rt(b, rt.await_timeout, &[arg_vals[0], arg_vals[1]]),
+                        "cancel" => cg.call_rt(b, rt.cancel_task, &[arg_vals[0]]),
+                        "task_cancelled" => cg.call_rt(b, rt.task_cancelled, &[]),
+                        _ => return Err(format!("codegen: unknown async builtin {proc}").into()),
+                    }
                 } else if let Some(proc_id) = crate::registry::builtin_proc_id(proc) {
                     let rt = cg.rt;
                     match proc_id {
@@ -2827,6 +3050,19 @@ fn emit_proc_stmts(
                         crate::registry::BuiltinProc::NetworkRetry => {
                             cg.call_rt(b, rt.network_retry, &[arg_vals[0], arg_vals[1]])
                         }
+                        crate::registry::BuiltinProc::ChannelNew
+                        | crate::registry::BuiltinProc::ChannelSend
+                        | crate::registry::BuiltinProc::ChannelRecv
+                        | crate::registry::BuiltinProc::ChannelTryRecv
+                        | crate::registry::BuiltinProc::ChannelClose
+                        | crate::registry::BuiltinProc::ChannelIsClosed
+                        | crate::registry::BuiltinProc::SelectRecv
+                        | crate::registry::BuiltinProc::Await
+                        | crate::registry::BuiltinProc::AwaitTimeout
+                        | crate::registry::BuiltinProc::Cancel
+                        | crate::registry::BuiltinProc::TaskCancelled => {
+                            return Err(format!("codegen: async builtin {proc} not dispatched").into());
+                        }
                     }
                 } else {
                     let id = *cg
@@ -2850,6 +3086,24 @@ fn emit_proc_stmts(
                         b.def_var(var, result);
                     }
                 }
+                let is_builtin_id = crate::registry::builtin_proc_id(proc);
+                let blocking_builtin = async_builtin_kind(proc).is_some_and(|k| k != "task_cancelled")
+                    || is_builtin_id == Some(crate::registry::BuiltinProc::SleepMs);
+                let needs_check = cg.layout.has_concurrency
+                    && (!cg.layout.extern_procs.contains_key(proc) && is_builtin_id.is_none()
+                        || blocking_builtin);
+                if needs_check {
+                    let cancelled = cg.call_rt(b, cg.rt.task_cancelled, &[]);
+                    let cond = truthy(b, cancelled);
+                    let cancel_block = b.create_block();
+                    let cont_block = b.create_block();
+                    b.ins().brif(cond, cancel_block, &[], cont_block, &[]);
+                    b.switch_to_block(cancel_block);
+                    let _ = cg.call_rt(b, cg.rt.task_scope_exit, &[]);
+                    let zero = b.ins().iconst(I64, 0);
+                    b.ins().return_(&[zero]);
+                    b.switch_to_block(cont_block);
+                }
             }
         }
     }
@@ -2867,6 +3121,7 @@ fn define_proc_function(
     proofs: &ProofSet,
     mode: ElisionMode,
     stats: &RefCell<ElisionStats>,
+    task_thunks: &Map<String, FuncId>,
     p: &Proc,
     id: FuncId,
 ) -> R<()> {
@@ -2905,11 +3160,29 @@ fn define_proc_function(
                 mode,
                 stats,
                 symbol: &p.name,
+                task_thunks: Some(task_thunks),
             };
+            if cg.layout.has_concurrency {
+                let _ = cg.call_rt(&mut b, cg.rt.task_scope_enter, &[]);
+                let cancelled = cg.call_rt(&mut b, cg.rt.task_cancelled, &[]);
+                let cond = truthy(&mut b, cancelled);
+                let cancel_block = b.create_block();
+                let cont_block = b.create_block();
+                b.ins().brif(cond, cancel_block, &[], cont_block, &[]);
+                b.switch_to_block(cancel_block);
+                let _ = cg.call_rt(&mut b, cg.rt.task_scope_exit, &[]);
+                let zero = b.ins().iconst(I64, 0);
+                b.ins().return_(&[zero]);
+                b.switch_to_block(cont_block);
+            }
             let mut loops: Vec<LoopCtx> = vec![];
-            emit_proc_stmts(
+            let term = emit_proc_stmts(
                 &mut b, &mut cg, &p.body, &mut vars, &mut types, &mut loops, ret_desc,
-            )?
+            )?;
+            if !term && cg.layout.has_concurrency {
+                let _ = cg.call_rt(&mut b, cg.rt.task_scope_exit, &[]);
+            }
+            term
         };
         if !terminated {
             let zero = b.ins().iconst(I64, 0);
@@ -2924,6 +3197,43 @@ fn define_proc_function(
         .define_function(id, &mut ctx)
         .map_err(|e| format!("codegen: {e}"))?;
     Ok(())
+}
+
+fn define_proc_thunk(
+    module: &mut ObjectModule,
+    func_ids: &Map<String, FuncId>,
+    p: &Proc,
+    id: FuncId,
+) -> R<()> {
+    let mut sig = module.make_signature();
+    sig.params.push(AbiParam::new(I64));
+    sig.returns.push(AbiParam::new(I64));
+    let mut ctx = Context::new();
+    ctx.func = Function::with_name_signature(UserFuncName::user(0, id.as_u32()), sig);
+    let mem = MemFlagsData::trusted();
+    let mut fbc = FunctionBuilderContext::new();
+    {
+        let mut b = FunctionBuilder::new(&mut ctx.func, &mut fbc);
+        let entry = b.create_block();
+        b.append_block_params_for_function_params(entry);
+        b.switch_to_block(entry);
+        let ptr = b.block_params(entry)[0];
+        let mut args = Vec::with_capacity(p.args.len());
+        for i in 0..p.args.len() {
+            args.push(b.ins().load(I64, mem, ptr, (i * 8) as i32));
+        }
+        let fref = module.declare_func_in_func(func_ids[&p.name], b.func);
+        let call = b.ins().call(fref, &args);
+        let result = b.inst_results(call)[0];
+        b.ins().return_(&[result]);
+        let cfg = cg_target_config(module);
+        b.seal_all_blocks();
+        b.finalize(cfg);
+    }
+    dump_clif(&ctx, &format!("__task_thunk_{}", p.name));
+    module
+        .define_function(id, &mut ctx)
+        .map_err(|e| format!("codegen: {e}").into())
 }
 
 fn param_kind(ty: &Ty) -> u8 {
@@ -2942,6 +3252,8 @@ fn param_kind(ty: &Ty) -> u8 {
         | Ty::List(_)
         | Ty::Map(..)
         | Ty::Set(_) => 0,
+        | Ty::Task(_)
+        | Ty::Channel(_) => 0,
     }
 }
 
@@ -2961,7 +3273,9 @@ fn result_kind(ty: Option<&Ty>) -> u8 {
             | Ty::Slice(_)
             | Ty::List(_)
             | Ty::Map(..)
-            | Ty::Set(_),
+            | Ty::Set(_)
+            | Ty::Task(_)
+            | Ty::Channel(_),
         ) => 2,
     }
 }
@@ -3017,6 +3331,7 @@ fn define_proc_entry(
                 mode,
                 stats,
                 symbol: &p.name,
+                task_thunks: None,
             };
             for (name, ty) in &p.args {
                 if let Ty::Int(lower, upper) = ty {
@@ -3122,6 +3437,7 @@ fn define_service_entry(
                 mode,
                 stats,
                 symbol: handler.name(),
+                task_thunks: None,
             };
             for (name, ty) in args {
                 if let Ty::Int(lower, upper) = ty {
@@ -3231,6 +3547,11 @@ fn collect_text_literals_stmts(stmts: &[Stmt], out: &mut Vec<String>) {
             Stmt::Assert(cond, _, _) => collect_text_literals_expr(cond, out),
             Stmt::Return(Some(value)) => collect_text_literals_expr(value, out),
             Stmt::Call { args, .. } => {
+                for arg in args {
+                    collect_text_literals_expr(arg, out);
+                }
+            }
+            Stmt::Spawn { args, .. } => {
                 for arg in args {
                     collect_text_literals_expr(arg, out);
                 }
@@ -3430,6 +3751,20 @@ fn emit_object(
             .map_err(|e| format!("codegen: {e}"))?;
         func_ids.insert(p.name.clone(), id);
     }
+    let mut task_thunks: Map<String, FuncId> = Map::new();
+    for (i, p) in module_src.procs.iter().enumerate() {
+        if p.external || p.args.len() > 8 {
+            continue;
+        }
+        let mut sig = module.make_signature();
+        sig.params.push(AbiParam::new(I64));
+        sig.returns.push(AbiParam::new(I64));
+        let tname = format!("axiom_task_thunk_{i}_{}", p.name);
+        let tid = module
+            .declare_function(&tname, Linkage::Local, &sig)
+            .map_err(|e| format!("codegen: {e}"))?;
+        task_thunks.insert(p.name.clone(), tid);
+    }
     let layout = build_layout(module_src)?;
     let mut entry_sig = module.make_signature();
     entry_sig.params.push(AbiParam::new(I64));
@@ -3491,9 +3826,15 @@ fn emit_object(
             proofs,
             mode,
             &stats,
+            &task_thunks,
             p,
             func_ids[&p.name],
         )?;
+    }
+    for p in &module_src.procs {
+        if let Some(&tid) = task_thunks.get(&p.name) {
+            define_proc_thunk(&mut module, &func_ids, p, tid)?;
+        }
     }
     if let Some(entry) = entry {
         let entry_id = entry_id.expect("entry id");

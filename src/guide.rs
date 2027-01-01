@@ -91,6 +91,7 @@ fn section_syntax() -> String {
     out.push_str("| `match x { Some(v) => ..., None => ... }` | неполный `switch`, `?:` на `Option` | `match` исчерпывающий. |\n");
     out.push_str("| `Integer`, `Integer[lo..hi]`, `Bool`, `Text`, `Bytes`, `Array<T>`, `List<T>`, `Map<K,V>`, `Set<T>` | `i32`, `u64`, `String`, `Vec<T>`, `HashSet<T>` | Целые точные; домены с включёнными границами. |\n");
     out.push_str("| `proc p(...) effects console { ... }` и вызов `call p(...)` | неявный вывод ввода-вывода | Эффект объявляется в сигнатуре. |\n");
+    out.push_str("| `let t: Task<T> = spawn p(args);`, `call channel_recv(ch)`, `call await(t)` | потоки/асинхронные функции без эффекта | Задачи, каналы и ожидание объявляются типизированными примитивами эффекта `async`; область процедуры структурированно дожидается дочерних задач. |\n");
     out.push_str("| `import name as alias`, обращение `alias.f(...)` | глобальные имена без импорта | Импорт только квалифицированно. |\n");
     out.push_str("| `// комментарий` | `/* ... */` | Строчные комментарии. |\n\n");
     out.push_str("Ключевые слова (`src/registry.rs`, таблица `KEYWORDS`, зарезервированы):\n\n");
@@ -198,6 +199,7 @@ fn builtin_group(b: &Builtin) -> &'static str {
             "clock" => "Часы",
             "random" => "Случайность",
             "scheduler" => "Планировщик",
+            "async" => "Асинхронность",
             _ => "Прочее",
         };
     }
@@ -259,6 +261,7 @@ fn builtin_heading(b: &Builtin) -> &'static str {
             "clock" => "proc (clock)",
             "random" => "proc (random)",
             "scheduler" => "proc (scheduler)",
+            "async" => "proc (async)",
             _ => "proc",
         },
         (BuiltinKind::Proc, None) => "proc",
@@ -316,7 +319,7 @@ fn section_limits() -> String {
 - `network_request`/`network_retry` — HTTP/1.1 без TLS: частичный отказ приходит типизированным `Err(NetworkError)` (`Timeout`/`Unavailable`/`Protocol`/`LimitExceeded`); `network_retry` повторяет только `Timeout`/`Unavailable` до `max_attempts` раз и требует непустой `idempotency_key`; успешный ответ кэшируется по ключу (повтор возвращает тот же `Ok` без новой попытки); лимиты — `timeout_ms`, `AXIOM_NETWORK_MAX_RESPONSE_BYTES`, `AXIOM_NETWORK_MAX_HEADERS`, `AXIOM_NETWORK_MAX_REQUESTS`. В SMT идемпотентность моделируется ghost-кэшем Ok-ответов по ключу; конкретный транспорт и лимиты — доверенная часть рантайма и провайдера `std.test.Network`.\n\
 - Сертификаты Z3 пока не проверяются; ответы решателя входят в доверенную базу. `--no-synth` — совместимый синоним явного режима; автоматического синтеза тел нет.\n\
 - Не используйте недоказанные допущения: отказ SMT, тайм-аут и `unknown` блокируют сборку и не считаются доказательством. `compile --release` (срез E/S1) снимает только заранее доказанные проверки границ массивов; по умолчанию проверки остаются.\n\
-- Планируемые срезы не являются доступным синтаксисом: `view T`, `await`/каналы/`select`, `spawn`, пользовательские провайдеры эффектов, `axiom fmt`/`lint`/`rewrite` и др. появятся в следующих срезах; в справочнике описано только то, что реально есть в компиляторе.\n\n",
+- Задачи среза 6c: `spawn p(args)` создаёт задачу-процедуру (до 8 аргументов, без массивов/срезов); процедура-цель не может объявлять `reads`/`modifies`, поэтому задачи не разделяют изменяемое состояние и общаются только через типизированные каналы `Channel<T>`. `await(task)`, `await_timeout(task, ms)`, `channel_recv(ch)` и `select_recv(channels, ms)` — кооперативные точки приостановки; отмена (`cancel`) кооперативная и проверяется в этих точках, а также после вызовов процедур и `sleep_ms`. Выход из процедуры (`scope_exit`) структурированно дожидается дочерних задач, а при отмене — отменяет и дожидается их. `Task<T>`/`Channel<T>` — непрозрачные дескрипторы: в SMT они имеют сорт `Int`, не сравниваются через `==` и не сериализуются в JSON; handle задачи действителен только внутри создавшей его области. Сетевой эффект `network` уже доступен; `view T`, пользовательские провайдеры эффектов (P5) и `axiom fmt`/`lint`/`rewrite` остаются в плане; в справочнике описано только то, что реально есть в компиляторе.\n\n",
     )
 }
 
@@ -350,7 +353,7 @@ fn section_examples() -> String {
     out.push_str("    call println(text);\n");
     out.push_str("}\n");
     out.push_str("```\n\n");
-    out.push_str("Больше примеров: `examples/stream_commands.ax`, `examples/protocol_data.ax`, `examples/bank_events.ax`, `examples/network_client.ax`, `examples/modules/main.ax`.\n\n");
+    out.push_str("Больше примеров: `examples/stream_commands.ax`, `examples/protocol_data.ax`, `examples/bank_events.ax`, `examples/network_client.ax`, `examples/stage6c_concurrency.ax`, `examples/modules/main.ax`.\n\n");
     out
 }
 

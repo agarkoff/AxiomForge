@@ -110,6 +110,8 @@ fn kind_compatible(actual: &Ty, expected: &Ty) -> bool {
         (Ty::List(a), Ty::List(b)) => kind_compatible(a, b),
         (Ty::Map(ak, av), Ty::Map(bk, bv)) => kind_compatible(ak, bk) && kind_compatible(av, bv),
         (Ty::Set(a), Ty::Set(b)) => kind_compatible(a, b),
+        (Ty::Task(a), Ty::Task(b)) => kind_compatible(a, b),
+        (Ty::Channel(a), Ty::Channel(b)) => kind_compatible(a, b),
         _ => false,
     }
 }
@@ -135,6 +137,8 @@ fn join_types(a: &Ty, b: &Ty) -> Option<Ty> {
             Box::new(join_types(av, bv)?),
         )),
         (Ty::Set(a), Ty::Set(b)) => join_types(a, b).map(|t| Ty::Set(Box::new(t))),
+        (Ty::Task(a), Ty::Task(b)) => join_types(a, b).map(|t| Ty::Task(Box::new(t))),
+        (Ty::Channel(a), Ty::Channel(b)) => join_types(a, b).map(|t| Ty::Channel(Box::new(t))),
         _ => None,
     }
 }
@@ -191,6 +195,7 @@ fn value_equality_supported(ty: &Ty, ctx: &TypeCtx) -> bool {
             value_equality_supported(key, ctx) && value_equality_supported(value, ctx)
         }
         Ty::Set(inner) => value_equality_supported(inner, ctx),
+        Ty::Task(_) | Ty::Channel(_) => false,
     }
 }
 
@@ -1430,6 +1435,184 @@ fn collect_array_names(x: &E, env: &Map<String, Ty>, out: &mut BTreeSet<String>)
     }
 }
 
+
+fn async_builtin_kind(name: &str) -> Option<&'static str> {
+    match name {
+        "channel_new"
+        | "channel_send"
+        | "channel_recv"
+        | "channel_try_recv"
+        | "channel_close"
+        | "channel_is_closed"
+        | "select_recv"
+        | "await"
+        | "await_timeout"
+        | "cancel"
+        | "task_cancelled" => Some(match name {
+            "channel_new" => "channel_new",
+            "channel_send" => "channel_send",
+            "channel_recv" => "channel_recv",
+            "channel_try_recv" => "channel_try_recv",
+            "channel_close" => "channel_close",
+            "channel_is_closed" => "channel_is_closed",
+            "select_recv" => "select_recv",
+            "await" => "await",
+            "await_timeout" => "await_timeout",
+            "cancel" => "cancel",
+            _ => "task_cancelled",
+        }),
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_async_call(
+    kind: &str,
+    args: &[E],
+    mode: &CallMode,
+    vars: &mut Map<String, (Ty, bool)>,
+    env: &Map<String, Ty>,
+    ctx: &TypeCtx,
+    used_arrays: &mut BTreeSet<String>,
+    used_effects: &mut BTreeSet<String>,
+) -> R<()> {
+    used_effects.insert("async".to_string());
+    for arg in args {
+        collect_array_names(arg, env, used_arrays);
+    }
+    let arity = match kind {
+        "channel_new" | "task_cancelled" => 0,
+        "channel_send" | "select_recv" | "await_timeout" => 2,
+        _ => 1,
+    };
+    if args.len() != arity {
+        return Err(format!("wrong arity in call to {kind}").into());
+    }
+    let check = |i: usize, expected: Option<&Ty>| -> R<Ty> {
+        check_expr(&args[i], env, ctx, &Map::new(), false, false, expected)
+    };
+    let mode_out_ty = match mode {
+        CallMode::Discard => None,
+        CallMode::Bind { ty, .. } => Some(ty.clone()),
+        CallMode::Assign { name } => Some(
+            vars.get(name)
+                .ok_or_else(|| format!("unknown variable {name}"))?
+                .0
+                .clone(),
+        ),
+    };
+    let out_ty: Option<Ty> = match kind {
+        "channel_new" => {
+            let Some(ty) = mode_out_ty else {
+                return Err("call to channel_new returns a value; bind it".into());
+            };
+            if !matches!(ty, Ty::Channel(_)) {
+                return Err("channel_new requires Channel<T> type context".into());
+            }
+            Some(ty)
+        }
+        "channel_send" => {
+            let ch = check(0, None)?;
+            let Ty::Channel(inner) = ch else {
+                return Err("channel_send expects a Channel<T> handle".into());
+            };
+            let value = check(1, Some(&inner))?;
+            if !kind_compatible(&value, &inner) {
+                return Err("channel_send value type mismatch".into());
+            }
+            None
+        }
+        "channel_recv" | "channel_try_recv" => {
+            let ch = check(0, None)?;
+            let Ty::Channel(inner) = ch else {
+                return Err(format!("{kind} expects a Channel<T> handle").into());
+            };
+            Some(Ty::Option(inner))
+        }
+        "channel_close" => {
+            let ch = check(0, None)?;
+            if !matches!(ch, Ty::Channel(_)) {
+                return Err("channel_close expects a Channel<T> handle".into());
+            }
+            None
+        }
+        "channel_is_closed" => {
+            let ch = check(0, None)?;
+            if !matches!(ch, Ty::Channel(_)) {
+                return Err("channel_is_closed expects a Channel<T> handle".into());
+            }
+            Some(Ty::Bool)
+        }
+        "select_recv" => {
+            let list = check(0, None)?;
+            let Ty::List(item) = list else {
+                return Err("select_recv expects List<Channel<T>>".into());
+            };
+            let Ty::Channel(inner) = *item else {
+                return Err("select_recv expects List<Channel<T>>".into());
+            };
+            let timeout = check(1, Some(&int_ty()))?;
+            if !kind_compatible(&timeout, &int_ty()) {
+                return Err("select_recv timeout_ms must be Integer".into());
+            }
+            Some(Ty::Option(inner))
+        }
+        "await" | "await_timeout" => {
+            let task = check(0, None)?;
+            let Ty::Task(inner) = task else {
+                return Err(format!("{kind} expects a Task<T> handle").into());
+            };
+            if kind == "await_timeout" {
+                let timeout = check(1, Some(&int_ty()))?;
+                if !kind_compatible(&timeout, &int_ty()) {
+                    return Err("await_timeout timeout_ms must be Integer".into());
+                }
+            }
+            Some(Ty::Option(inner))
+        }
+        "cancel" => {
+            let task = check(0, None)?;
+            if !matches!(task, Ty::Task(_)) {
+                return Err("cancel expects a Task<T> handle".into());
+            }
+            None
+        }
+        "task_cancelled" => Some(Ty::Bool),
+        _ => return Err(format!("unknown async builtin {kind}").into()),
+    };
+    match mode {
+        CallMode::Discard => {
+            if out_ty.is_some() {
+                return Err(format!("call to {kind} returns a value; bind it").into());
+            }
+        }
+        CallMode::Bind { name, ty, mutable } => {
+            let out = out_ty.ok_or_else(|| format!("procedure {kind} has no result"))?;
+            if !kind_compatible(&out, ty) || !kind_compatible(ty, &out) || ty.array() {
+                return Err(format!("type mismatch binding result of {kind}").into());
+            }
+            if vars.contains_key(name) {
+                return Err(format!("duplicate local {name}").into());
+            }
+            vars.insert(name.clone(), (ty.clone(), *mutable));
+        }
+        CallMode::Assign { name } => {
+            let out = out_ty.ok_or_else(|| format!("procedure {kind} has no result"))?;
+            let (target_ty, mutable) = vars
+                .get(name)
+                .cloned()
+                .ok_or_else(|| format!("unknown variable {name}"))?;
+            if !mutable {
+                return Err(format!("cannot assign to immutable {name}").into());
+            }
+            if !kind_compatible(&out, &target_ty) || !kind_compatible(&target_ty, &out) {
+                return Err(format!("type mismatch assigning result of {kind}").into());
+            }
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn check_stmts(
     stmts: &[Stmt],
@@ -1695,6 +1878,20 @@ fn check_stmts(
                 }
             }
             Stmt::Call { proc, args, mode } => {
+                if let Some(kind) = async_builtin_kind(proc) {
+                    let env = env_of(vars);
+                    check_async_call(
+                        kind,
+                        args,
+                        mode,
+                        vars,
+                        &env,
+                        ctx,
+                        used_arrays,
+                        used_effects,
+                    )?;
+                    continue;
+                }
                 if let Some((arg_types, out_ty, effect)) = registry::builtin_proc(proc) {
                     let env = env_of(vars);
                     if args.len() != arg_types.len() {
@@ -1834,6 +2031,74 @@ fn check_stmts(
                             return Err(format!("type mismatch assigning result of {proc}").into());
                         }
                     }
+                }
+            }
+            Stmt::Spawn {
+                name,
+                ty,
+                mutable,
+                proc: callee_name,
+                args,
+            } => {
+                if async_builtin_kind(callee_name).is_some() {
+                    return Err(format!("{callee_name} cannot be a spawn target").into());
+                }
+                let callee = procs
+                    .get(callee_name)
+                    .ok_or_else(|| format!("unknown procedure {callee_name} for spawn"))?;
+                if callee.external {
+                    return Err("extern procedure cannot be spawned".into());
+                }
+                if !callee.reads.is_empty() || !callee.modifies.is_empty() {
+                    return Err(format!(
+                        "spawn target {callee_name} must not declare reads or modifies (tasks share no mutable state)"
+                    )
+                    .into());
+                }
+                if args.len() != callee.args.len() {
+                    return Err(format!("wrong arity in spawn of {callee_name}").into());
+                }
+                used_effects.insert("async".to_string());
+                used_effects.extend(callee.effects.iter().cloned());
+                let env = env_of(vars);
+                for ((formal, pty), arg) in callee.args.iter().zip(args) {
+                    if matches!(pty, Ty::Array(_) | Ty::Slice(_)) {
+                        return Err(format!(
+                            "spawn target {callee_name} parameter {formal} cannot be an array or slice"
+                        )
+                        .into());
+                    }
+                    let actual = check_expr(arg, &env, ctx, &Map::new(), false, false, Some(pty))?;
+                    if !kind_compatible(&actual, pty) || actual.array() {
+                        return Err(format!("type error in spawn argument {formal}").into());
+                    }
+                    collect_array_names(arg, &env, used_arrays);
+                }
+                match (&callee.out, name, ty) {
+                    (Some(out_ty), Some(var), Some(var_ty)) => {
+                        let expected = Ty::Task(Box::new(out_ty.clone()));
+                        if !kind_compatible(var_ty, &expected) || !kind_compatible(&expected, var_ty)
+                        {
+                            return Err(format!(
+                                "spawn binding type must be Task<{}>",
+                                registry::format_ty(out_ty)
+                            )
+                            .into());
+                        }
+                        if vars.contains_key(var) {
+                            return Err(format!("duplicate local {var}").into());
+                        }
+                        vars.insert(var.clone(), (var_ty.clone(), *mutable));
+                    }
+                    (None, Some(_), _) => {
+                        return Err(format!(
+                            "spawn target {callee_name} has no result; omit the Task binding"
+                        )
+                        .into());
+                    }
+                    (None, None, None) => {}
+                    (Some(_), None, None) => {}
+                    _ => return Err("malformed spawn binding".into()),
                 }
             }
         }
@@ -2199,6 +2464,8 @@ fn typecheck_module_collect(
                 | Ty::List(_)
                 | Ty::Map(..)
                 | Ty::Set(_)
+                | Ty::Task(_)
+                | Ty::Channel(_)
         )
     }
     for f in &module.funs {
@@ -2684,6 +2951,7 @@ fn service_ty_supported(
                 && service_ty_supported(value, records, enums, seen)
         }
         Ty::Set(inner) => service_ty_supported(inner, records, enums, seen),
+        Ty::Task(_) | Ty::Channel(_) => false,
     }
 }
 
@@ -2871,6 +3139,8 @@ fn ty_key(ty: &Ty) -> String {
         Ty::List(inner) => format!("l_{}", ty_key(inner)),
         Ty::Map(key, value) => format!("m_{}_{}", ty_key(key), ty_key(value)),
         Ty::Set(inner) => format!("st_{}", ty_key(inner)),
+        Ty::Task(inner) => format!("t_{}", ty_key(inner)),
+        Ty::Channel(inner) => format!("c_{}", ty_key(inner)),
     }
 }
 
@@ -2935,6 +3205,7 @@ fn sort_of(ty: &Ty) -> R<String> {
         Ty::List(inner) => Ok(list_sort(inner)),
         Ty::Map(key, value) => Ok(map_sort(key, value)),
         Ty::Set(elem) => Ok(set_sort(elem)),
+        Ty::Task(_) | Ty::Channel(_) => Ok("Int".into()),
     }
 }
 
@@ -3101,7 +3372,7 @@ fn mark_cmp_needed(
     enums: &Map<String, EnumDecl>,
     needed: &mut BTreeSet<String>,
 ) -> R<()> {
-    if matches!(ty, Ty::Bool | Ty::Int(..) | Ty::Text) {
+    if matches!(ty, Ty::Bool | Ty::Int(..) | Ty::Text | Ty::Task(_) | Ty::Channel(_)) {
         return Ok(());
     }
     if !needed.insert(ty_key(ty)) {
@@ -3133,6 +3404,7 @@ fn mark_cmp_needed(
         }
         Ty::List(elem) => mark_cmp_needed(elem, records, enums, needed)?,
         Ty::Map(_, _) | Ty::Set(_) | Ty::Array(_) | Ty::Slice(_) | Ty::Bytes => {}
+        Ty::Task(_) | Ty::Channel(_) => {}
         Ty::Bool | Ty::Int(..) | Ty::Text => {}
     }
     Ok(())
@@ -3517,6 +3789,7 @@ impl Vc<'_> {
                 Ok(out)
             }
             Ty::List(_) | Ty::Map(..) | Ty::Set(_) => Ok("true".into()),
+            Ty::List(_) | Ty::Map(..) | Ty::Task(_) | Ty::Channel(_) => Ok("true".into()),
             Ty::Record(name) => {
                 let decl = self
                     .records
@@ -5415,7 +5688,9 @@ fn make_initial_state(vc: &mut Vc, args: &[(String, Ty)]) -> R<(State, Vec<Strin
             | Ty::Result(..)
             | Ty::List(_)
             | Ty::Map(..)
-            | Ty::Set(_) => {
+            | Ty::Set(_)
+            | Ty::Task(_)
+            | Ty::Channel(_) => {
                 let sort = sort_of(ty)?;
                 let sym = vc.smt.fresh_const(&format!("s_{name}"), &sort);
                 if matches!(ty, Ty::Bool | Ty::Int(..)) {
@@ -5612,6 +5887,269 @@ fn network_result_model(
         assumptions.push(dom);
     }
     Ok((term, assumptions))
+}
+
+fn exec_async_builtin_call(
+    vc: &mut Vc,
+    base: &[String],
+    path: &Path,
+    name: &str,
+    args: &[E],
+    mode: &CallMode,
+) -> R<Path> {
+    let ctx = add_ctx(base, &path.assume);
+    let mut types: Vec<Ty> = Vec::new();
+    let mut expected: Vec<Ty> = Vec::new();
+    match name {
+        "channel_new" | "task_cancelled" => {}
+        "channel_send" => {
+            let t0 = vc.infer_ty(&args[0], &path.state, &Map::new(), None)?;
+            let Ty::Channel(inner) = t0.clone() else {
+                return Err("channel_send expects a Channel<T> handle".into());
+            };
+            expected.push(t0);
+            expected.push(inner.as_ref().clone());
+        }
+        "channel_recv" | "channel_try_recv" | "channel_close" | "channel_is_closed" => {
+            let t0 = vc.infer_ty(&args[0], &path.state, &Map::new(), None)?;
+            if !matches!(t0, Ty::Channel(_)) {
+                return Err(format!("{name} expects a Channel<T> handle").into());
+            }
+            expected.push(t0);
+        }
+        "select_recv" => {
+            let t0 = vc.infer_ty(&args[0], &path.state, &Map::new(), None)?;
+            if !matches!(t0, Ty::List(ref inner) if matches!(**inner, Ty::Channel(_))) {
+                return Err("select_recv expects List<Channel<T>>".into());
+            }
+            expected.push(t0);
+            expected.push(int_ty());
+        }
+        "await" | "await_timeout" => {
+            let t0 = vc.infer_ty(&args[0], &path.state, &Map::new(), None)?;
+            if !matches!(t0, Ty::Task(_)) {
+                return Err(format!("{name} expects a Task<T> handle").into());
+            }
+            expected.push(t0);
+            if name == "await_timeout" {
+                expected.push(int_ty());
+            }
+        }
+        "cancel" => {
+            let t0 = vc.infer_ty(&args[0], &path.state, &Map::new(), None)?;
+            if !matches!(t0, Ty::Task(_)) {
+                return Err("cancel expects a Task<T> handle".into());
+            }
+            expected.push(t0);
+        }
+        _ => return Err(format!("unknown async builtin {name}").into()),
+    }
+    let mut arg_terms = Vec::new();
+    let mut arg_assumes = Vec::new();
+    for (i, arg) in args.iter().enumerate() {
+        let ty = expected[i].clone();
+        let (term, def) = encode_expected(vc, arg, &path.state, None, Some(&ty))?;
+        let ctx_now = add_ctx(&ctx, &arg_assumes);
+        check_defined(vc, &ctx_now, def.clone(), "async argument definedness");
+        let ctx2 = add_ctx(&ctx_now, std::slice::from_ref(&def));
+        check_domain(vc, &ctx2, &ty, &term, "async argument domain")?;
+        let dom = vc.domain(&ty, &term)?;
+        arg_assumes.push(def);
+        if dom != "true" {
+            arg_assumes.push(dom);
+        }
+        arg_terms.push(term);
+        types.push(ty);
+    }
+    if matches!(name, "select_recv" | "await_timeout") {
+        let pre_ctx = add_ctx(&ctx, &arg_assumes);
+        vc.flush_proofs(&pre_ctx);
+        check_goal(
+            vc,
+            &pre_ctx,
+            format!("(>= {} -1)", arg_terms[1]),
+            "precondition of async timeout: timeout_ms >= -1",
+        );
+    }
+    let mode_ty = match mode {
+        CallMode::Discard => None,
+        CallMode::Bind { ty, .. } => Some(ty.clone()),
+        CallMode::Assign { name } => Some(
+            path.state
+                .vars
+                .get(name)
+                .ok_or_else(|| format!("unknown variable {name}"))?
+                .ty
+                .clone(),
+        ),
+    };
+    let out_ty: Option<Ty> = match name {
+        "channel_new" => match mode_ty {
+            Some(t @ Ty::Channel(_)) => Some(t),
+            _ => return Err("channel_new requires Channel<T> type context".into()),
+        },
+        "channel_recv" | "channel_try_recv" => match &types[0] {
+            Ty::Channel(inner) => Some(Ty::Option(inner.clone())),
+            _ => return Err("channel_recv expects a Channel<T> handle".into()),
+        },
+        "channel_is_closed" | "task_cancelled" => Some(Ty::Bool),
+        "select_recv" => match &types[0] {
+            Ty::List(item) => match &**item {
+                Ty::Channel(inner) => Some(Ty::Option(inner.clone())),
+                _ => return Err("select_recv expects List<Channel<T>>".into()),
+            },
+            _ => return Err("select_recv expects List<Channel<T>>".into()),
+        },
+        "await" | "await_timeout" => match &types[0] {
+            Ty::Task(inner) => Some(Ty::Option(inner.clone())),
+            _ => return Err("await expects a Task<T> handle".into()),
+        },
+        _ => None,
+    };
+    let mut result_state = path.state.clone();
+    match (mode, out_ty) {
+        (CallMode::Discard, None) => {}
+        (CallMode::Discard, Some(_)) => {
+            return Err(format!("call to {name} returns a value; bind it").into());
+        }
+        (CallMode::Bind { name: var, ty, .. }, Some(src_ty)) => {
+            if !kind_compatible(&src_ty, ty) || !kind_compatible(ty, &src_ty) {
+                return Err(format!("type mismatch binding result of {name}").into());
+            }
+            let sort = sort_of(ty)?;
+            let fresh = vc.smt.fresh_const("io_res", &sort);
+            let dom = vc.domain(ty, &fresh)?;
+            let mut assume = path.assume.clone();
+            if dom != "true" {
+                assume.push(dom);
+            }
+            if name == "channel_new" {
+                assume.push(format!("(> {fresh} 0)"));
+            }
+            result_state.vars.insert(
+                var.clone(),
+                SVal {
+                    term: fresh,
+                    ty: ty.clone(),
+                },
+            );
+            return Ok(Path {
+                state: result_state,
+                assume,
+                control: Control::Normal,
+            });
+        }
+        (CallMode::Assign { name: var }, Some(src_ty)) => {
+            let target = result_state
+                .vars
+                .get(var)
+                .cloned()
+                .ok_or_else(|| format!("unknown variable {var}"))?;
+            if !kind_compatible(&src_ty, &target.ty) || !kind_compatible(&target.ty, &src_ty) {
+                return Err(format!("type mismatch assigning result of {name}").into());
+            }
+            let sort = sort_of(&target.ty)?;
+            let fresh = vc.smt.fresh_const("io_res", &sort);
+            let dom = vc.domain(&target.ty, &fresh)?;
+            let mut assume = path.assume.clone();
+            if dom != "true" {
+                assume.push(dom);
+            }
+            result_state.vars.insert(
+                var.clone(),
+                SVal {
+                    term: fresh,
+                    ty: target.ty,
+                },
+            );
+            return Ok(Path {
+                state: result_state,
+                assume,
+                control: Control::Normal,
+            });
+        }
+        (_, None) => return Err(format!("procedure {name} has no result").into()),
+    }
+    Ok(Path {
+        state: result_state,
+        assume: path.assume.clone(),
+        control: Control::Normal,
+    })
+}
+
+fn exec_spawn_call(
+    vc: &mut Vc,
+    base: &[String],
+    path: &Path,
+    callee: &Proc,
+    args: &[E],
+    target_name: &Option<String>,
+    target_ty: &Option<Ty>,
+) -> R<Path> {
+    let ctx = add_ctx(base, &path.assume);
+    let mut arg_terms = Vec::new();
+    let mut arg_defs = Vec::new();
+    for ((_, pty), arg) in callee.args.iter().zip(args) {
+        if matches!(pty, Ty::Array(_) | Ty::Slice(_)) {
+            return Err("spawn arguments cannot be arrays or slices".into());
+        }
+        let (term, def) = encode_expected(vc, arg, &path.state, None, Some(pty))?;
+        check_defined(vc, &ctx, def.clone(), "spawn argument definedness");
+        arg_terms.push(term);
+        arg_defs.push(def);
+    }
+    let ctx2 = add_ctx(&ctx, &arg_defs);
+    let mut callee_pre = State::default();
+    for (((formal, pty), _), term) in callee.args.iter().zip(args).zip(&arg_terms) {
+        check_domain(vc, &ctx2, pty, term, "spawn argument domain")?;
+        callee_pre.vars.insert(
+            formal.clone(),
+            SVal {
+                term: term.clone(),
+                ty: pty.clone(),
+            },
+        );
+    }
+    vc.flush_proofs(&ctx2);
+    let (pterm, pdef) = encode_to_smt(vc, &callee.p, &callee_pre, None)?;
+    check_defined(vc, &ctx2, pdef.clone(), "spawn callee precondition definedness");
+    check_goal(
+        vc,
+        &add_ctx(&ctx2, &[pdef]),
+        pterm,
+        "spawn callee precondition",
+    );
+    let mut result_state = path.state.clone();
+    let mut assume = path.assume.clone();
+    if let (Some(var), Some(var_ty)) = (target_name, target_ty) {
+        match (&callee.out, var_ty) {
+            (Some(out_ty), Ty::Task(inner)) => {
+                let expected = Ty::Task(Box::new(out_ty.clone()));
+                if !kind_compatible(inner, out_ty) || !kind_compatible(&expected, var_ty) {
+                    return Err("spawn binding type mismatch".into());
+                }
+            }
+            _ => return Err("spawn binding type must be Task<T>".into()),
+        }
+        let sort = sort_of(var_ty)?;
+        let fresh = vc.smt.fresh_const("spawn_task", &sort);
+        assume.push(format!("(> {fresh} 0)"));
+        result_state.vars.insert(
+            var.clone(),
+            SVal {
+                term: fresh,
+                ty: var_ty.clone(),
+            },
+        );
+    } else if let Some(var_ty) = target_ty {
+        let _ = var_ty;
+        return Err("malformed spawn binding".into());
+    }
+    Ok(Path {
+        state: result_state,
+        assume,
+        control: Control::Normal,
+    })
 }
 
 fn exec_builtin_call(
@@ -6413,7 +6951,10 @@ fn exec_stmts(
                     args,
                     mode,
                 } => {
-                    if registry::builtin_proc(callee_name).is_some() {
+                    if async_builtin_kind(callee_name).is_some() {
+                        let out = exec_async_builtin_call(vc, base, &path, callee_name, args, mode)?;
+                        next.push(out);
+                    } else if registry::builtin_proc(callee_name).is_some() {
                         let out = exec_builtin_call(vc, base, &path, callee_name, args, mode)?;
                         next.push(out);
                     } else {
@@ -6425,6 +6966,21 @@ fn exec_stmts(
                         let out = exec_call(vc, proc, base, &path, &callee, args, mode)?;
                         next.push(out);
                     }
+                }
+                Stmt::Spawn {
+                    name,
+                    ty,
+                    proc: callee_name,
+                    args,
+                    ..
+                } => {
+                    let callee = vc
+                        .procs
+                        .get(callee_name)
+                        .cloned()
+                        .ok_or_else(|| format!("unknown procedure {callee_name}"))?;
+                    let out = exec_spawn_call(vc, base, &path, &callee, args, name, ty)?;
+                    next.push(out);
                 }
                 Stmt::Break => {
                     let mut p = path;
@@ -7021,6 +7577,7 @@ fn collect_all_types(
         Ty::Set(inner) => {
             collect_all_types(inner, records, enums, seen, out)?;
         }
+        Ty::Task(_) | Ty::Channel(_) => {}
         Ty::Record(name) => {
             if let Some(rec) = records.get(name) {
                 for (_, fty) in &rec.fields {
@@ -7454,6 +8011,7 @@ fn emit_datatype(
 ) -> R<()> {
     match ty {
         Ty::Bool | Ty::Int(..) | Ty::Text | Ty::Bytes => Ok(()),
+        Ty::Bool | Ty::Int(..) | Ty::Text | Ty::Task(_) | Ty::Channel(_) => Ok(()),
         Ty::Record(name) => {
             let key = format!("R_{name}");
             if !emitted.insert(key) {
@@ -7612,6 +8170,9 @@ fn collect_stmt_all_types(
                 mode: CallMode::Bind { ty, .. },
                 ..
             } => collect_all_types(ty, records, enums, seen, out)?,
+            Stmt::Spawn { ty: Some(ty), .. } => {
+                collect_all_types(ty, records, enums, seen, out)?
+            }
             Stmt::If {
                 then_body,
                 else_body,
@@ -7868,6 +8429,14 @@ fn scan_feature_stmts(stmts: &[Stmt], features: &mut DataFeatures) {
                     scan_feature_expr(arg, features);
                 }
                 if let CallMode::Bind { ty, .. } = mode {
+                    scan_feature_ty(ty, features);
+                }
+            }
+            Stmt::Spawn { ty, args, .. } => {
+                for arg in args {
+                    scan_feature_expr(arg, features);
+                }
+                if let Some(ty) = ty {
                     scan_feature_ty(ty, features);
                 }
             }
