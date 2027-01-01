@@ -403,6 +403,11 @@ fn collect_ax_files(dir: &Path, out: &mut Vec<String>) -> Result<(), ToolError> 
     for entry in entries {
         let path = entry.path();
         if path.is_dir() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name == "target" || name.starts_with('.') || name == "node_modules" {
+                continue;
+            }
             collect_ax_files(&path, out)?;
         } else if path.extension().and_then(|x| x.to_str()) == Some("ax") {
             out.push(path.to_string_lossy().to_string());
