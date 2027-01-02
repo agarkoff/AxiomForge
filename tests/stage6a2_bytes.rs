@@ -658,6 +658,17 @@ proc run_limits()
         Err(_) => "url-too-long"
     });
 
+    let over_limit_chunk: Bytes = text_to_bytes("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n10001\r\na\r\n0\r\n\r\n");
+    call println(match http_parse_request(over_limit_chunk) {
+        Ok(_) => "unexpected",
+        Err(_) => "chunk-too-large"
+    });
+    let max_size_chunk: Bytes = text_to_bytes("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffff\r\na\r\n0\r\n\r\n");
+    call println(match http_parse_request(max_size_chunk) {
+        Ok(_) => "unexpected",
+        Err(_) => "chunk-too-large"
+    });
+
     var chunks: Text := "";
     var j: Integer := 0;
     while j < 1025
@@ -824,6 +835,8 @@ entry proc main()
         "Two",
         "removed",
         "url-too-long",
+        "chunk-too-large",
+        "chunk-too-large",
         "too-many-chunks",
         "too-many-headers",
         "header-value-too-long",
