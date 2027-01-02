@@ -1,7 +1,9 @@
 // Minimal HTTP/1.1 client shared by the native runtime and the test evaluator.
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -145,6 +147,38 @@ fn managed_request_header(name: &str) -> bool {
     )
 }
 
+// Resolver threads can outlive a timed-out lookup (the OS call has no timeout),
+// so cap how many may be in flight at once and share one lookup per host.
+const MAX_DNS_THREADS: usize = 8;
+
+type DnsOutcome = Result<Vec<SocketAddr>, String>;
+
+struct DnsSlot {
+    outcome: Mutex<Option<DnsOutcome>>,
+    ready: Condvar,
+}
+
+struct DnsState {
+    cache: HashMap<(String, u16), Vec<SocketAddr>>,
+    inflight: HashMap<(String, u16), Arc<DnsSlot>>,
+    active_threads: usize,
+}
+
+fn dns_state() -> &'static Mutex<DnsState> {
+    static STATE: OnceLock<Mutex<DnsState>> = OnceLock::new();
+    STATE.get_or_init(|| {
+        Mutex::new(DnsState {
+            cache: HashMap::new(),
+            inflight: HashMap::new(),
+            active_threads: 0,
+        })
+    })
+}
+
+fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 fn resolve_with_deadline(
     host: &str,
     port: u16,
@@ -153,24 +187,87 @@ fn resolve_with_deadline(
     if let Ok(ip) = host.parse::<IpAddr>() {
         return Ok(vec![SocketAddr::new(ip, port)]);
     }
-    let wait = remaining(deadline)?;
-    let (tx, rx) = mpsc::channel();
-    let target = host.to_string();
-    std::thread::Builder::new()
-        .name("axiom-dns".into())
-        .spawn(move || {
-            let resolved = (target.as_str(), port)
-                .to_socket_addrs()
-                .map(|addresses| addresses.collect::<Vec<_>>());
-            let _ = tx.send(resolved);
-        })
-        .map_err(|_| NetError::Unavailable)?;
-    match rx.recv_timeout(wait) {
-        Ok(Ok(addresses)) if !addresses.is_empty() => Ok(addresses),
-        Ok(Ok(_)) | Ok(Err(_)) | Err(RecvTimeoutError::Disconnected) => {
-            Err(NetError::Unavailable)
+    remaining(deadline)?;
+    let key = (host.to_ascii_lowercase(), port);
+    let (slot, is_owner) = {
+        let mut state = lock_unpoisoned(dns_state());
+        if let Some(addresses) = state.cache.get(&key) {
+            return Ok(addresses.clone());
         }
-        Err(RecvTimeoutError::Timeout) => Err(NetError::Timeout),
+        if let Some(slot) = state.inflight.get(&key) {
+            (Arc::clone(slot), false)
+        } else {
+            if state.active_threads >= MAX_DNS_THREADS {
+                return Err(NetError::Unavailable);
+            }
+            let slot = Arc::new(DnsSlot {
+                outcome: Mutex::new(None),
+                ready: Condvar::new(),
+            });
+            state.inflight.insert(key.clone(), Arc::clone(&slot));
+            state.active_threads += 1;
+            (slot, true)
+        }
+    };
+    if is_owner {
+        let target = host.to_string();
+        let thread_key = key.clone();
+        let thread_slot = Arc::clone(&slot);
+        let spawned = std::thread::Builder::new()
+            .name("axiom-dns".into())
+            .spawn(move || {
+                let outcome: DnsOutcome = match (target.as_str(), port).to_socket_addrs() {
+                    Ok(addresses) => {
+                        let addresses = addresses.collect::<Vec<_>>();
+                        if addresses.is_empty() {
+                            Err("host resolved to no addresses".into())
+                        } else {
+                            Ok(addresses)
+                        }
+                    }
+                    Err(error) => Err(error.to_string()),
+                };
+                {
+                    let mut state = lock_unpoisoned(dns_state());
+                    if let Ok(addresses) = &outcome {
+                        state.cache.insert(thread_key.clone(), addresses.clone());
+                    }
+                    state.inflight.remove(&thread_key);
+                    state.active_threads = state.active_threads.saturating_sub(1);
+                }
+                *lock_unpoisoned(&thread_slot.outcome) = Some(outcome);
+                thread_slot.ready.notify_all();
+            });
+        if spawned.is_err() {
+            let mut state = lock_unpoisoned(dns_state());
+            state.inflight.remove(&key);
+            state.active_threads = state.active_threads.saturating_sub(1);
+            *lock_unpoisoned(&slot.outcome) = Some(Err("cannot start resolver thread".into()));
+            slot.ready.notify_all();
+        }
+    }
+    let finish = |outcome: DnsOutcome| match outcome {
+        Ok(addresses) if !addresses.is_empty() => Ok(addresses),
+        _ => Err(NetError::Unavailable),
+    };
+    let mut outcome = lock_unpoisoned(&slot.outcome);
+    loop {
+        if let Some(done) = outcome.clone() {
+            return finish(done);
+        }
+        let wait = remaining(deadline)?;
+        let (guard, timed) = slot
+            .ready
+            .wait_timeout(outcome, wait)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        outcome = guard;
+        if timed.timed_out() {
+            // A result may have arrived while the wait timed out.
+            if let Some(done) = outcome.clone() {
+                return finish(done);
+            }
+            return Err(NetError::Timeout);
+        }
     }
 }
 
@@ -290,16 +387,38 @@ pub fn request(
         .ok_or_else(|| protocol("timeout_ms is too large"))?;
     let (host, port, path) = parse_url(url)?;
     let addresses = resolve_with_deadline(&host, port, deadline)?;
+    // Try every resolved address in parallel (like Happy Eyeballs): on Windows a
+    // refused IPv6 loopback connect can stall for seconds, which would otherwise
+    // consume the whole timeout before the IPv4 attempt starts.
+    let (tx, rx) = mpsc::channel();
+    for address in &addresses {
+        let wait = remaining(deadline)?;
+        let tx = tx.clone();
+        let address = *address;
+        std::thread::Builder::new()
+            .name("axiom-connect".into())
+            .spawn(move || {
+                let _ = tx.send(TcpStream::connect_timeout(&address, wait));
+            })
+            .map_err(|_| NetError::Unavailable)?;
+    }
+    drop(tx);
+    let mut pending = addresses.len();
     let mut last_error = None;
     let mut stream = None;
-    for address in addresses {
+    while pending > 0 {
         let wait = remaining(deadline)?;
-        match TcpStream::connect_timeout(&address, wait) {
-            Ok(connected) => {
+        match rx.recv_timeout(wait) {
+            Ok(Ok(connected)) => {
                 stream = Some(connected);
                 break;
             }
-            Err(error) => last_error = Some(map_io(&error)),
+            Ok(Err(error)) => {
+                last_error = Some(map_io(&error));
+                pending -= 1;
+            }
+            Err(RecvTimeoutError::Timeout) => return Err(NetError::Timeout),
+            Err(RecvTimeoutError::Disconnected) => break,
         }
     }
     let Some(mut stream) = stream else {
@@ -339,13 +458,30 @@ pub fn request(
     let mut raw = Vec::new();
     let mut chunk = [0u8; 4096];
     let mut head: Option<ResponseHead> = None;
+    let mut interim_responses = 0usize;
     loop {
         if let Some(header_end) = find_bytes(&raw, b"\r\n\r\n") {
             if header_end > header_cap {
                 return Err(NetError::LimitExceeded);
             }
             if head.is_none() {
-                head = Some(parse_response_head(&raw[..header_end], limits)?);
+                let parsed = parse_response_head(&raw[..header_end], limits)?;
+                if (100..=199).contains(&parsed.status) {
+                    // Interim responses (100 Continue, 103 Early Hints, ...) are
+                    // dropped and the final response is read next.
+                    if parsed.status == 101 {
+                        return Err(protocol(
+                            "101 Switching Protocols is not supported",
+                        ));
+                    }
+                    interim_responses += 1;
+                    if interim_responses > 16 {
+                        return Err(protocol("too many interim responses"));
+                    }
+                    raw.drain(..header_end + 4);
+                    continue;
+                }
+                head = Some(parsed);
             }
             let body_start = header_end + 4;
             if let Some(expected) = head.as_ref().and_then(|head| head.content_length) {
@@ -375,10 +511,7 @@ pub fn request(
     if header_end > header_cap {
         return Err(NetError::LimitExceeded);
     }
-    let head = match head {
-        Some(head) => head,
-        None => parse_response_head(&raw[..header_end], limits)?,
-    };
+    let head = head.ok_or(NetError::Unavailable)?;
     let body_start = header_end + 4;
     let body_bytes = match head.content_length {
         Some(expected) => {

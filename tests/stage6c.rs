@@ -588,6 +588,16 @@ fn native_network_runtime_covers_request_timeout_retry_idempotency_and_limits() 
     assert!(raw.ends_with("\r\n\r\npayload"), "{raw}");
     drop(server);
 
+    // Hostname URLs go through the cached, deadline-bounded DNS resolver.
+    let server = Server::start(vec![Action::Respond(200, "named".into())]);
+    let named_url = server.url.replace("127.0.0.1", "localhost");
+    assert_eq!(
+        run_exe(&exe, &["request", &format!("{named_url}/named")], &[]),
+        "ok:200|named"
+    );
+    assert_eq!(server.connections(), 1);
+    drop(server);
+
     // Time limit: delayed response is reported as a typed Timeout.
     let server = Server::start(vec![Action::DelayRespond(250, 200, "late".into())]);
     let result = run_exe(&exe, &["request", &format!("{}/slow", server.url)], &[]);
@@ -622,6 +632,33 @@ fn native_network_runtime_covers_request_timeout_retry_idempotency_and_limits() 
     )]);
     let result = run_exe(&exe, &["request", &format!("{}/chunked", server.url)], &[]);
     assert!(result.contains("chunked"), "{result}");
+    assert!(result.starts_with("err:protocol:"), "{result}");
+    drop(server);
+
+    // Interim 1xx responses are skipped and the final response is returned.
+    let server = Server::start(vec![Action::Raw(
+        b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+            .to_vec(),
+    )]);
+    assert_eq!(
+        run_exe(&exe, &["request", &format!("{}/interim", server.url)], &[]),
+        "ok:200|ok"
+    );
+    drop(server);
+    let server = Server::start(vec![Action::Raw(
+        b"HTTP/1.1 103 Early Hints\r\nLink: </x>\r\n\r\nHTTP/1.1 201 Created\r\nContent-Length: 4\r\n\r\ndone"
+            .to_vec(),
+    )]);
+    assert_eq!(
+        run_exe(&exe, &["request", &format!("{}/hints", server.url)], &[]),
+        "ok:201|done"
+    );
+    drop(server);
+    // 101 Switching Protocols cannot be handled by this client.
+    let server = Server::start(vec![Action::Raw(
+        b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n".to_vec(),
+    )]);
+    let result = run_exe(&exe, &["request", &format!("{}/upgrade", server.url)], &[]);
     assert!(result.starts_with("err:protocol:"), "{result}");
     drop(server);
 
