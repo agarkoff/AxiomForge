@@ -680,6 +680,9 @@ fn decode_chunked(body: &[u8]) -> Result<Vec<u8>, String> {
         }
         let size =
             usize::from_str_radix(size_text, 16).map_err(|_| "invalid chunk size".to_string())?;
+        if size > MAX_HTTP_WIRE_BYTES {
+            return Err(format!("chunked body exceeds {MAX_HTTP_WIRE_BYTES} bytes"));
+        }
         pos += line_end + 2;
         if size == 0 {
             if body[pos..].starts_with(b"\r\n") {
