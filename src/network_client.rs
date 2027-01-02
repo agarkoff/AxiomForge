@@ -1,6 +1,7 @@
 // Minimal HTTP/1.1 client shared by the native runtime and the test evaluator.
 use std::io::{Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -68,6 +69,9 @@ fn map_io(error: &std::io::Error) -> NetError {
 }
 
 fn parse_url(url: &str) -> Result<(String, u16, String), NetError> {
+    if url.bytes().any(|byte| byte <= 0x20 || byte == 0x7f) {
+        return Err(protocol("URL contains whitespace or control characters"));
+    }
     let rest = url
         .strip_prefix("http://")
         .ok_or_else(|| protocol("unsupported URL scheme (expected http://)"))?;
@@ -107,9 +111,6 @@ fn parse_url(url: &str) -> Result<(String, u16, String), NetError> {
     if host.is_empty() {
         return Err(protocol("URL host is empty"));
     }
-    if host.contains(['\r', '\n']) || path.contains(['\r', '\n']) {
-        return Err(protocol("URL contains a control character"));
-    }
     Ok((host, port, if path.is_empty() { "/".into() } else { path }))
 }
 
@@ -117,29 +118,144 @@ fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
-fn header_content_length(header_bytes: &[u8]) -> Result<Option<usize>, NetError> {
-    let text = std::str::from_utf8(header_bytes).map_err(|_| protocol("response headers are not UTF-8"))?;
+fn is_token(byte: u8) -> bool {
+    matches!(
+        byte,
+        b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_'
+            | b'`' | b'|' | b'~' | b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z'
+    )
+}
+
+fn valid_token(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(is_token)
+}
+
+fn valid_header_value(text: &str) -> bool {
+    text.bytes()
+        .all(|byte| byte == b'\t' || (byte >= 0x20 && byte != 0x7f))
+}
+
+// Headers that the client emits itself from the URL, method and body. A caller
+// supplied value would duplicate (or override) the framing of the request, so
+// it is rejected instead of producing an ambiguous message on the wire.
+fn managed_request_header(name: &str) -> bool {
+    matches!(
+        name,
+        "host" | "content-length" | "connection" | "transfer-encoding" | "trailer" | "upgrade"
+    )
+}
+
+fn resolve_with_deadline(
+    host: &str,
+    port: u16,
+    deadline: Instant,
+) -> Result<Vec<SocketAddr>, NetError> {
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return Ok(vec![SocketAddr::new(ip, port)]);
+    }
+    let wait = remaining(deadline)?;
+    let (tx, rx) = mpsc::channel();
+    let target = host.to_string();
+    std::thread::Builder::new()
+        .name("axiom-dns".into())
+        .spawn(move || {
+            let resolved = (target.as_str(), port)
+                .to_socket_addrs()
+                .map(|addresses| addresses.collect::<Vec<_>>());
+            let _ = tx.send(resolved);
+        })
+        .map_err(|_| NetError::Unavailable)?;
+    match rx.recv_timeout(wait) {
+        Ok(Ok(addresses)) if !addresses.is_empty() => Ok(addresses),
+        Ok(Ok(_)) | Ok(Err(_)) | Err(RecvTimeoutError::Disconnected) => {
+            Err(NetError::Unavailable)
+        }
+        Err(RecvTimeoutError::Timeout) => Err(NetError::Timeout),
+    }
+}
+
+struct ResponseHead {
+    status: i64,
+    headers: Vec<(String, String)>,
+    content_length: Option<usize>,
+}
+
+fn parse_response_head(header_bytes: &[u8], limits: &NetLimits) -> Result<ResponseHead, NetError> {
+    let text = std::str::from_utf8(header_bytes)
+        .map_err(|_| protocol("response headers are not UTF-8"))?;
     let mut lines = text.split("\r\n");
-    let _status = lines
+    let status_line = lines
         .next()
         .ok_or_else(|| protocol("empty response status line"))?;
-    let mut length = None;
+    let mut parts = status_line.split_whitespace();
+    let version = parts
+        .next()
+        .ok_or_else(|| protocol("malformed response status line"))?;
+    if version != "HTTP/1.0" && version != "HTTP/1.1" {
+        return Err(protocol("malformed response status line"));
+    }
+    let status = parts
+        .next()
+        .ok_or_else(|| protocol("missing response status"))?
+        .parse::<i64>()
+        .map_err(|_| protocol("invalid response status"))?;
+    if !(100..=599).contains(&status) {
+        return Err(protocol("response status out of range"));
+    }
+    let mut headers = Vec::new();
+    let mut content_length: Option<usize> = None;
     for line in lines {
         if line.is_empty() {
             continue;
         }
+        if line.starts_with(' ') || line.starts_with('\t') {
+            return Err(protocol("folded response headers are not supported"));
+        }
         let (name, value) = line
             .split_once(':')
             .ok_or_else(|| protocol("malformed response header"))?;
-        if name.trim().eq_ignore_ascii_case("content-length") {
+        let name = name.trim();
+        if !valid_token(name) {
+            return Err(protocol("invalid response header name"));
+        }
+        let value = value.trim();
+        if !valid_header_value(value) {
+            return Err(protocol("invalid response header value"));
+        }
+        if headers.len() >= limits.max_headers {
+            return Err(NetError::LimitExceeded);
+        }
+        let lower = name.to_ascii_lowercase();
+        if lower == "transfer-encoding" {
+            return Err(protocol(
+                "response Transfer-Encoding is not supported (chunked responses are rejected)",
+            ));
+        }
+        if lower == "content-length" {
+            if content_length.is_some() {
+                return Err(protocol("duplicate Content-Length header"));
+            }
+            if value.is_empty()
+                || value.len() > 18
+                || !value.bytes().all(|byte| byte.is_ascii_digit())
+            {
+                return Err(protocol("invalid Content-Length header"));
+            }
             let parsed = value
-                .trim()
                 .parse::<usize>()
                 .map_err(|_| protocol("invalid Content-Length header"))?;
-            length = Some(parsed);
+            if parsed > limits.max_response_bytes {
+                return Err(NetError::LimitExceeded);
+            }
+            content_length = Some(parsed);
         }
+        headers.push((name.to_string(), value.to_string()));
     }
-    Ok(length)
+    Ok(ResponseHead {
+        status,
+        headers,
+        content_length,
+    })
 }
 
 pub fn request(
@@ -150,12 +266,20 @@ pub fn request(
     timeout_ms: u64,
     limits: &NetLimits,
 ) -> Result<NetResponse, NetError> {
-    if method.is_empty() || method.contains(['\r', '\n', ' ']) {
+    if !valid_token(method) {
         return Err(protocol("invalid request method"));
     }
     for (name, value) in headers {
-        if name.is_empty() || name.contains(['\r', '\n', ':']) || value.contains(['\r', '\n']) {
-            return Err(protocol("invalid request header"));
+        if !valid_token(name) {
+            return Err(protocol("invalid request header name"));
+        }
+        if managed_request_header(&name.to_ascii_lowercase()) {
+            return Err(protocol(format!(
+                "request header {name} is managed by the HTTP client"
+            )));
+        }
+        if !valid_header_value(value) {
+            return Err(protocol("invalid request header value"));
         }
     }
     if timeout_ms == 0 {
@@ -165,9 +289,7 @@ pub fn request(
         .checked_add(Duration::from_millis(timeout_ms))
         .ok_or_else(|| protocol("timeout_ms is too large"))?;
     let (host, port, path) = parse_url(url)?;
-    let addresses = (host.as_str(), port)
-        .to_socket_addrs()
-        .map_err(|_| NetError::Unavailable)?;
+    let addresses = resolve_with_deadline(&host, port, deadline)?;
     let mut last_error = None;
     let mut stream = None;
     for address in addresses {
@@ -216,18 +338,17 @@ pub fn request(
         .saturating_add(4);
     let mut raw = Vec::new();
     let mut chunk = [0u8; 4096];
+    let mut head: Option<ResponseHead> = None;
     loop {
         if let Some(header_end) = find_bytes(&raw, b"\r\n\r\n") {
             if header_end > header_cap {
                 return Err(NetError::LimitExceeded);
             }
-            let header_bytes = &raw[..header_end];
-            let content_length = header_content_length(header_bytes)?;
+            if head.is_none() {
+                head = Some(parse_response_head(&raw[..header_end], limits)?);
+            }
             let body_start = header_end + 4;
-            if let Some(expected) = content_length {
-                if expected > limits.max_response_bytes {
-                    return Err(NetError::LimitExceeded);
-                }
+            if let Some(expected) = head.as_ref().and_then(|head| head.content_length) {
                 if raw.len() >= body_start + expected {
                     break;
                 }
@@ -254,56 +375,29 @@ pub fn request(
     if header_end > header_cap {
         return Err(NetError::LimitExceeded);
     }
-    let content_length = header_content_length(&raw[..header_end])?;
-    let header_text = std::str::from_utf8(&raw[..header_end])
-        .map_err(|_| protocol("response headers are not UTF-8"))?;
-    let mut lines = header_text.split("\r\n");
-    let status_line = lines
-        .next()
-        .ok_or_else(|| protocol("empty response status line"))?;
-    let mut parts = status_line.split_whitespace();
-    let version = parts
-        .next()
-        .ok_or_else(|| protocol("malformed response status line"))?;
-    if !version.starts_with("HTTP/") {
-        return Err(protocol("malformed response status line"));
-    }
-    let status = parts
-        .next()
-        .ok_or_else(|| protocol("missing response status"))?
-        .parse::<i64>()
-        .map_err(|_| protocol("invalid response status"))?;
-    if !(100..=599).contains(&status) {
-        return Err(protocol("response status out of range"));
-    }
-    let mut parsed_headers = Vec::new();
-    for line in lines {
-        if line.is_empty() {
-            continue;
-        }
-        let (name, value) = line
-            .split_once(':')
-            .ok_or_else(|| protocol("malformed response header"))?;
-        if parsed_headers.len() >= limits.max_headers {
-            return Err(NetError::LimitExceeded);
-        }
-        parsed_headers.push((name.trim().to_string(), value.trim().to_string()));
-    }
+    let head = match head {
+        Some(head) => head,
+        None => parse_response_head(&raw[..header_end], limits)?,
+    };
     let body_start = header_end + 4;
-    let body_bytes = &raw[body_start..];
-    if let Some(expected) = content_length
-        && body_bytes.len() < expected
-    {
-        return Err(NetError::Unavailable);
-    }
+    let body_bytes = match head.content_length {
+        Some(expected) => {
+            let available = &raw[body_start..];
+            if available.len() < expected {
+                return Err(NetError::Unavailable);
+            }
+            &available[..expected]
+        }
+        None => &raw[body_start..],
+    };
     if body_bytes.len() > limits.max_response_bytes {
         return Err(NetError::LimitExceeded);
     }
     let body = String::from_utf8(body_bytes.to_vec())
         .map_err(|_| protocol("response body is not valid UTF-8"))?;
     Ok(NetResponse {
-        status,
-        headers: parsed_headers,
+        status: head.status,
+        headers: head.headers,
         body,
     })
 }

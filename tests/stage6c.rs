@@ -323,6 +323,7 @@ proc bad_replay(req: NetworkRequest) -> Bool
 #[derive(Clone)]
 enum Action {
     Respond(u16, String),
+    Raw(Vec<u8>),
     Close,
     Partial,
     Malformed,
@@ -369,6 +370,10 @@ impl Server {
                                     body.len()
                                 );
                                 let _ = stream.write_all(response.as_bytes());
+                                let _ = stream.flush();
+                            }
+                            Action::Raw(response) => {
+                                let _ = stream.write_all(&response);
                                 let _ = stream.flush();
                             }
                             Action::Close => {}
@@ -510,6 +515,21 @@ entry proc main(mode: Text, url: Text) -> Text
         let second: Result<HttpResponse, NetworkError> = call network_request(other);
         return render(first) + "|" + render(second);
     }
+    if mode == "managed-host" {
+        let bad: NetworkRequest = request { headers: map_put(map_empty(), "Host", "evil") };
+        let res: Result<HttpResponse, NetworkError> = call network_request(bad);
+        return render(res);
+    }
+    if mode == "managed-length" {
+        let bad: NetworkRequest = request { headers: map_put(map_empty(), "Content-Length", "999") };
+        let res: Result<HttpResponse, NetworkError> = call network_request(bad);
+        return render(res);
+    }
+    if mode == "managed-connection" {
+        let bad: NetworkRequest = request { headers: map_put(map_empty(), "Connection", "keep-alive") };
+        let res: Result<HttpResponse, NetworkError> = call network_request(bad);
+        return render(res);
+    }
     return "unknown-mode";
 }
 "#;
@@ -594,6 +614,45 @@ fn native_network_runtime_covers_request_timeout_retry_idempotency_and_limits() 
     assert!(result.starts_with("err:protocol:"), "{result}");
     assert_eq!(server.connections(), 1);
     drop(server);
+
+    // Chunked responses are rejected as a typed protocol error instead of
+    // being returned with the chunk framing as body.
+    let server = Server::start(vec![Action::Raw(
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n0\r\n\r\n".to_vec(),
+    )]);
+    let result = run_exe(&exe, &["request", &format!("{}/chunked", server.url)], &[]);
+    assert!(result.contains("chunked"), "{result}");
+    assert!(result.starts_with("err:protocol:"), "{result}");
+    drop(server);
+
+    // Duplicate Content-Length headers are rejected.
+    let server = Server::start(vec![Action::Raw(
+        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\nok".to_vec(),
+    )]);
+    let result = run_exe(&exe, &["request", &format!("{}/dup", server.url)], &[]);
+    assert!(
+        result.starts_with("err:protocol:") && result.contains("Content-Length"),
+        "{result}"
+    );
+    drop(server);
+    let server = Server::start(vec![Action::Raw(
+        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 5\r\n\r\nhello".to_vec(),
+    )]);
+    let result = run_exe(&exe, &["request", &format!("{}/dup2", server.url)], &[]);
+    assert!(result.starts_with("err:protocol:"), "{result}");
+    drop(server);
+
+    // Caller supplied framing headers are rejected before a socket is opened.
+    for mode in ["managed-host", "managed-length", "managed-connection"] {
+        let server = Server::start(vec![Action::Respond(200, "never".into())]);
+        let result = run_exe(&exe, &[mode, &format!("{}/{mode}", server.url)], &[]);
+        assert!(
+            result.starts_with("err:protocol:") && result.contains("managed by the HTTP client"),
+            "{mode}: {result}"
+        );
+        assert_eq!(server.connections(), 0, "{mode}");
+        drop(server);
+    }
 
     // Retry: an unavailable first attempt is followed by a successful one and
     // the success is cached by idempotency key, so the replay opens no socket.
