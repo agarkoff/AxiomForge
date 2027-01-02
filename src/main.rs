@@ -2518,7 +2518,25 @@ mod worker;
 
 fn main() {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
-    std::process::exit(cli::main(args));
+    // Recursive AST traversal in the debug compiler (typechecking long boolean
+    // chains, code generation, test input generation) exceeds Windows' default
+    // 1 MiB main-thread stack. Run every command on a dedicated stack; this is
+    // the same approach as verify::run for symbolic execution.
+    let handle = std::thread::Builder::new()
+        .name("axiom-main".into())
+        .stack_size(32 * 1024 * 1024)
+        .spawn(move || cli::main(args));
+    let code = match handle {
+        Ok(handle) => match handle.join() {
+            Ok(code) => code,
+            Err(payload) => std::panic::resume_unwind(payload),
+        },
+        Err(error) => {
+            eprintln!("error: cannot start compiler thread: {error}");
+            4
+        }
+    };
+    std::process::exit(code);
 }
 
 #[cfg(test)]
