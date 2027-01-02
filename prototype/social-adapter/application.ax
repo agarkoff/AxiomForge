@@ -1,0 +1,176 @@
+// Parsing and validation of an EPGU application message (application-open-request)
+// in the JSON contract produced by the Compliance emulator.
+// The real AxiomForge service still needs Kafka/PostgreSQL adapters to deliver raw messages;
+// this module checks that the message contract itself is expressible in the language.
+
+record ParsedApplication {
+    client_id: Text,
+    order_id: Text,
+    snils: Text,
+    birth_date: Text,
+    name_ok: Bool,
+    subjects_ok: Bool,
+    product: Integer
+}
+
+fn field(j: Json, key: Text) -> Option<Json>
+    ensure true
+    body match j {
+        Object(m) => map_get(m, key),
+        _ => None
+    }
+
+fn text_field(j: Json, key: Text) -> Option<Text>
+    ensure true
+    body match field(j, key) {
+        Some(v) => match v {
+            Text(t) => Some(t),
+            _ => None
+        },
+        None => None
+    }
+
+fn int_or_text_field(j: Json, key: Text) -> Option<Text>
+    ensure true
+    body match field(j, key) {
+        Some(v) => match v {
+            Text(t) => Some(t),
+            Int(n) => Some(int_to_text(n)),
+            _ => None
+        },
+        None => None
+    }
+
+fn object_field(j: Json, key: Text) -> Option<Json>
+    ensure true
+    body match field(j, key) {
+        Some(v) => match v {
+            Object(_) => Some(v),
+            _ => None
+        },
+        None => None
+    }
+
+fn digit_at(s: Text, i: Integer) -> Bool
+    require 0 <= i and i < length(s)
+    ensure true
+    body text_index_of("0123456789", slice(s, i, i + 1)) >= 0
+
+fn snils_ok(s: Text) -> Bool
+    ensure true
+    body if length(s) != 11 then false
+    else digit_at(s, 0) and digit_at(s, 1) and digit_at(s, 2) and digit_at(s, 3) and digit_at(s, 4) and
+        digit_at(s, 5) and digit_at(s, 6) and digit_at(s, 7) and digit_at(s, 8) and digit_at(s, 9) and digit_at(s, 10)
+
+fn positive_order_id(s: Text) -> Bool
+    ensure true
+    body match parse_int(s) {
+        Ok(n) => n > 0,
+        Err(_) => false
+    }
+
+fn product_of(kind: Text) -> Integer
+    ensure true
+    body if kind == "Вклад" or kind == "DEPOSIT" then 0
+    else if kind == "Счет" or kind == "Счёт" or kind == "ACCOUNT" then 1
+    else -1
+
+fn option_text(v: Option<Text>) -> Text
+    ensure true
+    body match v {
+        Some(t) => t,
+        None => ""
+    }
+
+fn parse_application_open(raw: Text) -> Result<ParsedApplication, Text>
+    ensure true
+    body match json_parse(raw) {
+        Err(e) => Err("invalid JSON: " + e),
+        Ok(root) => parse_root(root)
+    }
+
+fn parse_root(root: Json) -> Result<ParsedApplication, Text>
+    ensure true
+    body match text_field(root, "clientId") {
+        None => Err("clientId is blank"),
+        Some(client_id) =>
+            if client_id == "" then Err("clientId is blank")
+            else parse_order(root, client_id)
+    }
+
+fn parse_order(root: Json, client_id: Text) -> Result<ParsedApplication, Text>
+    ensure true
+    body match int_or_text_field(root, "orderId") {
+        None => Err("orderId is not a positive number"),
+        Some(order_id) =>
+            if not positive_order_id(order_id) then Err("orderId is not a positive number")
+            else parse_subjects(root, client_id, order_id)
+    }
+
+fn parse_subjects(root: Json, client_id: Text, order_id: Text) -> Result<ParsedApplication, Text>
+    ensure true
+    body match field(root, "subjects") {
+        None => Err("subjects is empty"),
+        Some(subjects) => match subjects {
+            Array(items) =>
+                if length(items) == 0 then Err("subjects is empty")
+                else parse_first_subject(root, client_id, order_id, items[0]),
+            _ => Err("subjects is empty")
+        }
+    }
+
+fn parse_first_subject(root: Json, client_id: Text, order_id: Text, first_subject: Json) -> Result<ParsedApplication, Text>
+    ensure true
+    body match first_subject {
+        Object(m) => match map_get(m, "person") {
+            None => Err("person is missing"),
+            Some(person) => parse_person(root, client_id, order_id, person)
+        },
+        _ => Err("subjects is empty")
+    }
+
+fn parse_person(root: Json, client_id: Text, order_id: Text, person: Json) -> Result<ParsedApplication, Text>
+    ensure true
+    body match text_field(person, "lastName") {
+        None => Err("person name is blank"),
+        Some(last_name) => match text_field(person, "firstName") {
+            None => Err("person name is blank"),
+            Some(first_name) =>
+                if last_name == "" or first_name == "" then Err("person name is blank")
+                else parse_product(root, client_id, order_id, person)
+        }
+    }
+
+fn parse_product(root: Json, client_id: Text, order_id: Text, person: Json) -> Result<ParsedApplication, Text>
+    ensure true
+    body match object_field(root, "subservices") {
+        None => Err("agreement kind is missing or unknown"),
+        Some(subservices) => match object_field(subservices, "productType") {
+            None => Err("agreement kind is missing or unknown"),
+            Some(product_type) => match text_field(product_type, "whatKindAgreement") {
+                None => Err("agreement kind is missing or unknown"),
+                Some(kind) =>
+                    if product_of(kind) < 0 then Err("agreement kind is missing or unknown")
+                    else parse_applicant(client_id, order_id, product_of(kind), option_text(text_field(person, "snils")), option_text(text_field(person, "birthdayMsk")))
+            }
+        }
+    }
+
+fn parse_applicant(client_id: Text, order_id: Text, product: Integer, snils: Text, birth: Text) -> Result<ParsedApplication, Text>
+    ensure true
+    body if not snils_ok(snils) then Err("applicant snils is missing or not 11 digits")
+    else if birth == "" then Err("applicant birth date is missing")
+    else Ok(ParsedApplication {
+        client_id: client_id,
+        order_id: order_id,
+        snils: snils,
+        birth_date: birth,
+        name_ok: true,
+        subjects_ok: true,
+        product: product
+    })
+
+// Note: this parser is exercised through SocialAdapterCore's ApplicationJson event in
+// smoke_test.py. `axiom test` on this module hits a stack overflow in the semantic
+// evaluator for this nested Result<Record, Text>/Json call graph (observed on 6a.2/6c);
+// `axiom check` verifies it with a larger budget (about 2 minutes on the dev machine).

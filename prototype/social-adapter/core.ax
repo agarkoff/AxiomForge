@@ -307,6 +307,26 @@ fn accept_ticket(state: Option<AppState>, tech_code: Text, client_id: Text, tick
             else invalid_application(Some(s), "ticket for unknown techCode")
     }
 
+fn status_group_1(st: Integer) -> Bool
+    ensure true
+    body st == 5 or st == 6 or st == 7 or st == 8
+
+fn status_group_2(st: Integer) -> Bool
+    ensure true
+    body st == 9 or st == 10 or st == 11 or st == 12
+
+fn status_group_3(st: Integer) -> Bool
+    ensure true
+    body st == 13 or st == 14 or st == 15 or st == 19
+
+fn status_group_4(st: Integer) -> Bool
+    ensure true
+    body st == 20 or st == 21 or st == 22 or st == 23 or st == 24
+
+fn is_post_agreement_status(st: Integer) -> Bool
+    ensure true
+    body status_group_1(st) or status_group_2(st) or status_group_3(st) or status_group_4(st)
+
 fn accept_agreement(state: Option<AppState>, client_id: Text, contract_key: Text, sign_key: Text, sign_date: Text) -> Transition
     ensure true
     body match state {
@@ -335,7 +355,7 @@ fn accept_agreement(state: Option<AppState>, client_id: Text, contract_key: Text
                 }),
                 effects: list_singleton(Effect::Queue(ET_AGREEMENT, s.client_id, "19"))
             } else if s.status == ST_ACCEPTANCE_RECEIVED then retry_or_fail(Some(s), "agreement arrived before application was marked as sent")
-            else if s.status == ST_AGREEMENT_RECEIVED or s.status == ST_AGREEMENT_SENT or s.status == ST_AGREEMENT_RECEIVED_BY_EPGU or s.status == ST_SIGNED_RECEIVED or s.status == ST_SIGNED_RECEIPT_SENT or s.status == ST_SIGNED_RECEIPT_RECEIVED or s.status == ST_SIGNED_SENT_TO_ZM or s.status == ST_REFUSAL_RECEIVED or s.status == ST_REFUSAL_RECEIPT_SENT or s.status == ST_REFUSAL_RECEIPT_RECEIVED or s.status == ST_REFUSAL_SENT_TO_ZM or s.status == ST_DEPOSIT_OPENED or s.status == ST_SERVICE_PROVIDED_SENT or s.status == ST_SERVICE_PROVIDED_RECEIVED or s.status == ST_ACCOUNT_DETAILS_SENT or s.status == ST_ACCOUNT_DETAILS_RECEIVED or s.status == ST_ACCOUNT_DETAILS_RESPONSE_RECEIVED then keep(Some(s), list_empty())
+            else if is_post_agreement_status(s.status) then keep(Some(s), list_empty())
             else invalid_application(Some(s), "application is in invalid status for agreement")
     }
 

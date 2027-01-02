@@ -1,0 +1,64 @@
+// Pure signature checks mirroring retail-social-adapter compliancefiles/FileSignatures.kt.
+// Uses 6a.2 Bytes/codec and Text builtins (bytes_to_hex, text_index_of, slice).
+
+fn is_pdf(data: Bytes) -> Bool
+    ensure true
+    body if length(data) >= 5 then
+        slice(data, 0, 5) == text_to_bytes("%PDF-")
+    else false
+
+fn hex_nibble(c: Text) -> Integer
+    require length(c) == 1
+    ensure true
+    body text_index_of("0123456789abcdef", c)
+
+fn hex_byte(hex: Text, pos: Integer) -> Integer
+    require 0 <= pos and pos * 2 + 2 <= length(hex)
+    ensure true
+    body hex_nibble(slice(hex, pos * 2, pos * 2 + 1)) * 16 +
+        hex_nibble(slice(hex, pos * 2 + 1, pos * 2 + 2))
+
+fn pkcs7_check(hex: Text) -> Bool
+    require length(hex) >= 4
+    ensure true
+    body if slice(hex, 0, 2) != "30" then false
+    else if hex_byte(hex, 1) < 0 or hex_byte(hex, 1) > 131 then false
+    else if hex_byte(hex, 1) <= 128 then
+        if length(hex) >= 26 then slice(hex, 4, 26) == "06092a864886f70d010702" else false
+    else if hex_byte(hex, 1) == 129 then
+        if length(hex) >= 28 then slice(hex, 6, 28) == "06092a864886f70d010702" else false
+    else if hex_byte(hex, 1) == 130 then
+        if length(hex) >= 30 then slice(hex, 8, 30) == "06092a864886f70d010702" else false
+    else
+        if length(hex) >= 32 then slice(hex, 10, 32) == "06092a864886f70d010702" else false
+
+fn is_pkcs7_signature(data: Bytes) -> Bool
+    ensure true
+    body if length(data) < 2 then false
+    else if slice(data, 0, 1) != text_to_bytes("0") then false
+    else pkcs7_check(bytes_to_hex(data))
+
+test "pdf signature accepts %PDF- and rejects other data" effects console {
+    assert is_pdf(text_to_bytes("%PDF-1.7\nbody"));
+    assert not is_pdf(text_to_bytes("PDF-1.7"));
+    assert not is_pdf(text_to_bytes("%PD"));
+}
+
+test "pkcs7 signature accepts DER and BER signedData OID" effects console {
+    let der: Bytes = match bytes_from_hex("300b06092a864886f70d010702a0000000") {
+        Ok(b) => b,
+        Err(_) => text_to_bytes("")
+    };
+    assert is_pkcs7_signature(der);
+    let ber: Bytes = match bytes_from_hex("30810b06092a864886f70d010702") {
+        Ok(b) => b,
+        Err(_) => text_to_bytes("")
+    };
+    assert is_pkcs7_signature(ber);
+    let other: Bytes = match bytes_from_hex("300b06092a864886f70d010701") {
+        Ok(b) => b,
+        Err(_) => text_to_bytes("")
+    };
+    assert not is_pkcs7_signature(other);
+    assert not is_pkcs7_signature(text_to_bytes("%PDF-1.7"));
+}
