@@ -2994,6 +2994,33 @@ fn deep_eq(desc_id: u32, a: u64, b: u64) -> bool {
             }
             true
         }
+        11 => {
+            let left = array_ref(a);
+            let right = array_ref(b);
+            if left.len != right.len {
+                return false;
+            }
+            let mut used = vec![false; right.len as usize];
+            for i in 0..left.len as usize {
+                let item = unsafe { *left.data.add(i) };
+                let mut found = false;
+                for j in 0..right.len as usize {
+                    if used[j] {
+                        continue;
+                    }
+                    let other = unsafe { *right.data.add(j) };
+                    if deep_eq(d.a, item, other) {
+                        used[j] = true;
+                        found = true;
+                        break;
+                    }
+                }
+                if !found {
+                    return false;
+                }
+            }
+            true
+        }
         _ => fault("invalid type descriptor kind"),
     }
 }

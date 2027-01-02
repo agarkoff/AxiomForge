@@ -3354,7 +3354,7 @@ fn sort_of(ty: &Ty) -> R<String> {
         Ty::Result(ok, err) => Ok(format!("Res_{}", res_key(ok, err))),
         Ty::List(inner) => Ok(list_sort(inner)),
         Ty::Map(key, value) => Ok(map_sort(key, value)),
-        Ty::Set(elem) => Ok(set_sort(elem)),
+        Ty::Set(elem) => Ok(format!("(Array {} Bool)", sort_of(elem)?)),
         Ty::Task(_) | Ty::Channel(_) => Ok("Int".into()),
     }
 }
@@ -3633,6 +3633,12 @@ fn emit_cmp_prelude(
                 let empty = map_fn("empty", key, value);
                 out.push_str(&format!(
                     "(assert (forall ((m {sort})) (>= ({cmp} m {empty}) 0)))\n"
+                ));
+            }
+            Ty::Set(elem) => {
+                let empty = set_fn("empty", elem);
+                out.push_str(&format!(
+                    "(assert (forall ((s {sort})) (>= ({cmp} s {empty}) 0)))\n"
                 ));
             }
             _ => {}
@@ -8175,23 +8181,30 @@ fn emit_map_functions(
 }
 
 fn emit_set_functions(elem: &Ty, out: &mut String, with_axioms: bool) -> R<()> {
-    let ssort = set_sort(elem);
+    // A Set is encoded as an SMT array from element to Bool. Arrays are
+    // extensional in SMT-LIB, so equality of Set values matches the native
+    // runtime: insert(insert(empty, 1), 2) equals insert(insert(empty, 2), 1).
+    // Only `size` is uninterpreted; membership, insert and remove are fixed
+    // by the array semantics (select/store) and need no extra axioms.
     let esort = sort_of(elem)?;
+    let ssort = format!("(Array {esort} Bool)");
     let empty = set_fn("empty", elem);
     let size = set_fn("size", elem);
     let insert = set_fn("insert", elem);
     let remove = set_fn("remove", elem);
     let contains = set_fn("contains", elem);
-    out.push_str(&format!("(declare-fun {empty} () {ssort})\n"));
+    out.push_str(&format!(
+        "(define-fun {empty} () {ssort} ((as const {ssort}) false))\n"
+    ));
     out.push_str(&format!("(declare-fun {size} ({ssort}) Int)\n"));
     out.push_str(&format!(
-        "(declare-fun {insert} ({ssort} {esort}) {ssort})\n"
+        "(define-fun {insert} ((s {ssort}) (x {esort})) {ssort} (store s x true))\n"
     ));
     out.push_str(&format!(
-        "(declare-fun {remove} ({ssort} {esort}) {ssort})\n"
+        "(define-fun {remove} ((s {ssort}) (x {esort})) {ssort} (store s x false))\n"
     ));
     out.push_str(&format!(
-        "(declare-fun {contains} ({ssort} {esort}) Bool)\n"
+        "(define-fun {contains} ((s {ssort}) (x {esort})) Bool (select s x))\n"
     ));
     if !with_axioms {
         return Ok(());
@@ -8201,22 +8214,7 @@ fn emit_set_functions(elem: &Ty, out: &mut String, with_axioms: bool) -> R<()> {
     ));
     out.push_str(&format!("(assert (= ({size} {empty}) 0))\n"));
     out.push_str(&format!(
-        "(assert (forall ((x {esort})) (not ({contains} {empty} x))))\n"
-    ));
-    out.push_str(&format!(
-        "(assert (forall ((s {ssort}) (x {esort})) (= ({contains} ({insert} s x) x) true)))\n"
-    ));
-    out.push_str(&format!(
-        "(assert (forall ((s {ssort}) (x {esort}) (y {esort})) (=> (not (= x y)) (= ({contains} ({insert} s x) y) ({contains} s y)))))\n"
-    ));
-    out.push_str(&format!(
         "(assert (forall ((s {ssort}) (x {esort})) (= ({size} ({insert} s x)) (ite ({contains} s x) ({size} s) (+ ({size} s) 1)))))\n"
-    ));
-    out.push_str(&format!(
-        "(assert (forall ((s {ssort}) (x {esort})) (= ({contains} ({remove} s x) x) false)))\n"
-    ));
-    out.push_str(&format!(
-        "(assert (forall ((s {ssort}) (x {esort}) (y {esort})) (=> (not (= x y)) (= ({contains} ({remove} s x) y) ({contains} s y)))))\n"
     ));
     out.push_str(&format!(
         "(assert (forall ((s {ssort}) (x {esort})) (= ({size} ({remove} s x)) (ite ({contains} s x) (- ({size} s) 1) ({size} s)))))\n"
@@ -8912,9 +8910,9 @@ fn datatype_declarations(
                     sort_decls.insert(format!("(declare-sort {} 0)", list_sort(value)));
                 }
             }
-            Ty::Set(elem) => {
-                sort_decls.insert(format!("(declare-sort {} 0)", set_sort(elem)));
-            }
+            // Set sorts are SMT arrays (Array elem Bool), declared inline by
+            // define-fun/declare-fun signatures; no uninterpreted sort is needed.
+            Ty::Set(_) => {}
             _ => {}
         }
     }
@@ -8985,7 +8983,7 @@ fn datatype_declarations(
                 )?;
             }
             Ty::Set(elem) if emitted_sets.insert(set_sort(elem)) => {
-                emit_set_functions(elem, &mut out, features.set_ops)?;
+                emit_set_functions(elem, &mut out, true)?;
             }
             _ => {}
         }

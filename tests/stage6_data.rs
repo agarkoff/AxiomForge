@@ -453,6 +453,108 @@ fn set_remove_preserves_other(s: Set<Integer>, x: Integer, y: Integer) -> Bool
 }
 
 #[test]
+fn set_equality_and_order_contracts() {
+    let Some(z3) = z3() else {
+        return;
+    };
+    let temp = Temp::new();
+    let source = "\
+const SET0: Set<Integer> = set_empty()
+const SET1: Set<Integer> = set_insert(SET0, 1)
+const SET12: Set<Integer> = set_insert(SET1, 2)
+const SET21: Set<Integer> = set_insert(set_insert(SET0, 2), 1)
+
+fn set_order_irrelevant() -> Bool
+    ensure result == true
+    body SET12 == SET21
+
+fn set_insert_commutes(a: Set<Integer>, x: Integer, y: Integer) -> Bool
+    ensure result == true
+    body set_insert(set_insert(a, x), y) == set_insert(set_insert(a, y), x)
+
+fn set_insert_after_remove(a: Set<Text>, x: Text) -> Bool
+    ensure result == true
+    body set_insert(set_remove(a, x), x) == set_insert(a, x)
+
+fn set_without_element(a: Set<Text>, x: Text) -> Bool
+    ensure result == true
+    body set_remove(set_insert(a, x), x) == set_remove(a, x)
+
+fn set_equal_same_size(a: Set<Integer>, b: Set<Integer>) -> Integer
+    require a == b
+    ensure result == set_size(a)
+    body set_size(b)
+
+fn set_order_laws(a: Set<Integer>, b: Set<Integer>, c: Set<Integer>) -> Bool
+    ensure result == true
+    body (not (a < a)) and (a <= b or b < a) and (not (a < b and b < a)) and (not (a < b and b < c) or a < c) and ((a <= b and b <= a) == (a == b))
+
+fn set_empty_least() -> Bool
+    ensure result == true
+    body SET0 < SET1 and SET0 <= SET12 and not (SET1 < SET0)
+
+fn set_equal_order_zero(a: Set<Integer>, b: Set<Integer>) -> Bool
+    require a == b
+    ensure result == true
+    body not (a < b) and not (b < a) and a <= b
+
+fn set_reordered_equal() -> Bool
+    ensure result == true
+    body SET12 == SET21 and not (SET12 < SET21) and not (SET21 < SET12)
+
+entry proc main()
+    effects console
+    ensure true
+{
+    call println_bool(SET12 == SET21);
+    call println_bool(SET12 < SET21);
+    call println_bool(SET0 < SET1);
+    let a: Set<Integer> = set_insert(set_insert(set_empty(), 1), 2);
+    let b: Set<Integer> = set_insert(set_insert(set_empty(), 2), 1);
+    call println_bool(a == b);
+    call println_bool(a <= b);
+}
+";
+    let checked = check_source(&temp, "set_eq", source, &z3);
+    assert!(checked.status.success(), "{}", stderr_text(&checked));
+    let summary = stdout_text(&checked);
+    for name in [
+        "set_order_irrelevant",
+        "set_insert_commutes",
+        "set_insert_after_remove",
+        "set_without_element",
+        "set_equal_same_size",
+        "set_order_laws",
+        "set_empty_least",
+        "set_equal_order_zero",
+        "set_reordered_equal",
+    ] {
+        assert!(summary.contains(&format!("{name}: verified")), "{name}: {summary}");
+    }
+    let exe = compile_source(&temp, "set_eq", source, &z3);
+    let out = run(&exe, &[]);
+    assert!(out.status.success(), "{}", stderr_text(&out));
+    assert_eq!(
+        stdout_text(&out),
+        "true\nfalse\ntrue\ntrue\ntrue"
+    );
+
+    let broken = "\
+entry proc bad()
+    effects console
+    ensure true
+{
+    let a: Set<Integer> = set_insert(set_insert(set_empty(), 1), 2);
+    let b: Set<Integer> = set_insert(set_insert(set_empty(), 2), 1);
+    assert a != b;
+    call println_bool(a == b);
+}
+";
+    let out = check_source(&temp, "broken_set_eq", broken, &z3);
+    assert!(!out.status.success(), "broken Set equality assertion accepted");
+}
+
+#[test]
 fn json_contracts_parse_encode_errors_and_protocol_records() {
     let Some(z3) = z3() else {
         return;
